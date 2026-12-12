@@ -56,6 +56,6 @@ __declspec(dllexport) int g2_resume(uint32_t event,uint32_t access,uint64_t addr
     void *f=parked;parked=NULL;SwitchToFiber(f);
     if(tid!=GetCurrentThreadId()||GetCurrentFiber()!=caller)return 255;
     if(parked)return 256;
-    completed=1;if(vcpu_tls.cpu_id==0){fprintf(stderr,"[chrix] returned to original stack; reason=%d switches=%llu\n",reason,switches);fflush(stderr);}
+    completed=1;if(vcpu_tls.cpu_id==0){fprintf(stderr,"[chrix] returned to original stack; reason=%d switches=%llu\n",reason,switches);fflush(stderr);chrix_ws_dump();}
     return ConvertFiberToThread()?reason:255;
 }

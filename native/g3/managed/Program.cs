@@ -19,6 +19,7 @@ internal static class Program
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_io_resume(uint tag,uint result,uint irq);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_select_machine(uint machine);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_set_cpus(uint cpus);
+    [DllImport(Shim,ExactSpelling=true)]static extern void g3_set_wait_stats(int on);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_secondary_boot(uint cpuId);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_set_ram_section(nint sectionHandle);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_large_pages_active();
@@ -131,6 +132,7 @@ internal static class Program
         if(g2_version()!=1)return 252;
         cpus=Math.Clamp(cpus,1U,8U);
         if(cpus>1U&&g3_set_cpus(cpus)!=1)return 252;
+        if(Array.IndexOf(cmd.Split(' '),"chrix.x64-stats=1")>=0)g3_set_wait_stats(1);
         bool jit=mode=="jit"&&RuntimeFeature.IsDynamicCodeSupported;
         string[] cmdParts=cmd.Split(' ');static bool HasCmd(string[] ps,string k)=>Array.IndexOf(ps,k)>=0;
         bool stats=HasCmd(cmdParts,"chrix.x64-stats=1");

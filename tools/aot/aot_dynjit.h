@@ -234,6 +234,7 @@ static __forceinline void dyn_unlock(volatile uint32_t *lk) {
 static void dyn_sync_vcpu_on_entry(AotCtx *ctx);
 #ifdef CHRIX_AOT_PROFILE
 static void dyn_prof_start(DynShared *ds);
+static void dyn_prof_register_vcpu(uint32_t vid);
 #endif
 
 /* ---------- Tiny x86-64 Host Machine-Code Emitter ---------- */
@@ -2980,6 +2981,9 @@ static int dyn_init_vcpu(DynVcpuState *dv, AotCtx *ctx) {
     dv->seen_epoch = __atomic_load_n(&ds->cache_epoch, __ATOMIC_ACQUIRE);
     ctx->last_dyn_epoch = dv->seen_epoch;
     dv->inited = 1;
+#ifdef CHRIX_AOT_PROFILE
+    dyn_prof_register_vcpu((uint32_t)(ctx - g_ctxs));
+#endif
     aot_zero_fast(ctx->exec_tag, sizeof(ctx->exec_tag));
     dyn_init_helpers(ctx, ds, dv);
     return 1;
@@ -4916,9 +4920,9 @@ static int dyn_emit_fused_cmp_test(EmitBuf *e, DynColdFixup *colds, int *ncold, 
  * compiled traces / guest instructions; chrix_aot_prof() dumps the hottest traces to stderr. */
 typedef struct DynProfTrace { uint32_t code_start, code_len, main_len, ipos; uint64_t pc; uint32_t frame; uint16_t nins; uint16_t pad; uint64_t samples; } DynProfTrace;
 typedef struct DynProfIns { uint16_t goff, gend; uint8_t op, w, flags, pad; uint32_t hoff; } DynProfIns;
-#define DYN_PROF_MAX_TRACES  (1u << 20)
-#define DYN_PROF_MAX_INS     (1u << 23)
-#define DYN_PROF_MAX_SAMPLES (1u << 23)
+#define DYN_PROF_MAX_TRACES  (1u << 18)
+#define DYN_PROF_MAX_INS     (1u << 22)
+#define DYN_PROF_MAX_SAMPLES (1u << 21) /* fits the Worker job commit cap with 4+ vCPUs */
 typedef void *(*DynPfLoadLib)(const char *);
 typedef void *(*DynPfGetProc)(void *, const char *);
 typedef void *(*DynPfCreateThread)(void *, size_t, uint32_t (*)(void *), void *, uint32_t, uint32_t *);
@@ -4945,6 +4949,17 @@ static void       *g_pf_stderr;
 static DynPfModFromAddr g_pf_modaddr;
 static DynPfModName     g_pf_modname;
 static uint8_t     g_pf_ctxbuf[1232 + 64] __attribute__((aligned(64)));
+/* All-vCPU wall-clock sampler: every registered vCPU thread is sampled each tick; key = vcpu<<56 | rip&~15. */
+#define DYN_PV_MAX_SAMPLES (1u << 22)
+typedef int (*DynPfRpm)(void *, const void *, void *, size_t, size_t *);
+typedef void *(*DynPfGetMod)(const char *);
+static DynPfRpm g_pf_rpm; static DynPfGetMod g_pf_getmod;
+static uintptr_t g_pv_mlo[4], g_pv_mhi[4]; static volatile uint32_t g_pv_nmod;
+static uint64_t g_pv_wait_lo, g_pv_wait_hi; /* ntdll ZwWaitForAlertByThreadId stub (16 B) */
+static uint64_t g_pv_stk[512];
+static void *volatile g_pv_th[AOT_MAX_VCPUS];
+static uint64_t *g_pv; static volatile uint32_t g_pv_n;
+static DynPfDup g_pf_dup; static DynPfGetCur g_pf_gcp, g_pf_gct;
 extern const uint8_t __ImageBase[];
 
 static int dyn_pf_streq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
@@ -4981,8 +4996,56 @@ static uint32_t dyn_prof_thread(void *arg) {
             if (n < DYN_PROF_MAX_SAMPLES) { g_ps[n] = *(const uint64_t *)(cb + 0xF8); g_ps_n = n + 1u; }
         }
         g_pf_resume(h);
+        if (g_pv) for (uint32_t v = 0; v < AOT_MAX_VCPUS; v++) {
+            void *vh = g_pv_th[v];
+            if (!vh || g_pf_suspend(vh) == 0xFFFFFFFFu) continue;
+            __builtin_memset(cb, 0, 1232);
+            *(uint32_t *)(cb + 0x30) = 0x00100001u;
+            if (g_pf_getctx(vh, cb)) {
+                uint32_t n = g_pv_n;
+                uint64_t rip = *(const uint64_t *)(cb + 0xF8), key = rip & 0x00FFFFFFFFFFFFF0ULL;
+                if (g_pv_wait_lo && (rip & ~15ULL) == g_pv_wait_lo && g_pf_rpm) {
+                    /* Blocked: attribute to the first return address on the stack inside our own modules. */
+                    size_t got = 0; uint64_t rsp = *(const uint64_t *)(cb + 0x98);
+                    if (!g_pf_rpm(g_pf_gcp(), (const void *)(uintptr_t)rsp, g_pv_stk, sizeof(g_pv_stk), &got) || got == 0)
+                        g_pf_rpm(g_pf_gcp(), (const void *)(uintptr_t)rsp, g_pv_stk, 512u, &got);
+                    for (size_t q = 0; q < got / 8u; q++) {
+                        uint64_t a = g_pv_stk[q]; int hit = 0;
+                        for (uint32_t m = 0; m < g_pv_nmod; m++) if (a >= g_pv_mlo[m] && a < g_pv_mhi[m]) { hit = 1; break; }
+                        if (hit) { key = (1ULL << 55) | (a & 0x007FFFFFFFFFFFF0ULL); break; }
+                    }
+                }
+                if (n < DYN_PV_MAX_SAMPLES) { g_pv[n] = ((uint64_t)v << 56) | key; g_pv_n = n + 1u; }
+            }
+            g_pf_resume(vh);
+        }
     }
     return 0;
+}
+static void dyn_prof_add_mod(const char *nm) {
+    if (!g_pf_getmod || g_pv_nmod >= 4u) return;
+    const uint8_t *b = (const uint8_t *)g_pf_getmod(nm);
+    if (!b) return;
+    /* Executable sections only: stacks also hold data pointers into the image. */
+    uint32_t lf = *(const uint32_t *)(b + 0x3C);
+    uint16_t nsec = *(const uint16_t *)(b + lf + 6), opt = *(const uint16_t *)(b + lf + 20);
+    const uint8_t *sh = b + lf + 24 + opt;
+    uintptr_t lo = ~(uintptr_t)0, hi = 0;
+    for (uint16_t i = 0; i < nsec; i++, sh += 40) {
+        uint32_t vsz = *(const uint32_t *)(sh + 8), va = *(const uint32_t *)(sh + 12), ch = *(const uint32_t *)(sh + 36);
+        if (!(ch & 0x20000000u)) continue; /* IMAGE_SCN_MEM_EXECUTE */
+        if ((uintptr_t)b + va < lo) lo = (uintptr_t)b + va;
+        if ((uintptr_t)b + va + vsz > hi) hi = (uintptr_t)b + va + vsz;
+    }
+    if (hi <= lo) return;
+    for (uint32_t m = 0; m < g_pv_nmod; m++) if (g_pv_mlo[m] == lo) return;
+    g_pv_mlo[g_pv_nmod] = lo; g_pv_mhi[g_pv_nmod] = hi; g_pv_nmod++;
+}
+static void dyn_prof_register_vcpu(uint32_t vid) {
+    if (vid >= AOT_MAX_VCPUS || g_pv_th[vid] || !g_pf_dup || !g_pf_gcp || !g_pf_gct) return;
+    if (g_pv_nmod < 4u) { dyn_prof_add_mod("chrix-device-shim.dll"); dyn_prof_add_mod("chrix-kernel.dll"); dyn_prof_add_mod("coreclr.dll"); dyn_prof_add_mod("chrix-aot.dll"); }
+    void *th = NULL;
+    if (g_pf_dup(g_pf_gcp(), g_pf_gct(), g_pf_gcp(), &th, 0u, 0, 2u)) g_pv_th[vid] = th;
 }
 static void dyn_prof_start(DynShared *ds) {
     if (g_prof_ds) return;
@@ -5019,6 +5082,12 @@ static void dyn_prof_start(DynShared *ds) {
     g_pf_modname = (DynPfModName)gp(k, "GetModuleFileNameA");
     if (!ct || !gcp || !gct || !dup || !gsh || !g_pf_suspend || !g_pf_resume || !g_pf_getctx || !g_pf_write) return;
     g_pf_stderr = gsh((uint32_t)-12);
+    g_pf_dup = dup; g_pf_gcp = gcp; g_pf_gct = gct;
+    g_pf_rpm = (DynPfRpm)gp(k, "ReadProcessMemory");
+    g_pf_getmod = (DynPfGetMod)gp(k, "GetModuleHandleA");
+    {   void *nt = ll("ntdll.dll"); const uint8_t *w = nt ? (const uint8_t *)gp(nt, "ZwWaitForAlertByThreadId") : NULL;
+        if (w) { g_pv_wait_lo = ((uint64_t)(uintptr_t)w + 0x10u) & ~15ULL; } }
+    g_pv = (uint64_t *)g_dyn_valloc(NULL, DYN_PV_MAX_SAMPLES * sizeof(uint64_t), DYN_MEM_COMMIT | DYN_MEM_RESERVE, DYN_PAGE_READWRITE);
     void *th = NULL;
     if (!dup(gcp(), gct(), gcp(), &th, 0u, 0, 2u /* DUPLICATE_SAME_ACCESS */)) return;
     g_prof_thread_h = ct(NULL, 65536u, dyn_prof_thread, th, 0u, NULL);
@@ -5094,6 +5163,58 @@ static void dyn_prof_dump(void) {
     dyn_pf_s(" range_pages="); dyn_pf_u(g_ctxs[0].prof_range_pages);
     dyn_pf_s("\n[jcprof] hit="); dyn_pf_u(g_jcp_hit); dyn_pf_s(" miss_ro="); dyn_pf_u(g_jcp_miss_ro);
     dyn_pf_s(" nonro="); dyn_pf_u(g_jcp_nonro); dyn_pf_s(" nosha="); dyn_pf_u(g_jcp_nosha); dyn_pf_s(" matfail="); dyn_pf_u(g_jcp_matfail);
+    if (g_pv && g_pv_n) {
+        uint32_t nv = g_pv_n;
+        dyn_pf_sort_u64(g_pv, 0, (int64_t)nv - 1);
+        for (int v = AOT_MAX_VCPUS - 1; v >= 0; v--) {
+            uint64_t tot = 0, jit = 0, dl = 0;
+            for (uint32_t i = 0; i < nv; i++) {
+                if ((g_pv[i] >> 56) != (uint64_t)v) continue;
+                uint64_t r = g_pv[i] & 0x00FFFFFFFFFFFFFFULL; tot++;
+                if (r >= base && r < base + DYN_RESERVE_BYTES) jit++; else if (r >= dll && r < dll + 0x400000u) dl++;
+            }
+            if (!tot) continue;
+            dyn_pf_s("\n[pvcpu] v="); dyn_pf_u((uint64_t)v); dyn_pf_s(" samples="); dyn_pf_u(tot);
+            dyn_pf_s(" jit="); dyn_pf_u(jit); dyn_pf_s(" aotdll="); dyn_pf_u(dl); dyn_pf_s(" top=");
+            for (uint32_t i = 0; i < nv;) {
+                uint32_t j = i; while (j < nv && g_pv[j] == g_pv[i]) j++;
+                if ((g_pv[i] >> 56) == (uint64_t)v && (uint64_t)(j - i) * 200u >= tot) {
+                    uint64_t r = g_pv[i] & 0x00FFFFFFFFFFFFFFULL;
+                    if (!(r >= base && r < base + DYN_RESERVE_BYTES)) {
+                        uint64_t ra = r & 0x007FFFFFFFFFFFFFULL; void *mh = NULL;
+                        dyn_pf_s((r >> 55) & 1u ? " W:" : " R:");
+                        if (g_pf_modaddr && g_pf_modname && g_pf_modaddr(0x6u, (const void *)(uintptr_t)ra, &mh) && mh) {
+                            char nb[300]; uint32_t L = g_pf_modname(mh, nb, 299u); nb[L < 299u ? L : 299u] = 0;
+                            const char *bn = nb; for (const char *c = nb; *c; c++) if (*c == '\\') bn = c + 1;
+                            dyn_pf_s(bn); dyn_pf_s("+"); dyn_pf_x(ra - (uint64_t)(uintptr_t)mh);
+                        } else dyn_pf_x(ra);
+                        dyn_pf_s(":"); dyn_pf_u(j - i);
+                    }
+                }
+                i = j;
+            }
+            if (g_pf_modaddr && g_pf_modname) {
+                static void *pm[32]; static uint64_t pc[32]; uint32_t nm = 0;
+                for (uint32_t i = 0; i < nv;) {
+                    uint32_t j = i; while (j < nv && g_pv[j] == g_pv[i]) j++;
+                    uint64_t r = g_pv[i] & 0x00FFFFFFFFFFFFFFULL; void *mh = NULL;
+                    if ((g_pv[i] >> 56) == (uint64_t)v && !(r >= base && r < base + DYN_RESERVE_BYTES)) {
+                        if (!g_pf_modaddr(0x6u, (const void *)(uintptr_t)r, &mh)) mh = NULL;
+                        uint32_t q = 0; while (q < nm && pm[q] != mh) q++;
+                        if (q == nm && nm < 32u) { pm[nm] = mh; pc[nm] = 0; nm++; }
+                        if (q < nm) pc[q] += (uint64_t)(j - i);
+                    }
+                    i = j;
+                }
+                dyn_pf_s("\n[pvcpu-mods] v="); dyn_pf_u((uint64_t)v);
+                for (uint32_t q = 0; q < nm; q++) {
+                    char nb[300]; const char *bn = "anon";
+                    if (pm[q]) { uint32_t L = g_pf_modname(pm[q], nb, 299u); nb[L < 299u ? L : 299u] = 0; bn = nb; for (const char *c = nb; *c; c++) if (*c == '\\') bn = c + 1; }
+                    dyn_pf_s(" "); dyn_pf_s(bn); dyn_pf_s(":"); dyn_pf_u(pc[q]);
+                }
+            }
+        }
+    }
     dyn_pf_s("\n[dynprof] samples="); dyn_pf_u(ns); dyn_pf_s(" jit="); dyn_pf_u(n_jit); dyn_pf_s(" cold="); dyn_pf_u(n_cold);
     dyn_pf_s(" stub="); dyn_pf_u(n_stub); dyn_pf_s(" dll="); dyn_pf_u(n_dll); dyn_pf_s(" other="); dyn_pf_u(n_other);
     dyn_pf_s(" traces="); dyn_pf_u(g_pt_n); dyn_pf_s(" dllbase="); dyn_pf_x(dll); dyn_pf_s("\n[dynprof-ops]");

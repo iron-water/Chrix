@@ -142,6 +142,34 @@ static void host_halt_smp(int code){
     SwitchToFiber(caller);
     TerminateProcess(GetCurrentProcess(),255);
 }
+/* Per-vCPU host blocking accounting (chrix.x64-stats=1 only). Each vCPU writes only its own row. */
+#define CHRIX_WS_TOP 24U
+typedef struct {uintptr_t a;uint64_t n,t;} chrix_ws_ent;
+static int g_ws_on;
+static uint64_t ws_idle_n[CHRIX_MAX_CPUS],ws_idle_t[CHRIX_MAX_CPUS],ws_aw_n[CHRIX_MAX_CPUS],ws_aw_t[CHRIX_MAX_CPUS],ws_aw_fast[CHRIX_MAX_CPUS];
+static chrix_ws_ent ws_tab[CHRIX_MAX_CPUS][CHRIX_WS_TOP];
+static __forceinline uint64_t ws_now(void){LARGE_INTEGER q;QueryPerformanceCounter(&q);return (uint64_t)q.QuadPart;}
+static void ws_note_addr(unsigned cid,uintptr_t a,uint64_t dt){
+    chrix_ws_ent *t=ws_tab[cid];unsigned lo=0;
+    for(unsigned i=0;i<CHRIX_WS_TOP;i++){if(t[i].a==a){t[i].n++;t[i].t+=dt;return;}if(t[i].t<t[lo].t)lo=i;}
+    t[lo].a=a;t[lo].n=1;t[lo].t=dt;
+}
+__declspec(dllexport) void g3_set_wait_stats(int on){g_ws_on=on?1:0;}
+static void chrix_ws_dump(void){
+    if(!g_ws_on)return;
+    LARGE_INTEGER f;QueryPerformanceFrequency(&f);double ms=1000.0/(double)f.QuadPart;
+    for(unsigned c=0;c<CHRIX_MAX_CPUS;c++){
+        if(!ws_idle_n[c]&&!ws_aw_n[c])continue;
+        fprintf(stderr,"[waits] cpu=%u idle=%llu/%.0fms atomic_wait=%llu/%.0fms (nowait=%llu) top:",c,ws_idle_n[c],ws_idle_t[c]*ms,ws_aw_n[c],ws_aw_t[c]*ms,ws_aw_fast[c]);
+        for(unsigned k=0;k<6U;k++){unsigned b=CHRIX_WS_TOP;for(unsigned i=0;i<CHRIX_WS_TOP;i++)if(ws_tab[c][i].n&&(b==CHRIX_WS_TOP||ws_tab[c][i].t>ws_tab[c][b].t))b=i;
+            if(b==CHRIX_WS_TOP)break;chrix_ws_ent e=ws_tab[c][b];ws_tab[c][b].n=0;HMODULE m=NULL;
+            if(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,(LPCWSTR)e.a,&m)&&m)
+                fprintf(stderr," mod+0x%llx:%llu/%.0fms",(unsigned long long)(e.a-(uintptr_t)m),e.n,e.t*ms);
+            else fprintf(stderr," 0x%llx:%llu/%.0fms",(unsigned long long)e.a,e.n,e.t*ms);}
+        fprintf(stderr,"\n");
+    }
+    fflush(stderr);
+}
 static int host_atomic_wait32(volatile unsigned int *addr,unsigned int expected,long long timeout_ns){
     if(InterlockedCompareExchange(&g_halted,0,0)){
         if(vcpu_tls.cpu_id!=0)host_halt_smp((int)g_halt_code);
@@ -156,7 +184,10 @@ static int host_atomic_wait32(volatile unsigned int *addr,unsigned int expected,
     }
     unsigned cid=vcpu_tls.cpu_id;
     if(cid<CHRIX_MAX_CPUS)wait_addrs[cid]=addr;
+    uint64_t w0=g_ws_on?ws_now():0;
+    if(g_ws_on&&cid<CHRIX_MAX_CPUS&&*addr!=expected)ws_aw_fast[cid]++;
     BOOL ok=WaitOnAddress((volatile VOID*)addr,&expected,4,ms);
+    if(g_ws_on&&cid<CHRIX_MAX_CPUS){uint64_t dt=ws_now()-w0;ws_aw_n[cid]++;ws_aw_t[cid]+=dt;ws_note_addr(cid,(uintptr_t)addr,dt);}
     if(cid<CHRIX_MAX_CPUS)wait_addrs[cid]=NULL;
     if(InterlockedCompareExchange(&g_halted,0,0)&&cid!=0)host_halt_smp((int)g_halt_code);
     return ok?0:1;
@@ -174,7 +205,9 @@ static void host_idle_smp(long long ns){
         if(ms==0)ms=1;
         unsigned cid=vcpu_tls.cpu_id;
         if(cid<CHRIX_MAX_CPUS)wait_addrs[cid]=vcpu_tls.irq_word;
+        uint64_t w0=g_ws_on?ws_now():0;
         WaitOnAddress((volatile VOID*)vcpu_tls.irq_word,&zero,4,ms);
+        if(g_ws_on&&cid<CHRIX_MAX_CPUS){ws_idle_n[cid]++;ws_idle_t[cid]+=ws_now()-w0;}
         if(cid<CHRIX_MAX_CPUS)wait_addrs[cid]=NULL;
         if(InterlockedCompareExchange(&g_halted,0,0))host_halt_smp((int)g_halt_code);
         return;
@@ -264,7 +297,7 @@ __declspec(dllexport) int g3_io_resume(uint32_t tag,uint32_t result,uint32_t irq
     io_answer=((uint64_t)irqs<<32)|result;void *f=io_fiber;io_fiber=NULL;SwitchToFiber(f);
     if(GetCurrentThreadId()!=tid||GetCurrentFiber()!=caller)return 255;
     if(parked)return 256;if(io_fiber)return 257;completed=1;
-    if(vcpu_tls.cpu_id==0){fprintf(stderr,"[chrix] returned to original stack; reason=%d switches=%llu\n",reason,switches);fflush(stderr);}
+    if(vcpu_tls.cpu_id==0){fprintf(stderr,"[chrix] returned to original stack; reason=%d switches=%llu\n",reason,switches);fflush(stderr);chrix_ws_dump();}
     return ConvertFiberToThread()?reason:255;
 }
 
