@@ -29,4 +29,6 @@ h=out/'host.h';h.write_text(h.read_text().replace('struct g1_host_ops {','struct
 (out/'g3shim.c').write_text(s)
 p=(root/'probes/g0/sandbox.cpp').read_text();assert p.count('static void sendline(')==1 and p.count('static std::wstring quoted(')==1
 prefix=p.split('static void sendline(')[0];quote=next(line for line in p.splitlines() if line.startswith('static std::wstring quoted('))
-(out/'chrix-launch.cpp').write_text(prefix+'\n#include <objbase.h>\n#include <memory>\n'+quote+'\n'+(root/'native/g3/runtime-owner.cpp').read_text()+'\n'+(root/'native/g3/isolated-process.cpp').read_text())
+(out/'aot_jitcache.h').write_text((root/'tools/aot/aot_jitcache.h').read_text(encoding='utf-8'),encoding='utf-8')
+(out/'jitcache-broker.hpp').write_text((root/'native/g3/jitcache-broker.hpp').read_text(encoding='utf-8'),encoding='utf-8')
+(out/'chrix-launch.cpp').write_text(prefix+'\n#include <objbase.h>\n#include <memory>\n#include "jitcache-broker.hpp"\n'+quote+'\n'+(root/'native/g3/runtime-owner.cpp').read_text()+'\n'+(root/'native/g3/isolated-process.cpp').read_text())

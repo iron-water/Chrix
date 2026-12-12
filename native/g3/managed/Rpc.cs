@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using System.Buffers.Binary;
-using System.IO.Pipes;
 using Microsoft.Win32.SafeHandles;
 
 namespace Chrix.Devices;
@@ -9,13 +8,17 @@ internal sealed class ResourceClient:IDisposable
 {
     const int Max=2*1024*1024;readonly Stream input,output;readonly Guid epoch;readonly object callLock=new();uint seq;
     byte[] txBuf=new byte[48+65536];
-    internal ResourceClient(string readHandle,string writeHandle,Guid session){input=new AnonymousPipeClientStream(PipeDirection.In,readHandle);output=new AnonymousPipeClientStream(PipeDirection.Out,writeHandle);epoch=session;}
+    internal ResourceClient(string readHandle,string writeHandle,Guid session){
+        input=new FileStream(new SafeFileHandle((nint)long.Parse(readHandle),ownsHandle:true),FileAccess.Read,1);
+        output=new FileStream(new SafeFileHandle((nint)long.Parse(writeHandle),ownsHandle:true),FileAccess.Write,1);
+        epoch=session;
+    }
     void WriteReq(ushort op,ulong off,uint size,ReadOnlySpan<byte> payload,out uint serial){
         if(payload.Length>Max||size>Max)throw new InvalidDataException("RPC limit");
         int total=48+payload.Length;if(txBuf.Length<total)txBuf=new byte[total];
         Span<byte> h=txBuf.AsSpan(0,48);h.Clear();
         BinaryPrimitives.WriteUInt32LittleEndian(h,0x58524843);BinaryPrimitives.WriteUInt16LittleEndian(h[4..],1);BinaryPrimitives.WriteUInt16LittleEndian(h[6..],op);epoch.TryWriteBytes(h[8..24]);serial=checked(++seq);BinaryPrimitives.WriteUInt32LittleEndian(h[24..],serial);BinaryPrimitives.WriteUInt32LittleEndian(h[28..],(uint)payload.Length);BinaryPrimitives.WriteUInt64LittleEndian(h[32..],off);BinaryPrimitives.WriteUInt32LittleEndian(h[40..],size);
-        payload.CopyTo(txBuf.AsSpan(48));output.Write(txBuf,0,total);
+        payload.CopyTo(txBuf.AsSpan(48));output.Write(txBuf,0,total);output.Flush();
     }
     uint ReadReplyHeader(ushort op,uint serial,out uint status){
         Span<byte> h=stackalloc byte[48];input.ReadExactly(h);
@@ -23,6 +26,7 @@ internal sealed class ResourceClient:IDisposable
         uint len=BinaryPrimitives.ReadUInt32LittleEndian(h[28..]);if(len>Max)throw new IOException("invalid reply length");
         status=BinaryPrimitives.ReadUInt32LittleEndian(h[44..]);return len;
     }
+    internal bool TryCallDenied(ushort op){lock(callLock){WriteReq(op,0,0,ReadOnlySpan<byte>.Empty,out uint serial);uint len=ReadReplyHeader(op,serial,out uint status);if(len!=0){byte[] drain=new byte[len];input.ReadExactly(drain);}return status!=0;}}
     internal byte[] Call(ushort op,ulong off=0,uint size=0,byte[]? payload=null){lock(callLock){
         WriteReq(op,off,size,payload==null?ReadOnlySpan<byte>.Empty:payload.AsSpan(),out uint serial);
         uint len=ReadReplyHeader(op,serial,out uint status);

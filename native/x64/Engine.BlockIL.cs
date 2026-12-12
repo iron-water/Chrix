@@ -42,8 +42,9 @@ internal sealed partial class Cpu
                $"codeChecks={M.CodeSliceChecks} codeCheckMs={ms(M.CodeSliceTicks)} codeReloads={M.CodeReloads} writesToCode={M.WritesToCode} slices={M.Slice} " +
                $"topAotFb=[{Top(aotFbOps,12)}] topOne=[{Top(oneOpcodes,16)}] topTrunc=[{Top(truncReasons,12)}]";
     }
-    const BindingFlags AllFlags=BindingFlags.Instance|BindingFlags.NonPublic|BindingFlags.Public;
-    static readonly FieldInfo
+    static class BlockIlMeta {
+    internal const BindingFlags AllFlags=BindingFlags.Instance|BindingFlags.NonPublic|BindingFlags.Public;
+    internal static readonly FieldInfo
         fM=typeof(Cpu).GetField(nameof(M),AllFlags)!,
         fFaulted=typeof(Mmu).GetField(nameof(Mmu.Faulted),AllFlags)!,
         fR=typeof(Cpu).GetField(nameof(r),AllFlags)!,
@@ -52,7 +53,7 @@ internal sealed partial class Cpu
         fBlockPc=typeof(Cpu).GetField(nameof(blockPc),AllFlags)!,
         fFs=typeof(Cpu).GetField(nameof(fs),AllFlags)!,
         fGs=typeof(Cpu).GetField(nameof(gs),AllFlags)!;
-    static readonly MethodInfo
+    internal static readonly MethodInfo
         mTryRead1=typeof(Mmu).GetMethod(nameof(Mmu.TryRead1),AllFlags)!,
         mTryRead2=typeof(Mmu).GetMethod(nameof(Mmu.TryRead2),AllFlags)!,
         mTryRead4=typeof(Mmu).GetMethod(nameof(Mmu.TryRead4),AllFlags)!,
@@ -140,6 +141,7 @@ internal sealed partial class Cpu
         mRevU32=typeof(BinaryPrimitives).GetMethod(nameof(BinaryPrimitives.ReverseEndianness),[typeof(uint)])!,
         mRevU64=typeof(BinaryPrimitives).GetMethod(nameof(BinaryPrimitives.ReverseEndianness),[typeof(ulong)])!;
 
+    }
     static bool CanFault(Op op)=>op is Op.Load or Op.Store or Op.StoreImm or Op.Push or Op.PushImm or Op.PushMem or Op.Pop or Op.PopMem or Op.Leave
         or Op.AluLoad or Op.AluMemReg or Op.AluMemImm or Op.IncDecMem or Op.CmpMemReg or Op.CmpMemImm or Op.TestMemReg or Op.TestMemImm
         or Op.BtMem or Op.XchgMem or Op.MulDiv or Op.ScalarFp or Op.CallRel or Op.CallInd or Op.JmpInd or Op.Ret;
@@ -477,8 +479,8 @@ internal sealed partial class Cpu
             else if(o.Base==-2){il.Emit(OpCodes.Ldloc,pcLoc);has=true;disp=unchecked(disp+(ulong)(long)nodeRelOff);}
             if(o.Index>=0){reg(o.Index);int sc=o.ScaleSeg&3;if(sc!=0){integer(sc);il.Emit(OpCodes.Shl);}if(has)il.Emit(OpCodes.Add);else has=true;}
             int seg=(o.ScaleSeg>>2)&3;
-            if(seg==1){self();il.Emit(OpCodes.Ldfld,fFs);if(has)il.Emit(OpCodes.Add);else has=true;}
-            else if(seg==2){self();il.Emit(OpCodes.Ldfld,fGs);if(has)il.Emit(OpCodes.Add);else has=true;}
+            if(seg==1){self();il.Emit(OpCodes.Ldfld,BlockIlMeta.fFs);if(has)il.Emit(OpCodes.Add);else has=true;}
+            else if(seg==2){self();il.Emit(OpCodes.Ldfld,BlockIlMeta.fGs);if(has)il.Emit(OpCodes.Add);else has=true;}
             if(disp!=0||!has){imm(disp);if(has)il.Emit(OpCodes.Add);}
         }
         // Dual-tier inlining: tiny inner loops (<= 12 ops) inline MMU/ALU helpers for native-like
@@ -486,28 +488,28 @@ internal sealed partial class Cpu
         // (~8x faster RyuJIT compile, smaller L1I footprint, and guaranteed stack-safe in RyuJIT).
         bool inlineHot=hasLoop&&keptOps<=12;
         MethodInfo readMethod(int w)=>inlineHot
-            ?(w switch{1=>mTryRead1,2=>mTryRead2,4=>mTryRead4,_=>mTryRead8})
-            :(w switch{1=>mRead1NI,2=>mRead2NI,4=>mRead4NI,_=>mRead8NI});
+            ?(w switch{1=>BlockIlMeta.mTryRead1,2=>BlockIlMeta.mTryRead2,4=>BlockIlMeta.mTryRead4,_=>BlockIlMeta.mTryRead8})
+            :(w switch{1=>BlockIlMeta.mRead1NI,2=>BlockIlMeta.mRead2NI,4=>BlockIlMeta.mRead4NI,_=>BlockIlMeta.mRead8NI});
         MethodInfo writeMethod(int w)=>inlineHot
-            ?(w switch{1=>mTryWrite1,2=>mTryWrite2,4=>mTryWrite4,_=>mTryWrite8})
-            :(w switch{1=>mWrite1NI,2=>mWrite2NI,4=>mWrite4NI,_=>mWrite8NI});
+            ?(w switch{1=>BlockIlMeta.mTryWrite1,2=>BlockIlMeta.mTryWrite2,4=>BlockIlMeta.mTryWrite4,_=>BlockIlMeta.mTryWrite8})
+            :(w switch{1=>BlockIlMeta.mWrite1NI,2=>BlockIlMeta.mWrite2NI,4=>BlockIlMeta.mWrite4NI,_=>BlockIlMeta.mWrite8NI});
         MethodInfo cmpMethod(int w)=>inlineHot
-            ?(w switch{1=>mFastCmp8,2=>mFastCmp16,4=>mFastCmp32,_=>mFastCmp64})
-            :(w switch{1=>mCmp8NI,2=>mCmp16NI,4=>mCmp32NI,_=>mCmp64NI});
+            ?(w switch{1=>BlockIlMeta.mFastCmp8,2=>BlockIlMeta.mFastCmp16,4=>BlockIlMeta.mFastCmp32,_=>BlockIlMeta.mFastCmp64})
+            :(w switch{1=>BlockIlMeta.mCmp8NI,2=>BlockIlMeta.mCmp16NI,4=>BlockIlMeta.mCmp32NI,_=>BlockIlMeta.mCmp64NI});
         MethodInfo testMethod(int w)=>inlineHot
-            ?(w switch{1=>mFastTest8,2=>mFastTest16,4=>mFastTest32,_=>mFastTest64})
-            :(w switch{1=>mTest8NI,2=>mTest16NI,4=>mTest32NI,_=>mTest64NI});
+            ?(w switch{1=>BlockIlMeta.mFastTest8,2=>BlockIlMeta.mFastTest16,4=>BlockIlMeta.mFastTest32,_=>BlockIlMeta.mFastTest64})
+            :(w switch{1=>BlockIlMeta.mTest8NI,2=>BlockIlMeta.mTest16NI,4=>BlockIlMeta.mTest32NI,_=>BlockIlMeta.mTest64NI});
         MethodInfo aluMethod(int w)=>inlineHot
-            ?(w switch{1=>mFastAlu8,2=>mFastAlu16,4=>mFastAlu32,_=>mFastAlu64})
-            :(w switch{1=>mAlu8NI,2=>mAlu16NI,4=>mAlu32NI,_=>mAlu64NI});
+            ?(w switch{1=>BlockIlMeta.mFastAlu8,2=>BlockIlMeta.mFastAlu16,4=>BlockIlMeta.mFastAlu32,_=>BlockIlMeta.mFastAlu64})
+            :(w switch{1=>BlockIlMeta.mAlu8NI,2=>BlockIlMeta.mAlu16NI,4=>BlockIlMeta.mAlu32NI,_=>BlockIlMeta.mAlu64NI});
         MethodInfo? fastSpecAlu(int sub,int w)=>inlineHot
-            ?(w switch{4=>sub switch{0=>mFastAdd32,1=>mFastOr32,4=>mFastAnd32,5=>mFastSub32,6=>mFastXor32,_=>null},8=>sub switch{0=>mFastAdd64,1=>mFastOr64,4=>mFastAnd64,5=>mFastSub64,6=>mFastXor64,_=>null},_=>null})
-            :(w switch{4=>sub switch{0=>mAdd32NI,1=>mOr32NI,4=>mAnd32NI,5=>mSub32NI,6=>mXor32NI,_=>null},8=>sub switch{0=>mAdd64NI,1=>mOr64NI,4=>mAnd64NI,5=>mSub64NI,6=>mXor64NI,_=>null},_=>null});
-        MethodInfo incDecMethod=inlineHot?mFastIncDec:mIncDecNI;
-        MethodInfo negMethod=inlineHot?mFastNeg:mNegNI;
-        MethodInfo shiftMethod=inlineHot?mFastShift:mShiftNI;
-        MethodInfo imulMethod=inlineHot?mFastImul:mImulNI;
-        MethodInfo simdMovMethod=inlineHot?mExecSimdMov:mExecSimdMovNI;
+            ?(w switch{4=>sub switch{0=>BlockIlMeta.mFastAdd32,1=>BlockIlMeta.mFastOr32,4=>BlockIlMeta.mFastAnd32,5=>BlockIlMeta.mFastSub32,6=>BlockIlMeta.mFastXor32,_=>null},8=>sub switch{0=>BlockIlMeta.mFastAdd64,1=>BlockIlMeta.mFastOr64,4=>BlockIlMeta.mFastAnd64,5=>BlockIlMeta.mFastSub64,6=>BlockIlMeta.mFastXor64,_=>null},_=>null})
+            :(w switch{4=>sub switch{0=>BlockIlMeta.mAdd32NI,1=>BlockIlMeta.mOr32NI,4=>BlockIlMeta.mAnd32NI,5=>BlockIlMeta.mSub32NI,6=>BlockIlMeta.mXor32NI,_=>null},8=>sub switch{0=>BlockIlMeta.mAdd64NI,1=>BlockIlMeta.mOr64NI,4=>BlockIlMeta.mAnd64NI,5=>BlockIlMeta.mSub64NI,6=>BlockIlMeta.mXor64NI,_=>null},_=>null});
+        MethodInfo incDecMethod=inlineHot?BlockIlMeta.mFastIncDec:BlockIlMeta.mIncDecNI;
+        MethodInfo negMethod=inlineHot?BlockIlMeta.mFastNeg:BlockIlMeta.mNegNI;
+        MethodInfo shiftMethod=inlineHot?BlockIlMeta.mFastShift:BlockIlMeta.mShiftNI;
+        MethodInfo imulMethod=inlineHot?BlockIlMeta.mFastImul:BlockIlMeta.mImulNI;
+        MethodInfo simdMovMethod=inlineHot?BlockIlMeta.mExecSimdMov:BlockIlMeta.mExecSimdMovNI;
         MethodInfo read8M=readMethod(8),write8M=writeMethod(8);
 
         void emitMaterializeFusedFlags(RegionNode fn){
@@ -542,7 +544,7 @@ internal sealed partial class Cpu
         void emitCheckReadFault(int nodeId,int i,int relOff){
             var fl=il.DefineLabel();
             coldFaults.Add((fl,nodeId,i,relOff));
-            il.Emit(OpCodes.Ldloc,mmuLoc!);il.Emit(OpCodes.Ldfld,fFaulted);il.Emit(OpCodes.Brtrue,fl);
+            il.Emit(OpCodes.Ldloc,mmuLoc!);il.Emit(OpCodes.Ldfld,BlockIlMeta.fFaulted);il.Emit(OpCodes.Brtrue,fl);
         }
         void emitReadToTmp(in Micro o,int w,int nodeId,int i,int nodeRelOff){
             il.Emit(OpCodes.Ldloc,mmuLoc!);emitEa(o,nodeRelOff);il.Emit(OpCodes.Call,readMethod(w));il.Emit(OpCodes.Stloc,tmpLoc);
@@ -570,7 +572,7 @@ internal sealed partial class Cpu
         }
         void emitCondValue(int c){
             int cc=c>>1;bool inv=(c&1)!=0;
-            self();il.Emit(OpCodes.Ldfld,fFlags);
+            self();il.Emit(OpCodes.Ldfld,BlockIlMeta.fFlags);
             if(cc<=5){
                 int mask=cc switch{0=>2048,1=>1,2=>64,3=>65,4=>128,_=>4};
                 integer(mask);il.Emit(OpCodes.And);
@@ -595,7 +597,7 @@ internal sealed partial class Cpu
             int cc=c>>1;bool inv=(c&1)!=0;
             if(cc<=5){
                 int mask=cc switch{0=>2048,1=>1,2=>64,3=>65,4=>128,_=>4};
-                self();il.Emit(OpCodes.Ldfld,fFlags);integer(mask);il.Emit(OpCodes.And);
+                self();il.Emit(OpCodes.Ldfld,BlockIlMeta.fFlags);integer(mask);il.Emit(OpCodes.And);
                 il.Emit(inv?OpCodes.Brtrue:OpCodes.Brfalse,target);
             }else{
                 emitCondValue(c);il.Emit(OpCodes.Brfalse,target);
@@ -605,7 +607,7 @@ internal sealed partial class Cpu
             int nOps=u.Ops.Length;
             if(targetId<0){
                 if(isFused)emitMaterializeFusedFlags(u);
-                self();emitPcPlus(exitDelta);il.Emit(OpCodes.Stfld,fRip);
+                self();emitPcPlus(exitDelta);il.Emit(OpCodes.Stfld,BlockIlMeta.fRip);
                 emitRetCount(nOps);
                 return;
             }
@@ -619,14 +621,14 @@ internal sealed partial class Cpu
             il.Emit(OpCodes.Br,nodeLabels[targetId]);
             il.MarkLabel(exitLbl);
             if(isFused)emitMaterializeFusedFlags(u);
-            self();emitPcPlus(exitDelta);il.Emit(OpCodes.Stfld,fRip);
+            self();emitPcPlus(exitDelta);il.Emit(OpCodes.Stfld,BlockIlMeta.fRip);
             emitFlushRegs();il.Emit(OpCodes.Ldarg_1);il.Emit(OpCodes.Ldloc,remLoc!);il.Emit(OpCodes.Sub);il.Emit(OpCodes.Ret);
         }
 
         // Prologue: load Cpu refs & cached GPRs once for the entire multi-block region
-        self();il.Emit(OpCodes.Ldfld,fR);il.Emit(OpCodes.Stloc,regsLoc);
-        if(usesMmu){self();il.Emit(OpCodes.Ldfld,fM);il.Emit(OpCodes.Stloc,mmuLoc!);}
-        self();il.Emit(OpCodes.Ldfld,fBlockPc);il.Emit(OpCodes.Stloc,pcLoc);
+        self();il.Emit(OpCodes.Ldfld,BlockIlMeta.fR);il.Emit(OpCodes.Stloc,regsLoc);
+        if(usesMmu){self();il.Emit(OpCodes.Ldfld,BlockIlMeta.fM);il.Emit(OpCodes.Stloc,mmuLoc!);}
+        self();il.Emit(OpCodes.Ldfld,BlockIlMeta.fBlockPc);il.Emit(OpCodes.Stloc,pcLoc);
         for(int k=0;k<16;k++)if(regLocs[k]!=null){rawSlot(k);il.Emit(OpCodes.Ldelem_I8);il.Emit(OpCodes.Stloc,regLocs[k]!);}
         if(needRem){il.Emit(OpCodes.Ldarg_1);il.Emit(OpCodes.Stloc,remLoc!);}
 
@@ -785,11 +787,11 @@ internal sealed partial class Cpu
                         }
                         break;
                     case Op.AluMemReg:
-                        self();integer(o.Sub);integer(w);emitEa(o,relOff);reg(o.Src);il.Emit(OpCodes.Call,mFastAluMem);
+                        self();integer(o.Sub);integer(w);emitEa(o,relOff);reg(o.Src);il.Emit(OpCodes.Call,BlockIlMeta.mFastAluMem);
                         emitWriteCheck(nk,i,relOff+o.Off,relOff+o.Next);
                         break;
                     case Op.AluMemImm:
-                        self();integer(o.Sub);integer(w);emitEa(o,relOff);imm(o.Imm2);il.Emit(OpCodes.Call,mFastAluMem);
+                        self();integer(o.Sub);integer(w);emitEa(o,relOff);imm(o.Imm2);il.Emit(OpCodes.Call,BlockIlMeta.mFastAluMem);
                         emitWriteCheck(nk,i,relOff+o.Off,relOff+o.Next);
                         break;
                     case Op.CmpMemReg:
@@ -878,7 +880,7 @@ internal sealed partial class Cpu
                         else{self();integer(o.Op==Op.Inc?0:5);integer(w);reg(d);il.Emit(OpCodes.Call,incDecMethod);il.Emit(OpCodes.Stloc,tmpLoc);storeRegFromTmp(d,w);}
                         break;
                     case Op.IncDecMem:
-                        self();integer(o.Sub);integer(w);emitEa(o,relOff);il.Emit(OpCodes.Call,mFastIncDecMem);
+                        self();integer(o.Sub);integer(w);emitEa(o,relOff);il.Emit(OpCodes.Call,BlockIlMeta.mFastIncDecMem);
                         emitWriteCheck(nk,i,relOff+o.Off,relOff+o.Next);
                         break;
                     case Op.ImulReg:
@@ -896,7 +898,7 @@ internal sealed partial class Cpu
                         self();integer(o.Sub);integer(w);integer(o.Src);
                         if(isMem)emitEa(o,relOff);else imm(0);
                         integer(isMem?1:0);
-                        il.Emit(OpCodes.Call,mFastMulDiv);
+                        il.Emit(OpCodes.Call,BlockIlMeta.mFastMulDiv);
                         if(isMem||o.Sub>=6){var fl=il.DefineLabel();coldFaults.Add((fl,nk,i,relOff+o.Off));il.Emit(OpCodes.Brtrue,fl);}
                         else il.Emit(OpCodes.Pop);
                         break;}
@@ -918,25 +920,25 @@ internal sealed partial class Cpu
                     case Op.BtReg:{
                         int k=o.Sub&7;
                         self();integer(k);integer(w);reg(d);if((o.Sub&0x80)!=0)imm(o.Val);else reg(o.Src);
-                        il.Emit(OpCodes.Call,mFastBtReg);
+                        il.Emit(OpCodes.Call,BlockIlMeta.mFastBtReg);
                         if(k!=4){il.Emit(OpCodes.Stloc,tmpLoc);storeRegFromTmp(d,w);}
                         else il.Emit(OpCodes.Pop);
                         break;}
                     case Op.BtMem:{
                         int k=o.Sub&0x47;bool isImm=(o.Sub&0x80)!=0;
                         self();integer(k);integer(w);emitEa(o,relOff);if(isImm)imm(o.Imm2);else reg(o.Src);integer(isImm?1:0);
-                        il.Emit(OpCodes.Call,mFastBtMem);
+                        il.Emit(OpCodes.Call,BlockIlMeta.mFastBtMem);
                         emitWriteCheck(nk,i,relOff+o.Off,relOff+o.Next);
                         break;}
                     case Op.BsfBsr:
                         if((o.ScaleSeg&0x10)!=0){emitReadToTmp(o,w,nk,i,relOff);}
                         self();integer(o.Sub);integer(w);integer(d);if((o.ScaleSeg&0x10)!=0)il.Emit(OpCodes.Ldloc,tmpLoc);else reg(o.Src);
-                        il.Emit(OpCodes.Call,mFastBsfBsr);
+                        il.Emit(OpCodes.Call,BlockIlMeta.mFastBsfBsr);
                         break;
                     case Op.Bswap:
                         reg(d);
-                        if(w==4){il.Emit(OpCodes.Conv_U4);il.Emit(OpCodes.Call,mRevU32);il.Emit(OpCodes.Conv_U8);}
-                        else{il.Emit(OpCodes.Call,mRevU64);}
+                        if(w==4){il.Emit(OpCodes.Conv_U4);il.Emit(OpCodes.Call,BlockIlMeta.mRevU32);il.Emit(OpCodes.Conv_U8);}
+                        else{il.Emit(OpCodes.Call,BlockIlMeta.mRevU64);}
                         storeRegVal(d);
                         break;
                     case Op.SignExt:
@@ -960,7 +962,7 @@ internal sealed partial class Cpu
                         storeRegFromTmp(o.Src,w);
                         break;
                     case Op.XchgMem:
-                        self();integer(w);integer(o.Src);emitEa(o,relOff);il.Emit(OpCodes.Call,mFastXchgMem);
+                        self();integer(w);integer(o.Src);emitEa(o,relOff);il.Emit(OpCodes.Call,BlockIlMeta.mFastXchgMem);
                         emitWriteCheck(nk,i,relOff+o.Off,relOff+o.Next);
                         break;
                     case Op.Cmpxchg:case Op.Xadd:{
@@ -968,14 +970,14 @@ internal sealed partial class Cpu
                         self();integer(w);integer(d);integer(o.Src);
                         if(isMem)emitEa(o,relOff);else imm(0);
                         integer(isMem?1:0);
-                        il.Emit(OpCodes.Call,o.Op==Op.Cmpxchg?mFastCmpxchg:mFastXadd);
+                        il.Emit(OpCodes.Call,o.Op==Op.Cmpxchg?BlockIlMeta.mFastCmpxchg:BlockIlMeta.mFastXadd);
                         if(isMem)emitWriteCheck(nk,i,relOff+o.Off,relOff+o.Next);
                         else il.Emit(OpCodes.Pop);
                         break;}
                     case Op.Popcnt:
                         if((o.ScaleSeg&0x10)!=0){emitReadToTmp(o,w,nk,i,relOff);}
                         self();integer(w);integer(d);if((o.ScaleSeg&0x10)!=0)il.Emit(OpCodes.Ldloc,tmpLoc);else reg(o.Src);
-                        il.Emit(OpCodes.Call,mFastPopcnt);
+                        il.Emit(OpCodes.Call,BlockIlMeta.mFastPopcnt);
                         break;
                     case Op.SimdMov:{
                         bool isMem=(o.ScaleSeg&0x10)!=0;
@@ -994,7 +996,7 @@ internal sealed partial class Cpu
                         self();integer(o.Sub);integer(d);integer(o.Src);integer((byte)o.Imm2);
                         if(isMem)emitEa(o,relOff);else imm(0);
                         integer(isMem?1:0);
-                        il.Emit(OpCodes.Call,mExecSimdOp);
+                        il.Emit(OpCodes.Call,BlockIlMeta.mExecSimdOp);
                         if(isMem){var fl=il.DefineLabel();coldFaults.Add((fl,nk,i,relOff+o.Off));il.Emit(OpCodes.Brtrue,fl);}
                         else il.Emit(OpCodes.Pop);
                         break;}
@@ -1003,7 +1005,7 @@ internal sealed partial class Cpu
                         self();integer(w);integer(d);integer(o.Src);
                         if(isMem)emitEa(o,relOff);else imm(0);
                         integer(isMem?1:0);
-                        il.Emit(OpCodes.Call,mExecCrc32);
+                        il.Emit(OpCodes.Call,BlockIlMeta.mExecCrc32);
                         if(isMem){var fl=il.DefineLabel();coldFaults.Add((fl,nk,i,relOff+o.Off));il.Emit(OpCodes.Brtrue,fl);}
                         else il.Emit(OpCodes.Pop);
                         break;}
@@ -1012,7 +1014,7 @@ internal sealed partial class Cpu
                         self();integer(o.Sub);integer(w);integer(d);integer(o.Src);
                         if(isMem)emitEa(o,relOff);else imm(0);
                         integer(isMem?1:0);
-                        il.Emit(OpCodes.Call,mExecScalarFp);
+                        il.Emit(OpCodes.Call,BlockIlMeta.mExecScalarFp);
                         var fl=il.DefineLabel();coldFaults.Add((fl,nk,i,relOff+o.Off));il.Emit(OpCodes.Brtrue,fl);
                         break;}
                     case Op.VexOp:{
@@ -1020,7 +1022,7 @@ internal sealed partial class Cpu
                         self();integer(o.Sub);integer(w);integer(d);integer(o.Src);integer((int)(uint)o.Imm2);
                         if(isMem)emitEa(o,relOff);else imm(0);
                         integer(isMem?1:0);
-                        il.Emit(OpCodes.Call,mExecVexFast);
+                        il.Emit(OpCodes.Call,BlockIlMeta.mExecVexFast);
                         if(isMem){
                             bool isStore=o.Sub is 1 or 3 or 5 or 7 or 9 or 11;
                             if(isStore)emitWriteCheck(nk,i,relOff+o.Off,relOff+o.Next);
@@ -1075,7 +1077,7 @@ internal sealed partial class Cpu
                         il.Emit(OpCodes.Ldloc,mmuLoc!);il.Emit(OpCodes.Ldloc,tmpLoc);emitPcPlus(unchecked((ulong)(long)(relOff+o.Next)));il.Emit(OpCodes.Call,write8M);
                         integer(2);il.Emit(OpCodes.Beq,fl);
                         il.Emit(OpCodes.Ldloc,tmpLoc);storeRegVal(4);
-                        self();emitPcPlus(u.TargetDelta);il.Emit(OpCodes.Stfld,fRip);
+                        self();emitPcPlus(u.TargetDelta);il.Emit(OpCodes.Stfld,BlockIlMeta.fRip);
                         emitRetCount(i+1);
                         break;}
                     case Op.CallInd:{
@@ -1087,14 +1089,14 @@ internal sealed partial class Cpu
                         il.Emit(OpCodes.Ldloc,mmuLoc!);il.Emit(OpCodes.Ldloc,tmpLoc);emitPcPlus(unchecked((ulong)(long)(relOff+o.Next)));il.Emit(OpCodes.Call,write8M);
                         integer(2);il.Emit(OpCodes.Beq,fl);
                         il.Emit(OpCodes.Ldloc,tmpLoc);storeRegVal(4);
-                        self();il.Emit(OpCodes.Ldloc,tmp2Loc);il.Emit(OpCodes.Stfld,fRip);
+                        self();il.Emit(OpCodes.Ldloc,tmp2Loc);il.Emit(OpCodes.Stfld,BlockIlMeta.fRip);
                         emitRetCount(i+1);
                         break;}
                     case Op.JmpInd:
                         terminated=true;
                         if((o.ScaleSeg&0x10)!=0)emitReadToTmp(o,8,nk,i,relOff);
                         else{reg(o.Src);il.Emit(OpCodes.Stloc,tmpLoc);}
-                        self();il.Emit(OpCodes.Ldloc,tmpLoc);il.Emit(OpCodes.Stfld,fRip);
+                        self();il.Emit(OpCodes.Ldloc,tmpLoc);il.Emit(OpCodes.Stfld,BlockIlMeta.fRip);
                         emitRetCount(i+1);
                         break;
                     case Op.Ret:
@@ -1102,7 +1104,7 @@ internal sealed partial class Cpu
                         il.Emit(OpCodes.Ldloc,mmuLoc!);reg(4);il.Emit(OpCodes.Call,read8M);il.Emit(OpCodes.Stloc,tmpLoc);
                         emitCheckReadFault(nk,i,relOff+o.Off);
                         reg(4);imm(8+o.Val);il.Emit(OpCodes.Add);storeRegVal(4);
-                        self();il.Emit(OpCodes.Ldloc,tmpLoc);il.Emit(OpCodes.Stfld,fRip);
+                        self();il.Emit(OpCodes.Ldloc,tmpLoc);il.Emit(OpCodes.Stfld,BlockIlMeta.fRip);
                         emitRetCount(i+1);
                         break;
                     default:throw new InvalidDataException("unexpected x64 block op");
@@ -1115,7 +1117,7 @@ internal sealed partial class Cpu
         foreach(var (lbl,nodeId,idx,relOff) in coldFaults){
             il.MarkLabel(lbl);
             emitMaterializeDeferIfLooped(nodeId,idx);
-            self();emitPcPlus(unchecked((ulong)(long)relOff));il.Emit(OpCodes.Stfld,fRip);
+            self();emitPcPlus(unchecked((ulong)(long)relOff));il.Emit(OpCodes.Stfld,BlockIlMeta.fRip);
             emitFaultRet(idx);
         }
         foreach(var (lbl,nodeId,idx,relOff,relNext,rspMode) in coldWrites){
@@ -1124,12 +1126,12 @@ internal sealed partial class Cpu
             il.Emit(OpCodes.Ldloc,stLoc);il.Emit(OpCodes.Ldc_I4_1);il.Emit(OpCodes.Beq,isSmc);
             emitMaterializeDeferIfLooped(nodeId,idx);
             if(rspMode==2){il.Emit(OpCodes.Ldloc,tmpLoc);storeRegVal(4);}
-            self();emitPcPlus(unchecked((ulong)(long)relOff));il.Emit(OpCodes.Stfld,fRip);
+            self();emitPcPlus(unchecked((ulong)(long)relOff));il.Emit(OpCodes.Stfld,BlockIlMeta.fRip);
             emitFaultRet(idx);
             il.MarkLabel(isSmc);
             emitMaterializeDeferIfLooped(nodeId,idx);
             if(rspMode==1){il.Emit(OpCodes.Ldloc,tmpLoc);storeRegVal(4);}
-            self();emitPcPlus(unchecked((ulong)(long)relNext));il.Emit(OpCodes.Stfld,fRip);
+            self();emitPcPlus(unchecked((ulong)(long)relNext));il.Emit(OpCodes.Stfld,BlockIlMeta.fRip);
             emitRetCount(idx+1);
         }
 

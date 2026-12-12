@@ -75,6 +75,10 @@ static int chrix_read_path_file(const wchar_t *filePath,wchar_t *outPath,size_t 
 }
 static void chrix_resolve_kernel_path(wchar_t *path,size_t cap,wchar_t *slash){
     wchar_t refPath[4096];
+    if(chrix_read_path_file(L"kernel.path",refPath,4096)){
+        wcscpy_s(path,cap,refPath);
+        return;
+    }
     wcscpy_s(slash+1,cap-(size_t)(slash+1-path),L"kernel.path");
     if(chrix_read_path_file(path,refPath,4096)){
         wcscpy_s(path,cap,refPath);
@@ -262,4 +266,228 @@ __declspec(dllexport) int g3_io_resume(uint32_t tag,uint32_t result,uint32_t irq
     if(parked)return 256;if(io_fiber)return 257;completed=1;
     if(vcpu_tls.cpu_id==0){fprintf(stderr,"[chrix] returned to original stack; reason=%d switches=%llu\n",reason,switches);fflush(stderr);}
     return ConvertFiberToThread()?reason:255;
+}
+
+#include <bcrypt.h>
+__declspec(dllexport) int g2_boot(const unsigned char *, unsigned, const char *, unsigned, HANDLE, HANDLE);
+static int g2_warmup_kernel_only(uint32_t id);
+
+static int chrix_sha256_digest_eq(const uint8_t *data, size_t len, const char *hex64) {
+    if (!hex64 || strlen(hex64) != 64) return 0;
+    BCRYPT_ALG_HANDLE alg = NULL; BCRYPT_HASH_HANDLE hash = NULL;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) < 0) return 0;
+    int ok = 0;
+    if (BCryptCreateHash(alg, &hash, NULL, 0, NULL, 0, 0) >= 0) {
+        if (BCryptHashData(hash, (PUCHAR)data, (ULONG)len, 0) >= 0) {
+            uint8_t digest[32];
+            if (BCryptFinishHash(hash, digest, 32, 0) >= 0) {
+                static const char H[] = "0123456789abcdef";
+                ok = 1;
+                for (int i = 0; i < 32; i++) {
+                    char a = hex64[2 * i], b = hex64[2 * i + 1];
+                    if (a >= 'A' && a <= 'Z') a += 32;
+                    if (b >= 'A' && b <= 'Z') b += 32;
+                    if (a != H[digest[i] >> 4] || b != H[digest[i] & 15]) { ok = 0; break; }
+                }
+            }
+        }
+        BCryptDestroyHash(hash);
+    }
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+__declspec(dllexport) int g3_verify_sha256(const uint8_t *data, uint32_t len, const char *hex64) {
+    return chrix_sha256_digest_eq(data, len, hex64);
+}
+__declspec(dllexport) int g3_stdin_live(void) {
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    if (!h || h == INVALID_HANDLE_VALUE) return 0;
+    DWORD ft = GetFileType(h);
+    if (ft == FILE_TYPE_PIPE) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) return 0;
+        return 1;
+    }
+    return ft == FILE_TYPE_DISK ? 1 : 0;
+}
+
+typedef uint32_t (*pfn_u32_t)(void);
+typedef int (*pfn_run_t)(void *);
+typedef void (*pfn_mark_t)(uint32_t, uint32_t);
+typedef void (*pfn_inv_t)(uint32_t);
+typedef int (*pfn_enable_dj_t)(void *, void *, void *, uint32_t);
+typedef void (*pfn_dj_stats_t)(uint32_t, uint64_t *, uint64_t *, uint64_t *, uint64_t *);
+typedef void (*pfn_prof_t)(uint64_t *);
+typedef void (*pfn_set_jc_t)(const void *, uint32_t, void *, uint32_t);
+static LONG g_jc_attached = 0;
+static uint64_t chrix_parse_u64_adv(const wchar_t **pp) {
+    const wchar_t *p = *pp;
+    uint64_t v = 0;
+    while (*p >= L'0' && *p <= L'9') { v = v * 10ULL + (uint64_t)(*p - L'0'); p++; }
+    if (*p == L',') p++;
+    *pp = p;
+    return v;
+}
+static void chrix_attach_jitcache_once(HMODULE mod) {
+    if (InterlockedCompareExchange(&g_jc_attached, 1, 0) != 0) return;
+    pfn_set_jc_t set_jc = (pfn_set_jc_t)(void *)GetProcAddress(mod, "chrix_aot_set_jitcache");
+    if (!set_jc) return;
+    wchar_t buf[256];
+    DWORD n = GetEnvironmentVariableW(L"CHRIX_JIT_CACHE", buf, 256);
+    if (n == 0 || n >= 256) return;
+    const wchar_t *p = buf;
+    uint64_t roH = chrix_parse_u64_adv(&p);
+    uint32_t roSz = (uint32_t)chrix_parse_u64_adv(&p);
+    uint64_t missH = chrix_parse_u64_adv(&p);
+    uint32_t missSz = (uint32_t)chrix_parse_u64_adv(&p);
+    const void *roView = NULL;
+    void *missView = NULL;
+    if (roH && roSz >= 32u) roView = MapViewOfFile((HANDLE)(uintptr_t)roH, FILE_MAP_READ, 0, 0, roSz);
+    if (missH && missSz >= 65536u) missView = MapViewOfFile((HANDLE)(uintptr_t)missH, FILE_MAP_WRITE, 0, 0, missSz);
+    if (roView || missView) set_jc(roView, roView ? roSz : 0u, missView, missView ? missSz : 0u);
+}
+
+typedef struct {
+    HMODULE mod;
+    pfn_run_t run;
+    pfn_mark_t mark;
+    pfn_inv_t inv;
+    pfn_dj_stats_t dj_stats;
+    pfn_prof_t prof;
+    uint32_t pages;
+    uint32_t entries;
+    uint32_t has_dynjit;
+} g3_aot_ctx;
+
+static g3_aot_ctx *g_async_aot_ctx = NULL;
+static HANDLE g_async_aot_thread = NULL;
+static wchar_t g_async_aot_path[4096];
+static uint32_t g_async_no_dj = 0;
+
+static g3_aot_ctx *load_aot_ctx(const wchar_t *path, uint32_t noDynJit) {
+    if (!path || !*path) return NULL;
+    HMODULE mod = LoadLibraryW(path);
+    if (!mod) return NULL;
+    pfn_u32_t abi = (pfn_u32_t)(void *)GetProcAddress(mod, "chrix_aot_abi_version");
+    pfn_u32_t pg = (pfn_u32_t)(void *)GetProcAddress(mod, "chrix_aot_page_count");
+    pfn_u32_t ent = (pfn_u32_t)(void *)GetProcAddress(mod, "chrix_aot_entry_count");
+    pfn_run_t run = (pfn_run_t)(void *)GetProcAddress(mod, "chrix_aot_run");
+    pfn_mark_t mark = (pfn_mark_t)(void *)GetProcAddress(mod, "chrix_aot_mark_code_frame");
+    pfn_inv_t inv = (pfn_inv_t)(void *)GetProcAddress(mod, "chrix_aot_invalidate_frame");
+    if (!abi || !pg || !ent || !run || !mark || !inv || abi() != 1u) { FreeLibrary(mod); return NULL; }
+    g3_aot_ctx *ctx = (g3_aot_ctx *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(g3_aot_ctx));
+    if (!ctx) { FreeLibrary(mod); return NULL; }
+    ctx->mod = mod; ctx->run = run; ctx->mark = mark; ctx->inv = inv;
+    ctx->pages = pg(); ctx->entries = ent();
+    ctx->prof = (pfn_prof_t)(void *)GetProcAddress(mod, "chrix_aot_prof");
+    if (!noDynJit) {
+        pfn_enable_dj_t en = (pfn_enable_dj_t)(void *)GetProcAddress(mod, "chrix_aot_enable_dynjit");
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        if (en && k32) {
+            void *va = (void *)GetProcAddress(k32, "VirtualAlloc");
+            void *vp = (void *)GetProcAddress(k32, "VirtualProtect");
+            void *vf = (void *)GetProcAddress(k32, "VirtualFree");
+            if (va && vp && vf && en(va, vp, vf, 448u) != 0) {
+                ctx->has_dynjit = 1;
+                ctx->dj_stats = (pfn_dj_stats_t)(void *)GetProcAddress(mod, "chrix_aot_dynjit_stats");
+                chrix_attach_jitcache_once(mod);
+            }
+        }
+    }
+    return ctx;
+}
+static HANDLE g_async_mach_thread = NULL;
+static int g_async_mach_ok = 0;
+static uint32_t g_async_mach_id = 0;
+static DWORD WINAPI aot_bg_thread(LPVOID unused) {
+    (void)unused;
+    g_async_aot_ctx = load_aot_ctx(g_async_aot_path, g_async_no_dj);
+    return 0;
+}
+static int g2_warmup_kernel_only(uint32_t id) {
+    if (!g3_select_machine(id)) return 0;
+    HMODULE hm = NULL;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)(void *)g2_warmup_kernel_only, &hm);
+    wchar_t kp[4096];
+    DWORD kn = GetModuleFileNameW(hm, kp, 4096);
+    if (kn > 0 && kn < 4096) {
+        wchar_t *sl = wcsrchr(kp, L'\\');
+        if (sl) { chrix_resolve_kernel_path(kp, 4096, sl); return LoadLibraryW(kp) != NULL ? 1 : 0; }
+    }
+    return 1;
+}
+static DWORD WINAPI mach_bg_thread(LPVOID unused) {
+    (void)unused;
+    g_async_mach_ok = g2_warmup_kernel_only(g_async_mach_id);
+    return 0;
+}
+__declspec(dllexport) void g3_begin_startup_async(uint32_t mach, const wchar_t *aotPath, uint32_t noDynJit) {
+    if (!g_async_mach_thread && !machine && (mach == 62u || mach == 183u)) {
+        g_async_mach_id = mach;
+        g_async_mach_thread = CreateThread(NULL, 0, mach_bg_thread, NULL, 0, NULL);
+    }
+    if (!g_async_aot_thread && aotPath && *aotPath) {
+        wcscpy_s(g_async_aot_path, 4096, aotPath);
+        g_async_no_dj = noDynJit;
+        g_async_aot_thread = CreateThread(NULL, 0, aot_bg_thread, NULL, 0, NULL);
+    }
+}
+__declspec(dllexport) int g3_finish_machine_async(uint32_t mach) {
+    if (g_async_mach_thread) {
+        WaitForSingleObject(g_async_mach_thread, INFINITE);
+        CloseHandle(g_async_mach_thread);
+        g_async_mach_thread = NULL;
+        return (g_async_mach_ok && g_async_mach_id == mach) ? 1 : 0;
+    }
+    if (machine == mach) return 1;
+    return g3_select_machine(mach);
+}
+__declspec(dllexport) void g3_aot_preload_async(const wchar_t *path, uint32_t noDynJit) {
+    if (g_async_aot_thread || !path || !*path) return;
+    wcscpy_s(g_async_aot_path, 4096, path);
+    g_async_no_dj = noDynJit;
+    g_async_aot_thread = CreateThread(NULL, 0, aot_bg_thread, NULL, 0, NULL);
+}
+__declspec(dllexport) void *g3_aot_open(const wchar_t *path, uint32_t noDynJit, uint32_t *outMeta4) {
+    g3_aot_ctx *ctx = NULL;
+    if (g_async_aot_thread && wcscmp(path, g_async_aot_path) == 0 && noDynJit == g_async_no_dj) {
+        WaitForSingleObject(g_async_aot_thread, INFINITE);
+        CloseHandle(g_async_aot_thread);
+        g_async_aot_thread = NULL;
+        ctx = g_async_aot_ctx;
+    } else {
+        ctx = load_aot_ctx(path, noDynJit);
+    }
+    if (!ctx) return NULL;
+    if (outMeta4) {
+        outMeta4[0] = ctx->pages; outMeta4[1] = ctx->entries; outMeta4[2] = ctx->has_dynjit; outMeta4[3] = ctx->prof ? 1u : 0u;
+    }
+    return ctx;
+}
+__declspec(dllexport) int g3_aot_run(void *ctx, void *state) { return ((g3_aot_ctx *)ctx)->run(state); }
+__declspec(dllexport) void g3_aot_mark(void *ctx, uint32_t vcpu, uint32_t frame) { ((g3_aot_ctx *)ctx)->mark(vcpu, frame); }
+__declspec(dllexport) void g3_aot_inv(void *ctx, uint32_t frame) { ((g3_aot_ctx *)ctx)->inv(frame); }
+__declspec(dllexport) void g3_aot_dynjit_stats(void *ctx, uint32_t vcpu, uint64_t *c, uint64_t *s, uint64_t *b, uint64_t *f) {
+    g3_aot_ctx *p = (g3_aot_ctx *)ctx;
+    if (p && p->dj_stats) p->dj_stats(vcpu, c, s, b, f); else { *c=*s=*b=*f=0; }
+}
+__declspec(dllexport) void g3_aot_prof(void *ctx, uint64_t *out12) {
+    g3_aot_ctx *p = (g3_aot_ctx *)ctx;
+    if (p && p->prof) p->prof(out12);
+}
+__declspec(dllexport) void *g3_aot_mod(void *ctx) { return ctx ? ((g3_aot_ctx *)ctx)->mod : NULL; }
+__declspec(dllexport) int g3_boot_section(void *secHandle, uint32_t size, const char *hex64, const char *cmdStr, uint32_t memoryMiB, uint32_t reqMachine, int verify) {
+    if (!secHandle || secHandle == INVALID_HANDLE_VALUE || size == 0) return 2;
+    void *view = MapViewOfFile((HANDLE)secHandle, FILE_MAP_READ, 0, 0, size);
+    CloseHandle((HANDLE)secHandle);
+    if (!view) return 2;
+    if (!g3_finish_machine_async(reqMachine)) { UnmapViewOfFile(view); return 252; }
+    int rc;
+    if (verify && !chrix_sha256_digest_eq((const uint8_t *)view, size, hex64)) {
+        rc = 3;
+    } else {
+        rc = g2_boot((const unsigned char *)view, size, cmdStr, memoryMiB, NULL, NULL);
+    }
+    UnmapViewOfFile(view);
+    return rc;
 }

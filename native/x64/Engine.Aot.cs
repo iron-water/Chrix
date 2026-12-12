@@ -16,26 +16,44 @@ internal sealed partial class Cpu
     const int AotExitCont = 0, AotExitBudget = 1, AotExitFallback = 2, AotExitFault = 3,
               AotExitSmc = 4, AotExitSyscall = 5, AotExitDe = 6, AotExitAlign = 7, AotExitMarkCode = 8;
 
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate uint AotU32Fn();
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void AotMarkFn(uint vcpuId, uint frame);
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void AotInvFn(uint frame);
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int AotRunFn(nint state);
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int AotEnableDynJitFn(nint valloc, nint vprotect, nint vfree, uint maxMiB);
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void AotDynJitStatsFn(uint vcpuId, out ulong compiles, out ulong steps, out ulong bytes, out ulong flushes);
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void AotProfFn([Out] ulong[] out12);
+    [DllImport("chrix-device-shim", ExactSpelling = true, CharSet = CharSet.Unicode)] static extern nint g3_aot_open(string path, uint noDynJit, [Out] uint[] meta4);
+    [DllImport("chrix-device-shim", ExactSpelling = true)] static extern int g3_aot_run(nint ctx, nint state);
+    [DllImport("chrix-device-shim", ExactSpelling = true)] static extern void g3_aot_mark(nint ctx, uint vcpuId, uint frame);
+    [DllImport("chrix-device-shim", ExactSpelling = true)] static extern void g3_aot_inv(nint ctx, uint frame);
+    [DllImport("chrix-device-shim", ExactSpelling = true)] static extern void g3_aot_dynjit_stats(nint ctx, uint vcpuId, out ulong compiles, out ulong steps, out ulong bytes, out ulong flushes);
+    [DllImport("chrix-device-shim", ExactSpelling = true)] static extern void g3_aot_prof(nint ctx, [Out] ulong[] out12);
+    [DllImport("chrix-device-shim", ExactSpelling = true)] static extern nint g3_aot_mod(nint ctx);
 
     sealed class AotLibrary
     {
-        internal readonly nint Handle;
-        internal readonly AotRunFn Run;
-        internal readonly AotMarkFn MarkCode;
-        internal readonly AotInvFn Invalidate;
-        internal readonly AotDynJitStatsFn? DynJitStats;
-        internal readonly AotProfFn? Prof;
-        internal readonly bool HasDynJit;
+        internal readonly nint Ctx, Handle;
+        internal readonly bool HasDynJit, HasProf;
         internal readonly uint Pages, Entries;
-        internal AotLibrary(nint h, AotRunFn r, AotMarkFn m, AotInvFn inv, uint pages, uint entries, bool hasDynJit, AotDynJitStatsFn? dynStats, AotProfFn? prof)
-        { Handle = h; Run = r; MarkCode = m; Invalidate = inv; Pages = pages; Entries = entries; HasDynJit = hasDynJit; DynJitStats = dynStats; Prof = prof; }
+        internal AotLibrary(nint ctx, nint h, uint pages, uint entries, bool hasDynJit, bool hasProf)
+        { Ctx = ctx; Handle = h; Pages = pages; Entries = entries; HasDynJit = hasDynJit; HasProf = hasProf; }
+        internal int Run(nint state) => g3_aot_run(Ctx, state);
+        internal void MarkCode(uint vcpuId, uint frame) => g3_aot_mark(Ctx, vcpuId, frame);
+        internal void Invalidate(uint frame) => g3_aot_inv(Ctx, frame);
+        internal void DynJitStats(uint vcpuId, out ulong c, out ulong s, out ulong b, out ulong f) { if (HasDynJit) g3_aot_dynjit_stats(Ctx, vcpuId, out c, out s, out b, out f); else { c = s = b = f = 0; } }
+        internal void Prof(ulong[] out12) { if (HasProf) g3_aot_prof(Ctx, out12); }
+    }
+
+    internal static string? FindDefaultAotPath()
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        if (!Sse42.IsSupported || !Avx2.IsSupported || !Fma.IsSupported || !Bmi1.IsSupported || !Bmi2.IsSupported || !Aes.IsSupported || !Pclmulqdq.IsSupported)
+            return null;
+        string local = Path.Combine(AppContext.BaseDirectory, "chrix-aot.dll");
+        if (File.Exists(local)) return local;
+        string pathFile = Path.Combine(Environment.CurrentDirectory, "aot.path");
+        if (!File.Exists(pathFile)) pathFile = Path.Combine(AppContext.BaseDirectory, "aot.path");
+        if (File.Exists(pathFile))
+        {
+            string candidate = File.ReadAllText(pathFile).Trim();
+            if (!string.IsNullOrEmpty(candidate) && Path.IsPathFullyQualified(candidate) && File.Exists(candidate))
+                return candidate;
+        }
+        return null;
     }
 
     [DllImport("chrix-device-shim", ExactSpelling = true)] static extern int g3_prefetch_module(nint hmod);
@@ -137,61 +155,21 @@ internal sealed partial class Cpu
 
     static AotLibrary? TryLoadAot(string? explicitPath)
     {
-        nint h = IntPtr.Zero;
+        string? target;
         if (explicitPath != null)
         {
-            if (!File.Exists(explicitPath) || !NativeLibrary.TryLoad(explicitPath, out h)) return null;
+            if (!File.Exists(explicitPath)) return null;
+            target = explicitPath;
         }
         else
         {
-            string? target = null;
-            string local = Path.Combine(AppContext.BaseDirectory, "chrix-aot.dll");
-            if (File.Exists(local)) target = local;
-            else
-            {
-                string pathFile = Path.Combine(AppContext.BaseDirectory, "aot.path");
-                if (File.Exists(pathFile))
-                {
-                    string candidate = File.ReadAllText(pathFile).Trim();
-                    if (!string.IsNullOrEmpty(candidate) && Path.IsPathFullyQualified(candidate) && File.Exists(candidate))
-                        target = candidate;
-                }
-            }
-            if (target == null || !NativeLibrary.TryLoad(target, out h)) return null;
+            target = FindDefaultAotPath();
+            if (target == null) return null;
         }
-        try
-        {
-            var abi = Marshal.GetDelegateForFunctionPointer<AotU32Fn>(NativeLibrary.GetExport(h, "chrix_aot_abi_version"));
-            if (abi() != 1u) { NativeLibrary.Free(h); return null; }
-            var pages = Marshal.GetDelegateForFunctionPointer<AotU32Fn>(NativeLibrary.GetExport(h, "chrix_aot_page_count"))();
-            var entries = Marshal.GetDelegateForFunctionPointer<AotU32Fn>(NativeLibrary.GetExport(h, "chrix_aot_entry_count"))();
-            var run = Marshal.GetDelegateForFunctionPointer<AotRunFn>(NativeLibrary.GetExport(h, "chrix_aot_run"));
-            var mark = Marshal.GetDelegateForFunctionPointer<AotMarkFn>(NativeLibrary.GetExport(h, "chrix_aot_mark_code_frame"));
-            var inv = Marshal.GetDelegateForFunctionPointer<AotInvFn>(NativeLibrary.GetExport(h, "chrix_aot_invalidate_frame"));
-            bool hasDynJit = false;
-            AotDynJitStatsFn? dynStats = null;
-            AotProfFn? profFn = null;
-            if (NativeLibrary.TryGetExport(h, "chrix_aot_prof", out nint prPtr))
-                profFn = Marshal.GetDelegateForFunctionPointer<AotProfFn>(prPtr);
-            if (Environment.GetEnvironmentVariable("CHRIX_NO_DYNJIT") != "1" &&
-                NativeLibrary.TryGetExport(h, "chrix_aot_enable_dynjit", out nint enPtr) &&
-                NativeLibrary.TryLoad("kernel32.dll", out nint k32) &&
-                NativeLibrary.TryGetExport(k32, "VirtualAlloc", out nint vaPtr) &&
-                NativeLibrary.TryGetExport(k32, "VirtualProtect", out nint vpPtr) &&
-                NativeLibrary.TryGetExport(k32, "VirtualFree", out nint vfPtr))
-            {
-                var enFn = Marshal.GetDelegateForFunctionPointer<AotEnableDynJitFn>(enPtr);
-                hasDynJit = enFn(vaPtr, vpPtr, vfPtr, 448u) != 0;
-                if (hasDynJit && NativeLibrary.TryGetExport(h, "chrix_aot_dynjit_stats", out nint stPtr))
-                    dynStats = Marshal.GetDelegateForFunctionPointer<AotDynJitStatsFn>(stPtr);
-            }
-            return new AotLibrary(h, run, mark, inv, pages, entries, hasDynJit, dynStats, profFn);
-        }
-        catch
-        {
-            NativeLibrary.Free(h);
-            return null;
-        }
+        uint[] meta = new uint[4];
+        nint ctx = g3_aot_open(target, Environment.GetEnvironmentVariable("CHRIX_NO_DYNJIT") == "1" ? 1u : 0u, meta);
+        if (ctx == IntPtr.Zero) return null;
+        return new AotLibrary(ctx, g3_aot_mod(ctx), meta[0], meta[1], meta[2] != 0, meta[3] != 0);
     }
 
     internal bool EnableAot(string? explicitPath = null, bool prefetch = false)
@@ -452,10 +430,10 @@ internal sealed partial class Cpu
     internal string DynJitStatsFragment()
     {
         var lib = aotLib;
-        if (lib == null || !lib.HasDynJit || lib.DynJitStats == null) return "";
+        if (lib == null || !lib.HasDynJit) return "";
         lib.DynJitStats(VcpuId, out ulong comp, out ulong stp, out ulong bytes, out ulong flushes);
         string s = $" dynJit=1 dynComp={comp} dynSteps={stp} dynKB={bytes >> 10} dynFlush={flushes}";
-        if (lib.Prof != null)
+        if (lib.HasProf)
         {
             ulong[] p = new ulong[12];
             lib.Prof(p);

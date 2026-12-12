@@ -39,8 +39,43 @@ static void unlink_handle(H &h,ULONGLONG deadline){FILE_DISPOSITION_INFO info{TR
 struct OwnedStage {
     struct File{fs::path name;BY_HANDLE_FILE_INFORMATION id{};H pin;bool removed=false;};
     GUID id{};std::wstring owner,reader,name;fs::path path;PSID sid=nullptr;bool ownsProfile=false,createdStage=false;
-    H stage,profileDir;std::vector<std::unique_ptr<File>> files;std::vector<std::unique_ptr<H>> externalPins;
-    ~OwnedStage(){if(sid)FreeSid(sid);} // no blind destructor retry or sweeping of an old path
+    H stage,profileDir;std::vector<std::unique_ptr<File>> files;std::vector<std::unique_ptr<H>> externalPins;PSID acSid=nullptr;
+    ~OwnedStage(){if(acSid)LocalFree(acSid);if(sid)FreeSid(sid);} // no blind destructor retry or sweeping of an old path
+    bool has_ac_rx_fast(const fs::path &p){
+        PACL dacl=nullptr;PSECURITY_DESCRIPTOR sd=nullptr;std::wstring s=p.wstring();
+        if(GetNamedSecurityInfoW(s.data(),SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,nullptr,nullptr,&dacl,nullptr,&sd)!=ERROR_SUCCESS)return false;
+        bool ok=false;
+        if(dacl&&acSid){
+            ACL_SIZE_INFORMATION info{};
+            if(GetAclInformation(dacl,&info,sizeof(info),AclSizeInformation)){
+                const DWORD need=FILE_GENERIC_READ|FILE_GENERIC_EXECUTE;
+                for(DWORD i=0;i<info.AceCount;i++){PACE_HEADER hdr=nullptr;
+                    if(GetAce(dacl,i,(LPVOID*)&hdr)&&hdr->AceType==ACCESS_ALLOWED_ACE_TYPE){
+                        auto *ace=(ACCESS_ALLOWED_ACE*)hdr;
+                        if(EqualSid(&ace->SidStart,acSid)&&((ace->Mask&need)==need)){ok=true;break;}
+                    }
+                }
+            }
+        }
+        if(sd)LocalFree(sd);return ok;
+    }
+    void grant_ac_rx(const fs::path &p,bool dir){
+        (void)&acl;
+        if(has_ac_rx_fast(p))return;
+        PACL oldDacl=nullptr,newDacl=nullptr;PSECURITY_DESCRIPTOR sd=nullptr;std::wstring s=p.wstring();
+        if(GetNamedSecurityInfoW(s.data(),SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,nullptr,nullptr,&oldDacl,nullptr,&sd)!=ERROR_SUCCESS)return;
+        EXPLICIT_ACCESSW ea{};
+        ea.grfAccessPermissions=FILE_GENERIC_READ|FILE_GENERIC_EXECUTE;
+        ea.grfAccessMode=GRANT_ACCESS;
+        ea.grfInheritance=dir?(CONTAINER_INHERIT_ACE|OBJECT_INHERIT_ACE):NO_INHERITANCE;
+        ea.Trustee.TrusteeForm=TRUSTEE_IS_SID;
+        ea.Trustee.ptstrName=(LPWSTR)acSid;
+        if(SetEntriesInAclW(1,&ea,oldDacl,&newDacl)==ERROR_SUCCESS){
+            SetNamedSecurityInfoW(s.data(),SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,nullptr,nullptr,newDacl,nullptr);
+            if(newDacl)LocalFree(newDacl);
+        }
+        if(sd)LocalFree(sd);
+    }
     static bool has_ac_rx(const fs::path &p){
         PACL dacl=nullptr;PSECURITY_DESCRIPTOR sd=nullptr;std::wstring s=p.wstring();
         if(GetNamedSecurityInfoW(s.data(),SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,nullptr,nullptr,&dacl,nullptr,&sd)!=ERROR_SUCCESS)return false;
@@ -75,12 +110,13 @@ struct OwnedStage {
         // session lifetime while keeping AppContainer strictly FRFX-only. Falls back to copy if ACL fails.
         {H probe;open_file(probe,src,GENERIC_READ|FILE_READ_ATTRIBUTES,FILE_SHARE_READ,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT);
          identity(probe.v,false);}
-        if(!has_ac_rx(src)){try{acl(src,owner,L"AC");}catch(...){}}
-        if(has_ac_rx(src)){
+        grant_ac_rx(src,false);
+        if(has_ac_rx_fast(src)){
             auto pin=std::make_unique<H>();
             open_file(*pin,src,GENERIC_READ|FILE_READ_ATTRIBUTES,FILE_SHARE_READ,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT);
             identity(pin->v,false);
-            std::wstring ws=fs::canonical(src).wstring();
+            wchar_t fbuf[4096];DWORD fn=GetFinalPathNameByHandleW(pin->v,fbuf,4096,FILE_NAME_NORMALIZED);
+            std::wstring ws=(fn>0&&fn<4096)?std::wstring(fbuf,fn):fs::canonical(src).wstring();
             int need=WideCharToMultiByte(CP_UTF8,0,ws.data(),(int)ws.size(),nullptr,0,nullptr,nullptr);
             if(need>0){std::string utf8((size_t)need,'\0');
                 if(WideCharToMultiByte(CP_UTF8,0,ws.data(),(int)ws.size(),utf8.data(),need,nullptr,nullptr)==need){
@@ -99,28 +135,115 @@ struct OwnedStage {
         out.close();open_file(f.pin,f.name,GENERIC_READ,FILE_SHARE_READ,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT);
         check(same(f.id,identity(f.pin.v,false)),"stage file changed");
     }
+    struct PinItem{std::unique_ptr<H> pin;std::string utf8;const wchar_t *leaf=nullptr;fs::path fallbackSrc;const wchar_t *fallbackCopy=nullptr;};
+    void prepare_pin(const fs::path &src,const wchar_t *pathLeaf,const wchar_t *copyLeaf,PinItem &out){
+        out.leaf=pathLeaf;out.fallbackSrc=src;out.fallbackCopy=copyLeaf;
+        grant_ac_rx(src,false);
+        auto pin=std::make_unique<H>();
+        open_file(*pin,src,GENERIC_READ|FILE_READ_ATTRIBUTES,FILE_SHARE_READ,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT);
+        identity(pin->v,false);
+        if(has_ac_rx_fast(src)){
+            wchar_t fbuf[4096];DWORD fn=GetFinalPathNameByHandleW(pin->v,fbuf,4096,FILE_NAME_NORMALIZED);
+            std::wstring ws=(fn>0&&fn<4096)?std::wstring(fbuf,fn):fs::canonical(src).wstring();
+            int need=WideCharToMultiByte(CP_UTF8,0,ws.data(),(int)ws.size(),nullptr,0,nullptr,nullptr);
+            if(need>0){
+                std::string utf8((size_t)need,'\0');
+                if(WideCharToMultiByte(CP_UTF8,0,ws.data(),(int)ws.size(),utf8.data(),need,nullptr,nullptr)==need){
+                    out.pin=std::move(pin);out.utf8=std::move(utf8);return;
+                }
+            }
+        }
+    }
+    struct BgPinArgs{
+        OwnedStage *self;fs::path base;unsigned machine;const wchar_t *kOv;const wchar_t *aOv;unsigned flags;
+        std::vector<PinItem> items;std::vector<std::unique_ptr<H>> extra;std::string err;
+    };
+    static DWORD WINAPI bg_pin_proc(LPVOID raw){
+        auto *a=(BgPinArgs*)raw;
+        try{
+            a->self->grant_ac_rx(a->base,true);
+            if(a->flags&8u){
+                PinItem pw;a->self->prepare_pin(a->base/L"Chrix.Worker.exe",L"worker.path",L"Chrix.Worker.exe",pw);
+                a->items.push_back(std::move(pw));
+                auto pin_opt=[&](const wchar_t *fname,bool req){
+                    std::error_code ec;fs::path fp=a->base/fname;
+                    if(!req&&!fs::exists(fp,ec))return;
+                    a->self->grant_ac_rx(fp,false);
+                    auto hp=std::make_unique<H>();open_file(*hp,fp,GENERIC_READ|FILE_READ_ATTRIBUTES,FILE_SHARE_READ,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT);
+                    identity(hp->v,false);a->extra.push_back(std::move(hp));
+                };
+                pin_opt(L"chrix-device-shim.dll",true);
+                if(!fs::exists(a->base/L"self-contained-v1")){
+                    pin_opt(L"Chrix.Worker.dll",true);
+                    pin_opt(L"Chrix.Worker.runtimeconfig.json",true);
+                    pin_opt(L"Chrix.Worker.deps.json",false);
+                    if(a->machine==183u)pin_opt(L"Chrix.Arm64.dll",false);
+                }
+            }
+            fs::path ksrc=(a->kOv&&*a->kOv)?fs::path(a->kOv):(a->machine==62?a->base.parent_path()/L"x64":a->base)/L"chrix-kernel.dll";
+            PinItem pk;a->self->prepare_pin(ksrc,L"kernel.path",L"chrix-kernel.dll",pk);
+            a->items.push_back(std::move(pk));
+            if(a->machine==62){
+                fs::path aotPath=(a->aOv&&*a->aOv&&fs::exists(fs::path(a->aOv)))?fs::path(a->aOv):((a->base.parent_path()/L"x64")/L"chrix-aot.dll");
+                if(fs::exists(aotPath)){
+                    PinItem pa;a->self->prepare_pin(aotPath,L"aot.path",L"chrix-aot.dll",pa);
+                    a->items.push_back(std::move(pa));
+                }
+            }
+        }catch(const std::exception &e){a->err=e.what();}
+        return 0;
+    }
     void prepare(const fs::path &base,const fs::path &initrd,unsigned machine,const wchar_t *kernelOverride=nullptr,const wchar_t *aotOverride=nullptr,unsigned flags=0){
-        H token;check(!!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token.v),"owner token");
-        auto elev=info(token.v,TokenElevation),u=info(token.v,TokenUser);
-        if(!(flags&1u))check(!((TOKEN_ELEVATION*)elev.data())->TokenIsElevated,"non-elevated owner required");
-        owner=sidtext(((TOKEN_USER*)u.data())->User.Sid);check(SUCCEEDED(CoCreateGuid(&id)),"new session GUID");name=profile_name(id);path=stage_path(id);
+        check(SUCCEEDED(CoCreateGuid(&id)),"new session GUID");name=profile_name(id);path=stage_path(id);
+        struct MetaPinArgs{OwnedStage *self;BgPinArgs bg;unsigned flags;std::string metaErr;};
+        MetaPinArgs ma{this,{this,base,machine,kernelOverride,aotOverride,flags,{},{},{}},flags,{}};
+        HANDLE bgTh=CreateThread(nullptr,0,[](LPVOID raw)->DWORD{
+            auto *m=(MetaPinArgs*)raw;
+            try{
+                H token;check(!!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token.v),"owner token");
+                auto elev=info(token.v,TokenElevation),u=info(token.v,TokenUser);
+                if(!(m->flags&1u))check(!((TOKEN_ELEVATION*)elev.data())->TokenIsElevated,"non-elevated owner required");
+                m->self->owner=sidtext(((TOKEN_USER*)u.data())->User.Sid);
+                ConvertStringSidToSidW(L"S-1-15-2-1",&m->self->acSid);
+                bg_pin_proc(&m->bg);
+            }catch(const std::exception &e){m->metaErr=e.what();}
+            return 0;
+        },&ma,0,nullptr);
+
         check(SUCCEEDED(CreateAppContainerProfile(name.c_str(),L"Chrix ephemeral worker",name.c_str(),nullptr,0,&sid)),"new session profile");ownsProfile=true;reader=sidtext(sid);
         PWSTR folder=nullptr;check(SUCCEEDED(GetAppContainerFolderPath(reader.c_str(),&folder)),"profile folder");fs::path pf(folder);CoTaskMemFree(folder);
         open_file(profileDir,pf,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT);
         identity(profileDir.v,true);
+
+        if(bgTh){WaitForSingleObject(bgTh,INFINITE);CloseHandle(bgTh);}
+        else{
+            H token;check(!!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token.v),"owner token");
+            auto elev=info(token.v,TokenElevation),u=info(token.v,TokenUser);
+            if(!(flags&1u))check(!((TOKEN_ELEVATION*)elev.data())->TokenIsElevated,"non-elevated owner required");
+            owner=sidtext(((TOKEN_USER*)u.data())->User.Sid);ConvertStringSidToSidW(L"S-1-15-2-1",&acSid);bg_pin_proc(&ma.bg);
+        }
+        if(!ma.metaErr.empty())throw std::runtime_error(ma.metaErr);
+        if(!ma.bg.err.empty())throw std::runtime_error(ma.bg.err);
+
         // Never expose a writable inherited DACL, even briefly, while acquiring the directory pin.
         auto dacl=L"D:P(A;;FA;;;SY)(A;;FA;;;"+owner+L")(A;;FRFX;;;"+reader+L")";
         PSECURITY_DESCRIPTOR sd=nullptr;check(!!ConvertStringSecurityDescriptorToSecurityDescriptorW(dacl.c_str(),SDDL_REVISION_1,&sd,nullptr),"stage DACL");
         SECURITY_ATTRIBUTES sa{sizeof(sa),sd,FALSE};BOOL created=CreateDirectoryW(path.c_str(),&sa);DWORD err=GetLastError();LocalFree(sd);SetLastError(err);check(!!created,"new session stage");createdStage=true;
         open_file(stage,path,DELETE|FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT);
         identity(stage.v,true);
-        for(auto f:{L"Chrix.Worker.exe",L"chrix-device-shim.dll"})copy(base/f,f);
-        if(!fs::exists(base/L"self-contained-v1"))for(auto f:{L"Chrix.Worker.dll",L"Chrix.Worker.runtimeconfig.json",L"Chrix.Worker.deps.json"})copy(base/f,f);
-        fs::path ksrc=(kernelOverride&&*kernelOverride)?fs::path(kernelOverride):(machine==62?base.parent_path()/L"x64":base)/L"chrix-kernel.dll";
-        stage_readonly_ref(ksrc,L"kernel.path",L"chrix-kernel.dll");
-        if(machine==62){
-            if(aotOverride&&*aotOverride&&fs::exists(fs::path(aotOverride)))stage_readonly_ref(fs::path(aotOverride),L"aot.path",L"chrix-aot.dll");
-            else{auto aot=(base.parent_path()/L"x64")/L"chrix-aot.dll";if(fs::exists(aot))stage_readonly_ref(aot,L"aot.path",L"chrix-aot.dll");}
+
+        for(auto &ep:ma.bg.extra)externalPins.push_back(std::move(ep));
+        if(!(flags&8u)){
+            for(auto f:{L"Chrix.Worker.exe",L"chrix-device-shim.dll"})copy(base/f,f);
+            if(!fs::exists(base/L"self-contained-v1")){
+                for(auto f:{L"Chrix.Worker.dll",L"Chrix.Worker.runtimeconfig.json"})copy(base/f,f);
+                if(fs::exists(base/L"Chrix.Worker.deps.json"))copy(base/L"Chrix.Worker.deps.json",L"Chrix.Worker.deps.json");
+                if(machine==183u&&fs::exists(base/L"Chrix.Arm64.dll"))copy(base/L"Chrix.Arm64.dll",L"Chrix.Arm64.dll");
+            }
+        }
+        for(auto &pi:ma.bg.items){
+            if(pi.pin){externalPins.push_back(std::move(pi.pin));write_text(pi.leaf,pi.utf8);}
+            else copy(pi.fallbackSrc,pi.fallbackCopy);
         }
         if(!(flags&4u)){
             if(flags&2u)stage_readonly_ref(initrd,L"initrd.path",L"boot.cpio");
@@ -167,16 +290,20 @@ extern "C" __declspec(dllexport) int chrix_runtime_owner_ex2(const wchar_t *runt
     try{if(machine!=183&&machine!=62)return 2;H job,parent;job.v=CreateJobObjectW(nullptr,nullptr);check(job.v!=nullptr,"new lifetime job");
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim{};lim.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         check(!!SetInformationJobObject(job.v,JobObjectExtendedLimitInformation,&lim,sizeof(lim)),"broker tree job limit");reply(std::to_string((uintptr_t)job.v).c_str());
-        char line[64];if(!fgets(line,sizeof(line),stdin))return 1;char *end=nullptr;parent.v=(HANDLE)(uintptr_t)strtoull(line,&end,10);
-        BOOL member=FALSE;check(end&&*end=='\n'&&parent.v&&IsProcessInJob(parent.v,job.v,&member)&&member,"broker not in owner job");
         OwnedStage state;bool cleaned=false;
-        try{state.prepare(runtime,initrd,machine,kernelOverride,aotOverride,flags);printf("%ls\n",id_text(state.id).c_str());fflush(stdout);
+        try{
+            state.prepare(runtime,initrd,machine,kernelOverride,aotOverride,flags);
+            char line[64];if(!fgets(line,sizeof(line),stdin))throw std::runtime_error("missing parent handle");
+            char *end=nullptr;parent.v=(HANDLE)(uintptr_t)strtoull(line,&end,10);
+            BOOL member=FALSE;check(end&&*end=='\n'&&parent.v&&IsProcessInJob(parent.v,job.v,&member)&&member,"broker not in owner job");
+            printf("%ls\n",id_text(state.id).c_str());fflush(stdout);
             if(wants_retirement(parent.v)){
                 check(WaitForSingleObject(parent.v,0)==WAIT_TIMEOUT&&active_count(job.v)==1,"broker still owns live children");
                 cleaned=state.retire();reply(cleaned?"retired":"refused");}
         }catch(const std::exception &e){fprintf(stderr,"[owner] %s\n",e.what());reply("refused");}
         // Even if EOF arrived early, do not retire another live generation. The guardian is
         // outside this job; it never kills a PID from disk or a caller-supplied job.
+        if(!parent.v){state.retire();return 1;}
         check(WaitForSingleObject(parent.v,INFINITE)==WAIT_OBJECT_0,"broker wait");
         if(active_count(job.v)){check(!!TerminateJobObject(job.v,1),"retire broker descendants");auto deadline=GetTickCount64()+15000;
             while(active_count(job.v)){check(GetTickCount64()<deadline,"descendants did not exit");Sleep(25);}}

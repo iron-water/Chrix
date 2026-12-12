@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <Optimize>true</Optimize>
+    <SemanticSource>$(MSBuildThisFileDirectory)../generated/Semantics.g.cs</SemanticSource>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../g3/managed/Chrix.Worker.csproj">
+      <Private>false</Private>
+    </ProjectReference>
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../managed/Engine.cs" Link="Cpu/Engine.cs" />
+    <Compile Include="../managed/BlockJit.cs" Link="Cpu/BlockJit.cs" />
+    <Compile Include="../managed/Fast.cs" Link="Cpu/Fast.cs" />
+    <Compile Include="../managed/Semantics.cs" Link="Cpu/Semantics.cs" />
+    <Compile Include="$(SemanticSource)" Link="Cpu/Semantics.g.cs" />
+  </ItemGroup>
+</Project>

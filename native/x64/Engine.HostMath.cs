@@ -12,16 +12,25 @@ internal sealed partial class Cpu
 {
     sealed record Form(int Id,int Imm,int Reg,int Rm,int Size,int Access,int Align,uint Flags,int Implicit,int Isa,bool Mmx,bool NoWait);
     sealed class Catalog {
-        internal readonly Dictionary<int,Form> Simd=[],X87=[];
-        internal readonly uint Cookie;internal readonly int Isa;
+        readonly Lazy<(Dictionary<int,Form> Simd,Dictionary<int,Form> X87,uint Cookie)> lazyTables;
+        internal uint Cookie=>0x35fed398u;
+        internal Dictionary<int,Form> Simd=>lazyTables.Value.Simd;
+        internal Dictionary<int,Form> X87=>lazyTables.Value.X87;
+        internal readonly int Isa;
         internal readonly (int A,int B,int C,int D) Vendor,Model;
-        internal Catalog(){using var stream=typeof(Cpu).Assembly.GetManifestResourceStream("Chrix.X64.math-forms.tsv")??throw new InvalidDataException("missing x64 source catalog");using var rd=new StreamReader(stream,Encoding.ASCII);string text=rd.ReadToEnd().Replace("\r\n","\n");
-            Cookie=BinaryPrimitives.ReadUInt32LittleEndian(SHA256.HashData(Encoding.ASCII.GetBytes("CHRXMAT1\n"+text)));Dictionary<string,int> s=[],x=[];int si=0,xi=0;
-            foreach(var line in text.Split('\n')){if(line==""||line.StartsWith('#'))continue;var f=line.Split(' ');int N(int i)=>int.Parse(f[i],CultureInfo.InvariantCulture);int key=Convert.ToInt32(f[1],16);
-                if(f[0]=="s"){string leaf=f[3]+":"+f[4];if(!s.TryGetValue(leaf,out int id)){id=si;s.Add(leaf,id);si+=N(4)==0?1:256;}
-                    Simd.Add(key,new(id,N(4),N(5),N(6),N(7),N(8),N(9),(uint)N(10),N(11),N(12),N(13)!=0,false));}
-                else{if(!x.TryGetValue(f[3],out int id)){id=xi++;x.Add(f[3],id);}X87.Add(key,new(id,0,0,0,N(4),N(5),0,(uint)N(6),0,N(8),false,N(7)!=0));}}
+        internal Catalog(){
             Vendor=X86Base.CpuId(0,0);Model=X86Base.CpuId(1,0);Isa=Sse3.IsSupported?(Ssse3.IsSupported?(Sse41.IsSupported?(Sse42.IsSupported?4:3):2):1):0;
+            lazyTables=new(()=>{
+                using var stream=typeof(Cpu).Assembly.GetManifestResourceStream("Chrix.X64.math-forms.tsv")??throw new InvalidDataException("missing x64 source catalog");using var rd=new StreamReader(stream,Encoding.ASCII);string text=rd.ReadToEnd().Replace("\r\n","\n");
+                uint ck=BinaryPrimitives.ReadUInt32LittleEndian(SHA256.HashData(Encoding.ASCII.GetBytes("CHRXMAT1\n"+text)));
+                if(ck!=0x35fed398u)throw new InvalidDataException("math-forms cookie mismatch");
+                Dictionary<int,Form> simd=[],x87=[];Dictionary<string,int> s=[],x=[];int si=0,xi=0;
+                foreach(var line in text.Split('\n')){if(line==""||line.StartsWith('#'))continue;var f=line.Split(' ');int N(int i)=>int.Parse(f[i],CultureInfo.InvariantCulture);int key=Convert.ToInt32(f[1],16);
+                    if(f[0]=="s"){string leaf=f[3]+":"+f[4];if(!s.TryGetValue(leaf,out int id)){id=si;s.Add(leaf,id);si+=N(4)==0?1:256;}
+                        simd.Add(key,new(id,N(4),N(5),N(6),N(7),N(8),N(9),(uint)N(10),N(11),N(12),N(13)!=0,false));}
+                    else{if(!x.TryGetValue(f[3],out int id)){id=xi++;x.Add(f[3],id);}x87.Add(key,new(id,0,0,0,N(4),N(5),0,(uint)N(6),0,N(8),false,N(7)!=0));}}
+                return (simd,x87,ck);
+            });
         }
     }
     [DllImport("chrix-device-shim",ExactSpelling=true)]static extern uint g5_math_version();

@@ -20,7 +20,7 @@ def main(a):
     d=Path(tempfile.mkdtemp(prefix='sys64-',dir=a.out.resolve()));home=d/'home';exe=b/'chrix.exe'
     env={**os.environ,'CHRIX_HOME':str(home)}
     for k in ('CHRIX_ASSETS','CHRIX_RUNTIME'):env.pop(k,None)
-    report={'bundleSha256':pin,'boots':[]};print('Evidence:',d,flush=True)
+    report={'bundleSha256':pin,'cpus':a.cpus,'boots':[]};print('Evidence:',d,flush=True)
     def cli(*args,ok=True,deadline=60):
         p=subprocess.run([exe,*args],cwd=d,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=deadline,creationflags=subprocess.CREATE_NO_WINDOW)
         if ok:gs.need(p.returncode==0,f'{args[0]}={p.returncode}: {p.stderr[-300:]!r} {p.stdout[-300:]!r}')
@@ -28,7 +28,9 @@ def main(a):
     @contextlib.contextmanager
     def boot(n,index):
         log=d/f'{index}-{n}.log';entry={'boot':index};report['boots'].append(entry);t0=time.monotonic()
-        with log.open('xb') as f,subprocess.Popen([exe,'start',n,'jit','--init','systemd'],cwd=d,env=env,stdin=subprocess.PIPE,stdout=f,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW) as p:
+        cmd=[exe,'start',n,'jit','--init','systemd']
+        if a.cpus>1:cmd.extend(['--cpus',str(a.cpus)])
+        with log.open('xb') as f,subprocess.Popen(cmd,cwd=d,env=env,stdin=subprocess.PIPE,stdout=f,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW) as p:
             try:
                 until=time.monotonic()+a.seconds
                 while time.monotonic()<until and p.poll() is None:
@@ -92,4 +94,5 @@ if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--bundle',type=Path,required=True);p.add_argument('--pin',type=gs.inventory_pin,required=True)
     p.add_argument('--out',type=Path,required=True);p.add_argument('--seconds',type=int,default=480)
+    p.add_argument('--cpus',type=int,default=1)
     sys.exit(main(p.parse_args()))

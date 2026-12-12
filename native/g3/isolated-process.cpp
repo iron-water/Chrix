@@ -21,13 +21,32 @@ struct ChrixLaunchOpts {
     unsigned cpuRateCapPct;    // 0 = uncapped, 1..95 = Job hard CPU rate cap (%)
     unsigned ioPriority;       // 0 = default, 2 = normal, 3 = high
     unsigned memPriority;      // 0 = default, 1..5 (MEMORY_PRIORITY_*)
+    HANDLE initrdSection;
+    unsigned initrdSize;
 };
 struct Session {
     PSID sid=nullptr;H job,child;HDESK desk=nullptr;
     unsigned long long appliedAffinity=0;
     unsigned appliedPriority=0,workerElevated=0,workerPid=0;
     unsigned appliedIoPriority=0,workingSetBoosted=0;
-    ~Session(){job.close();if(child.v)WaitForSingleObject(child.v,10000);if(desk)CloseDesktop(desk);if(sid)FreeSid(sid);}
+    chrix_jc::PreparedCache jc{};
+    bool jcCommitted=false;
+    ~Session(){
+        job.close();
+        if(child.v){
+            DWORD wr=WaitForSingleObject(child.v,10000);
+            if(!jcCommitted){
+                jcCommitted=true;
+                if(wr==WAIT_OBJECT_0) chrix_jc::commit(jc);
+                else chrix_jc::cleanup_handles(jc);
+            }
+        } else if(!jcCommitted){
+            jcCommitted=true;
+            chrix_jc::cleanup_handles(jc);
+        }
+        if(desk)CloseDesktop(desk);
+        if(sid)FreeSid(sid);
+    }
 };
 typedef LONG (NTAPI *NtSetInfoProcFn)(HANDLE,ULONG,PVOID,ULONG);
 static void try_boost_working_set(HANDLE child,unsigned ramMiB,Session *s){
@@ -100,7 +119,8 @@ static void apply_worker_scheduling(HANDLE job,HANDLE child,bool elevated,unsign
 extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HANDLE guardian,uintptr_t ownerJob,const wchar_t *arguments,unsigned ram,unsigned machine,HANDLE in,HANDLE out,HANDLE req,HANDLE rsp,const ChrixLaunchOpts *opts){
     auto s=std::make_unique<Session>();try{
         if(!id||!arguments||wcslen(arguments)>1500||wcschr(arguments,L'\n')||ram<48||ram>1536||(machine!=62&&machine!=183))return nullptr;
-        if(opts&&opts->size!=sizeof(ChrixLaunchOpts))return nullptr;
+        const bool hasInitSec=opts&&opts->size==sizeof(ChrixLaunchOpts);
+        if(opts&&!hasInitSec&&opts->size!=sizeof(ChrixLaunchOpts)-16)return nullptr;
         const bool allowElevated=opts&&(opts->flags&1u)!=0;
         const bool gcLargePages=opts&&(opts->flags&2u)!=0;
         const bool standbyMode=opts&&(opts->flags&16u)!=0;
@@ -116,22 +136,55 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
         H outer;check(!!DuplicateHandle(guardian,(HANDLE)ownerJob,GetCurrentProcess(),&outer.v,JOB_OBJECT_QUERY|JOB_OBJECT_ASSIGN_PROCESS,FALSE,0),"lifetime job");
         s->job.v=CreateJobObjectW(nullptr,nullptr);check(s->job.v!=nullptr,"job");JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim={};lim.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE|JOB_OBJECT_LIMIT_ACTIVE_PROCESS|JOB_OBJECT_LIMIT_PROCESS_MEMORY;lim.BasicLimitInformation.ActiveProcessLimit=1;lim.ProcessMemoryLimit=((SIZE_T)(standbyMode?1536u:ram)+768)<<20;check(!!SetInformationJobObject(s->job.v,JobObjectExtendedLimitInformation,&lim,sizeof(lim)),"job limits");
         STARTUPINFOEXW si={};si.StartupInfo.cb=sizeof(si);si.StartupInfo.lpDesktop=dname.data();si.StartupInfo.dwFlags=STARTF_USESTDHANDLES;si.StartupInfo.hStdInput=in;si.StartupInfo.hStdOutput=out;si.StartupInfo.hStdError=out;
-        HANDLE handles[5]={in,out,nullptr,nullptr,nullptr};DWORD handleCount=2;
+        auto exe=app/L"Chrix.Worker.exe";
+        auto readUtf8PathFile=[&](const fs::path &fp, fs::path &outP){
+            std::error_code ec2;
+            if(!fs::exists(fp,ec2))return false;
+            HANDLE fh=CreateFileW(fp.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+            if(fh==INVALID_HANDLE_VALUE)return false;
+            char fbuf[4096];DWORD rn=0;BOOL ok=ReadFile(fh,fbuf,sizeof(fbuf)-1,&rn,nullptr);CloseHandle(fh);
+            if(!ok||rn==0)return false;
+            fbuf[rn]=0;while(rn>0&&(fbuf[rn-1]=='\n'||fbuf[rn-1]=='\r'))fbuf[--rn]=0;
+            int wlen=MultiByteToWideChar(CP_UTF8,0,fbuf,-1,nullptr,0);
+            if(wlen<=1)return false;
+            std::wstring ws(wlen-1,0);MultiByteToWideChar(CP_UTF8,0,fbuf,-1,ws.data(),wlen);
+            outP=fs::path(ws);return true;
+        };
+        if(!fs::exists(exe)){
+            fs::path wp=app/L"worker.path";
+            readUtf8PathFile(wp,exe);
+        }
+        fs::path aotPath;
+        if(!readUtf8PathFile(app/L"aot.path",aotPath)){
+            std::error_code aec;
+            if(fs::exists(app/L"chrix-aot.dll",aec))aotPath=app/L"chrix-aot.dll";
+        }
+        HANDLE handles[8]={in,out,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr};DWORD handleCount=2;
         HANDLE ramSec=(!standbyMode&&opts&&opts->ramSection&&opts->ramSection!=INVALID_HANDLE_VALUE)?opts->ramSection:nullptr;
-        if(!standbyMode){handles[2]=req;handles[3]=rsp;handleCount=4;if(ramSec){handles[4]=ramSec;handleCount=5;}}
+        HANDLE initSec=(!standbyMode&&hasInitSec&&opts->initrdSection&&opts->initrdSection!=INVALID_HANDLE_VALUE&&opts->initrdSize>0)?opts->initrdSection:nullptr;
+        if(!standbyMode){handles[2]=req;handles[3]=rsp;handleCount=4;if(ramSec)handles[handleCount++]=ramSec;if(initSec)handles[handleCount++]=initSec;}
+        if(!standbyMode && machine==62u){
+            chrix_jc::prepare(exe,aotPath,s->jc);
+            if(s->jc.roChildSec && handleCount<8) handles[handleCount++]=s->jc.roChildSec;
+            if(s->jc.missSec && handleCount<8) handles[handleCount++]=s->jc.missSec;
+        }
         SIZE_T size=0;InitializeProcThreadAttributeList(nullptr,3,0,&size);Attr attr;attr.v=(LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(),0,size);check(attr.v&&InitializeProcThreadAttributeList(attr.v,3,0,&size),"startup attributes");si.lpAttributeList=attr.v;
         HANDLE jobs[]={outer.v,s->job.v};SECURITY_CAPABILITIES caps={};caps.AppContainerSid=s->sid;
         check(!!UpdateProcThreadAttribute(attr.v,0,PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,&caps,sizeof(caps),nullptr,nullptr),"capabilities");
         check(!!UpdateProcThreadAttribute(attr.v,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,handles,handleCount*sizeof(HANDLE),nullptr,nullptr),"pipe allowlist");
         check(!!UpdateProcThreadAttribute(attr.v,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,jobs,sizeof(jobs),nullptr,nullptr),"jobs at creation");
-        std::wstring env;auto add=[&](const std::wstring &x){env+=x;env.push_back(0);};for(const wchar_t *key:{L"ALLUSERSPROFILE",L"APPDATA",L"DOTNET_EnableDiagnostics",L"LOCALAPPDATA",L"PATH",L"ProgramData",L"ProgramFiles",L"ProgramFiles(x86)",L"ProgramW6432",L"SystemDrive",L"SystemRoot",L"TEMP",L"TMP",L"USERPROFILE",L"windir"}){if(wcscmp(key,L"DOTNET_EnableDiagnostics")==0){add(L"DOTNET_EnableDiagnostics=0");continue;}wchar_t v[2048];DWORD n=GetEnvironmentVariableW(wcscmp(key,L"PATH")?key:L"SystemRoot",v,2048);if(n&&n<2048)add(std::wstring(key)+L"="+v+(wcscmp(key,L"PATH")?L"":L"\\System32"));}if(gcLargePages){add(L"DOTNET_GCLargePages=1");add(L"DOTNET_GCHeapHardLimit=0x10000000");}env.push_back(0);
-        auto exe=app/L"Chrix.Worker.exe";
+        std::wstring env;auto add=[&](const std::wstring &x){env+=x;env.push_back(0);};for(const wchar_t *key:{L"ALLUSERSPROFILE",L"APPDATA",L"DOTNET_EnableDiagnostics",L"LOCALAPPDATA",L"PATH",L"ProgramData",L"ProgramFiles",L"ProgramFiles(x86)",L"ProgramW6432",L"SystemDrive",L"SystemRoot",L"TEMP",L"TMP",L"USERPROFILE",L"windir"}){if(wcscmp(key,L"DOTNET_EnableDiagnostics")==0){add(L"DOTNET_EnableDiagnostics=0");continue;}wchar_t v[2048];DWORD n=GetEnvironmentVariableW(wcscmp(key,L"PATH")?key:L"SystemRoot",v,2048);if(n&&n<2048)add(std::wstring(key)+L"="+v+(wcscmp(key,L"PATH")?L"":L"\\System32"));}if(gcLargePages){add(L"DOTNET_GCLargePages=1");add(L"DOTNET_GCHeapHardLimit=0x10000000");}
+        if(s->jc.roChildSec || s->jc.missSec){
+            add(L"CHRIX_JIT_CACHE="+std::to_wstring((uintptr_t)s->jc.roChildSec)+L","+std::to_wstring(s->jc.roBytes)+L","+std::to_wstring((uintptr_t)s->jc.missSec)+L","+std::to_wstring(CHRIX_JITMISS_SEC_BYTES));
+        }
+        env.push_back(0);
         std::wstring cmd;
         if(standbyMode){
             cmd=quoted(exe)+L" --standby "+std::to_wstring(machine);
         }else{
             cmd=quoted(exe)+L" --broker "+arguments+L" "+std::to_wstring((uintptr_t)rsp)+L" "+std::to_wstring((uintptr_t)req);
-            if(ramSec)cmd+=L" "+std::to_wstring((uintptr_t)ramSec);
+            if(ramSec||initSec)cmd+=L" "+std::to_wstring(ramSec?(uintptr_t)ramSec:0ULL);
+            if(initSec)cmd+=L" "+std::to_wstring((uintptr_t)initSec)+L" "+std::to_wstring(opts->initrdSize);
         }
         PROCESS_INFORMATION pi={};
         const DWORD cflags=EXTENDED_STARTUPINFO_PRESENT|CREATE_UNICODE_ENVIRONMENT|CREATE_SUSPENDED|(brokerElevated?DETACHED_PROCESS:CREATE_NO_WINDOW);
@@ -218,7 +271,7 @@ extern "C" __declspec(dllexport) int chrix_activate_standby(
         check(!!DuplicateHandle(GetCurrentProcess(),s->child.v,brokerProc.v,&bWait,SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,0),"dup worker wait handle");
         check(!!DuplicateHandle(GetCurrentProcess(),brokerProc.v,GetCurrentProcess(),&lWait,SYNCHRONIZE,FALSE,0),"dup local broker wait");
 
-        if(opts&&opts->size==sizeof(ChrixLaunchOpts))apply_worker_scheduling(s->job.v,s->child.v,poolElevated,ram,opts,s);
+        if(opts&&(opts->size==sizeof(ChrixLaunchOpts)||opts->size==sizeof(ChrixLaunchOpts)-16))apply_worker_scheduling(s->job.v,s->child.v,poolElevated,ram,opts,s);
 
         *outChildCin=(uintptr_t)cIn;
         *outChildCout=(uintptr_t)cOut;
@@ -252,5 +305,5 @@ extern "C" __declspec(dllexport) int chrix_query_worker_metrics(void *handle,uns
     if(pidOut)*pidOut=s->workerPid;
     return 1;
 }
-extern "C" __declspec(dllexport) unsigned chrix_wait(void *handle,unsigned ms,unsigned *code){auto s=(Session*)handle;if(!s||!code)return WAIT_FAILED;auto r=WaitForSingleObject(s->child.v,ms);if(r==WAIT_OBJECT_0){DWORD c;if(!GetExitCodeProcess(s->child.v,&c))return WAIT_FAILED;*code=c;}return r;}
+extern "C" __declspec(dllexport) unsigned chrix_wait(void *handle,unsigned ms,unsigned *code){auto s=(Session*)handle;if(!s||!code)return WAIT_FAILED;auto r=WaitForSingleObject(s->child.v,ms);if(r==WAIT_OBJECT_0){DWORD c;if(!GetExitCodeProcess(s->child.v,&c))return WAIT_FAILED;*code=c;if(!s->jcCommitted){s->jcCommitted=true;chrix_jc::commit(s->jc);}}return r;}
 extern "C" __declspec(dllexport) void chrix_close(void *handle){delete static_cast<Session*>(handle);}

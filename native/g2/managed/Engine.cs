@@ -3,7 +3,6 @@ using System.Runtime.CompilerServices;
 using System.Diagnostics;
 
 namespace Chrix.G2;
-internal enum Kind:uint {Budget,Syscall,Fault,Illegal,Breakpoint,Misaligned,Interrupt}
 internal sealed partial class Engine
 {
     internal readonly Semantics S; internal readonly Mmu M;internal readonly bool Jit;

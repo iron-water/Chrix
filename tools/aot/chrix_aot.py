@@ -30,6 +30,7 @@ from typing import Dict, List, Optional, Set, Tuple
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME_H = Path(__file__).resolve().parent / "aot_runtime.h"
 DYNJIT_H = Path(__file__).resolve().parent / "aot_dynjit.h"
+JITCACHE_H = Path(__file__).resolve().parent / "aot_jitcache.h"
 
 
 def resolve_wsl_rootfs(explicit: Optional[str] = None) -> str:
@@ -3782,6 +3783,7 @@ def main() -> int:
     args.work.mkdir(parents=True, exist_ok=True)
     (args.work / "aot_runtime.h").write_text(RUNTIME_H.read_text(encoding="utf-8"), encoding="utf-8")
     (args.work / "aot_dynjit.h").write_text(DYNJIT_H.read_text(encoding="utf-8"), encoding="utf-8")
+    (args.work / "aot_jitcache.h").write_text(JITCACHE_H.read_text(encoding="utf-8"), encoding="utf-8")
 
     all_pages: List[Tuple[bytes, int, int]] = []
     page_entries: List[List[Tuple[int, int, int, int, str]]] = []

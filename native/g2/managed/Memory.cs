@@ -23,12 +23,13 @@ internal sealed class Physical
     internal readonly long[] SharedCodeFrames;
     internal readonly int[] SharedFrameGen;
     internal long GlobalSmcEpoch;
+    internal long SharedCodeMarkEpoch;
     internal long DmaWriteEpoch;
     internal Action<uint>? OnDmaInvalidateCodeFrame{get;set;}
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void InvalidateCodeRange(uint p,int len){
         if(len<=0)return;
-        Interlocked.Increment(ref DmaWriteEpoch);
+        bool touchedCode=false;
         uint end=(uint)(((ulong)p+(uint)len-1UL)&~4095UL);
         for(uint f=p&~4095U;;f+=4096U){
             uint pg=f>>12;long mask=1L<<(int)(pg&63);
@@ -37,9 +38,11 @@ internal sealed class Physical
                 Interlocked.Increment(ref SharedFrameGen[pg]);
                 Interlocked.Increment(ref GlobalSmcEpoch);
                 OnDmaInvalidateCodeFrame?.Invoke(f);
+                touchedCode=true;
             }
             if(f>=end)break;
         }
+        if(touchedCode||IsSmp)Interlocked.Increment(ref DmaWriteEpoch);
     }
     [DllImport("chrix-device-shim",ExactSpelling=true)]static extern int g3_ram_cmpxchg(uint paddr,uint width,ulong expected,ulong desired,out ulong oldOut);
     [DllImport("chrix-device-shim",ExactSpelling=true)]static extern int g3_ram_xadd(uint paddr,uint width,ulong add,out ulong oldOut);
@@ -146,7 +149,7 @@ internal sealed class Mmu
     internal sealed class CodePage {internal readonly int[] Words=new int[1024];internal uint Frame;internal ulong Slice,Version;}
     readonly CodePage?[] codeFast=new CodePage[8192];readonly Dictionary<uint,CodePage> codeAll=new(4096);
     readonly long[] isCodeFrame;readonly int[] frameGen;readonly int[] previous=new int[1024];
-    ulong slice=1;ulong lastVa=ulong.MaxValue;CodePage? lastPage;long lastGlobalSmc;
+    ulong slice=1;ulong lastVa=ulong.MaxValue;CodePage? lastPage;long lastGlobalSmc;long lastSharedCodeMark;
     internal ulong WritesToCode;internal long WalkCount,WalkTicks,FaultCount,LastFaultTick,CodeReloads,CodeSliceChecks,CodeSliceTicks;
     internal bool Faulted,Misaligned,LastWalkWritable;internal ulong FaultVa;internal Access FaultAccess;
     internal bool TrackStats{get=>Ram.TrackStats;set=>Ram.TrackStats=value;}
@@ -155,7 +158,9 @@ internal sealed class Mmu
     internal void BeginSlice(bool bumpCodeSlice=true){
         Ram.Begin();if(bumpCodeSlice)slice++;lastVa=ulong.MaxValue;Faulted=false;Misaligned=false;
         long g=Volatile.Read(ref Ram.GlobalSmcEpoch);
-        if(g!=lastGlobalSmc){lastGlobalSmc=g;WritesToCode++;InvalidateWriteTlb();}
+        long cm=Volatile.Read(ref Ram.SharedCodeMarkEpoch);
+        if(g!=lastGlobalSmc){lastGlobalSmc=g;lastSharedCodeMark=cm;WritesToCode++;InvalidateWriteTlb();}
+        else if(cm!=lastSharedCodeMark){lastSharedCodeMark=cm;InvalidateWriteTlb();}
     }
     internal void EndSlice()=>Ram.Flush();
 
@@ -183,6 +188,7 @@ internal sealed class Mmu
         frameGen=ram.SharedFrameGen;
         isCodeFrame=ram.SharedCodeFrames;
         lastGlobalSmc=Volatile.Read(ref ram.GlobalSmcEpoch);
+        lastSharedCodeMark=Volatile.Read(ref ram.SharedCodeMarkEpoch);
     }
 
     internal void Context(ulong pgd,ulong serial){
@@ -495,6 +501,21 @@ internal sealed class Mmu
         }
         return false;
     }
+    internal bool RangeTouchesMappedCodeFrame(ulong va,ulong len){
+        if(len==0)return false;
+        if(len>65536||va>ulong.MaxValue-len)return true;
+        ulong end=(va+len-1)&~4095UL;
+        for(ulong p=va&~4095UL;p<=end;p+=4096){
+            ulong pg=p>>12;int idx=(int)pg&TlbMask;
+            if(WriteTag[idx]==(pg|WriteGenShift))continue;
+            uint frame;
+            if(ReadTag[idx]==(pg|GenShift))frame=ReadFrame[idx];
+            else if(ExecTag[idx]==(pg|GenShift))frame=ExecFrame[idx]&~1U;
+            else if(!TryPeekWalkFrame(p,out frame))continue;
+            if(IsCodeFrame(frame))return true;
+        }
+        return false;
+    }
     internal void InvalidateCodeRange(ulong va,ulong len){
         if(len==0||len>1048576||va>ulong.MaxValue-len)return;
         ulong end=(va+len-1)&~4095UL;
@@ -510,11 +531,11 @@ internal sealed class Mmu
     }
     [MethodImpl(MethodImplOptions.AggressiveInlining)]internal void MarkCodeFrame(uint frame){
         uint pg=frame>>12;long mask=1L<<(int)(pg&63);
-        if((Volatile.Read(ref isCodeFrame[pg>>6])&mask)==0){Interlocked.Or(ref isCodeFrame[pg>>6],mask);InvalidateWriteTlb();OnMarkCodeFrame?.Invoke(frame);}
+        if((Volatile.Read(ref isCodeFrame[pg>>6])&mask)==0){long prev=Interlocked.Or(ref isCodeFrame[pg>>6],mask);if((prev&mask)==0)Interlocked.Increment(ref Ram.SharedCodeMarkEpoch);InvalidateWriteTlb();OnMarkCodeFrame?.Invoke(frame);}
     }
     [MethodImpl(MethodImplOptions.NoInlining)]internal void MarkCodeFrameFromAot(uint frame){
         uint pg=frame>>12;long mask=1L<<(int)(pg&63);
-        if((Volatile.Read(ref isCodeFrame[pg>>6])&mask)==0){Interlocked.Or(ref isCodeFrame[pg>>6],mask);InvalidateWriteTlb();}
+        if((Volatile.Read(ref isCodeFrame[pg>>6])&mask)==0){long prev=Interlocked.Or(ref isCodeFrame[pg>>6],mask);if((prev&mask)==0)Interlocked.Increment(ref Ram.SharedCodeMarkEpoch);InvalidateWriteTlb();}
     }
     [MethodImpl(MethodImplOptions.NoInlining)]internal void NotifySmcFromAot(uint frame){
         uint pg=frame>>12;long mask=1L<<(int)(pg&63);
@@ -579,4 +600,13 @@ internal sealed class Mmu
         // Probe every byte's page before writing even the first byte.
         uint p2=TranslateWrite((a|4095UL)+1);for(int i=0;i<n;i++)Ram.DataWrite(TranslateWrite(a+(uint)i),1,v>>(8*i));Modified(p);Modified(p2);
     }
+}
+internal enum Kind:uint {Budget,Syscall,Fault,Illegal,Breakpoint,Misaligned,Interrupt}
+internal interface IArm64Vm
+{
+    ulong Steps { get; }
+    ulong CompiledSteps { get; }
+    Kind StepPacket(nint box, Func<nint, uint, uint, Physical> getRam, uint mib, bool jit,
+        ulong serial, ulong budget, ulong count, bool pending, ulong deadline,
+        ulong hostCpuVal, out uint dir, out ulong addr, out ulong insn, out ulong left, out ulong cnt);
 }

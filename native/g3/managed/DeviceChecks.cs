@@ -30,7 +30,7 @@ internal static class DeviceChecks
             var zdma=new Dma(zmem,first:8192,zero:4096);
             var zbuf=new byte[64];Array.Fill(zbuf,(byte)0xFF);
             zdma.Copy(4096,zbuf,0,64,false);
-            if(zbuf.Any(b=>b!=0))throw new Exception("zero-page DMA read did not return zeros");
+            if(Array.Exists(zbuf,b=>b!=0))throw new Exception("zero-page DMA read did not return zeros");
             var zs=new Sink();var zbus=new DeviceBus([zs]);
             void ZW(uint off,uint v)=>zbus.Access(zdma,0,off,4,true,v);
             ZW(112,1);ZW(112,3);ZW(36,1);ZW(32,1);ZW(112,11);ZW(48,0);ZW(56,4);ZW(128,8192+128);ZW(144,8192+256);ZW(160,8192+384);ZW(68,1);ZW(112,15);
