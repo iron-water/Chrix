@@ -378,6 +378,11 @@ internal static class Program
               .Append(",\"reads\":").Append(blk!=null?blk.Reads.ToString(ic):"null")
               .Append(",\"writes\":").Append(blk!=null?blk.Writes.ToString(ic):"null")
               .Append(",\"flush\":").Append(blk!=null?blk.Flushes.ToString(ic):"null")
+              .Append(",\"batches\":").Append(blk!=null?blk.Batches.ToString(ic):"null")
+              .Append(",\"maxBatch\":").Append(blk!=null?blk.MaxBatched.ToString(ic):"null")
+              .Append(",\"pipelined\":").Append(blk!=null?blk.Pipelined.ToString(ic):"null")
+              .Append(",\"pumpMs\":").Append(blk!=null?(blk.PumpTicks*1000.0/System.Diagnostics.Stopwatch.Frequency).ToString("F1",ic):"null")
+              .Append(",\"waitMs\":").Append(blk!=null?(blk.WaitTicks*1000.0/System.Diagnostics.Stopwatch.Frequency).ToString("F1",ic):"null")
               .Append('}');
         }
         sb.Append("]}");

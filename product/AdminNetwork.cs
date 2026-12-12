@@ -13,6 +13,7 @@ internal sealed class AdminNetworkScope : IDisposable
     string? winTunAdapterName;
     string? winTunNatName;
     CancellationTokenSource? natCts;
+    Task? natSetup;
     bool disposed;
 
     internal int ActiveRules => ruleNames.Count;
@@ -109,7 +110,7 @@ internal sealed class AdminNetworkScope : IDisposable
                 string adapter = scope.winTunAdapterName;
                 string nat = scope.winTunNatName;
                 CancellationToken ct = scope.natCts.Token;
-                _ = Task.Run(() => ConfigureWinTunInterface(adapter, nat, ct), ct);
+                scope.natSetup = Task.Run(() => ConfigureWinTunInterface(adapter, nat, ct), ct);
             }
             if (adminFirewall)
             {
@@ -149,6 +150,10 @@ internal sealed class AdminNetworkScope : IDisposable
                 $"if (-not (Get-NetNat -Name '{natName}' -ErrorAction SilentlyContinue)) {{ New-NetNat -Name '{natName}' -InternalIPInterfaceAddressPrefix '192.168.127.0/24' -ErrorAction SilentlyContinue | Out-Null }}");
             if (!cancel.IsCancellationRequested)
                 RunPowerShell(script, 20000);
+            // If the grant was revoked while the script ran, the NAT may already exist: remove it here
+            // so a fast revoke/exit never leaves Chrix-Temp-Nat-* behind on the host.
+            if (cancel.IsCancellationRequested)
+                RunPowerShell($"Remove-NetNat -Name '{natName}' -Confirm:$false -ErrorAction SilentlyContinue", 10000);
         }
         catch (Exception ex)
         {
@@ -198,7 +203,11 @@ internal sealed class AdminNetworkScope : IDisposable
     {
         if (disposed) return;
         disposed = true;
-        try { natCts?.Cancel(); natCts?.Dispose(); } catch { }
+        try { natCts?.Cancel(); } catch { }
+        // The WinTUN IP/NAT helper runs asynchronously; wait for it before removing the NAT, otherwise
+        // a revoke/exit that races the 4 s adapter poll can leave the temporary NAT behind on the host.
+        try { natSetup?.Wait(8000); } catch { }
+        try { natCts?.Dispose(); } catch { }
         if (!string.IsNullOrEmpty(winTunNatName))
         {
             try { RunPowerShell($"Remove-NetNat -Name '{winTunNatName}' -Confirm:$false -ErrorAction SilentlyContinue", 10000); }

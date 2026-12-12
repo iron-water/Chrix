@@ -27,7 +27,8 @@ internal sealed class Chain(Dma ram,List<Segment> segments,ushort head)
     internal int Count(bool write){int sum=0;for(int i=0;i<Parts.Count;i++){var s=Parts[i];if(s.Write==write)sum+=s.Size;}return sum;}
     internal byte[] Read(){var b=new byte[Count(false)];int off=0;foreach(var s in Parts){if(!s.Write){ram.Copy(s.Address,b,off,s.Size,false);off+=s.Size;}}return b;}
     internal void Write(byte[] b)=>Write(b,b.Length);
-    internal void Write(byte[] b,int count){if(count>Count(true))throw new InvalidDataException("short receive chain");int off=0;foreach(var s in Parts)if(s.Write&&off<count){int n=Math.Min(s.Size,count-off);ram.Copy(s.Address,b,off,n,true);off+=n;}}
+    internal void Write(byte[] b,int srcOffset,int count){if(count>Count(true))throw new InvalidDataException("short receive chain");int off=0;foreach(var s in Parts)if(s.Write&&off<count){int n=Math.Min(s.Size,count-off);ram.Copy(s.Address,b,srcOffset+off,n,true);off+=n;}}
+    internal void Write(byte[] b,int count){Write(b,0,count);}
     internal void LastByte(byte v){var s=Parts[^1];if(!s.Write||s.Size!=1)throw new InvalidDataException("no status byte");ram.Copy(s.Address,[v],0,1,true);}
 }
 internal sealed class VQueue
@@ -46,6 +47,10 @@ internal sealed class VQueue
         }
     }
     internal void Complete(Dma mem,Chain c,int len){if(len<0||len>c.Count(true))throw new InvalidDataException("used length");ulong p=Done+4+8UL*(Used%N);mem.W32(p,c.Head);mem.W32(p+4,(uint)len);Used++;Next++;mem.W16(Done+2,Used);}
+    // Claim removes the descriptor head from the driver-owned ring without completing it yet, so a
+    // batch of requests can be in flight concurrently; complete them later under the device gate.
+    internal Chain? Claim(Dma mem,(ulong p,ulong size)[] rings){var c=Peek(mem,rings);if(c!=null)Next++;return c;}
+    internal void CompleteClaimed(Dma mem,Chain c,int len){if(len<0||len>c.Count(true))throw new InvalidDataException("used length");ulong p=Done+4+8UL*(Used%N);mem.W32(p,c.Head);mem.W32(p+4,(uint)len);Used++;mem.W16(Done+2,Used);}
 }
 internal abstract class Virtio(uint deviceId,int queues,uint optionalFeatures)
 {
@@ -74,5 +79,5 @@ internal abstract class Virtio(uint deviceId,int queues,uint optionalFeatures)
     }
     internal void Fail(){Rejects++;Status|=64;Volatile.Write(ref Irq,Irq|2u);}
     protected abstract int? Handle(int index,Chain chain);
-    internal void Pump(Dma mem,(ulong p,ulong size)[] rings){if(!Configured)return;for(int i=0;i<Q.Length;i++){var q=Q[i];for(int batch=0;batch<128;batch++){var c=q.Peek(mem,rings);if(c==null)break;var n=Handle(i,c);if(n==null)break;q.Complete(mem,c,n.Value);Completions++;if((mem.U16(q.Avail)&1)==0)Volatile.Write(ref Irq,Irq|1u);}}}
+    internal virtual void Pump(Dma mem,(ulong p,ulong size)[] rings){if(!Configured)return;for(int i=0;i<Q.Length;i++){var q=Q[i];for(int batch=0;batch<128;batch++){var c=q.Peek(mem,rings);if(c==null)break;var n=Handle(i,c);if(n==null)break;q.Complete(mem,c,n.Value);Completions++;if((mem.U16(q.Avail)&1)==0)Volatile.Write(ref Irq,Irq|1u);}}}
 }
