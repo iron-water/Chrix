@@ -325,7 +325,11 @@ static inline void commit(PreparedCache &jc) {
                 const uint64_t *sh = &pageShas[static_cast<size_t>(me.page_idx) * 4u];
                 Key k{{sh[0], sh[1], sh[2], sh[3]}, me.off, cleanFlags};
                 if (keyToRecOff.find(k) != keyToRecOff.end()) continue;
-                if (recStream.size() + 65536u > CHRIX_JITCACHE_MAX_BYTES - 4u * 1024u * 1024u) break;
+                /* Reserve room for the slot table the merged blob will need, or the final total64 check
+                 * below rejects the whole write and the cache silently stops growing. */
+                uint64_t projSlots = 256u;
+                while (projSlots < (static_cast<uint64_t>(keysOrdered.size()) + 1u) * 2u + 16u && projSlots < (1u << 22)) projSlots <<= 1u;
+                if (sizeof(JitCacheHdr) + projSlots * sizeof(JitCacheSlot) + 8u + recStream.size() + 65536u > CHRIX_JITCACHE_MAX_BYTES) break;
 
                 uint32_t recBytes = 0;
                 if (pCompile(mh->pages[me.page_idx].bytes, me.off, cleanFlags,

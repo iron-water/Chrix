@@ -5050,6 +5050,8 @@ static void dyn_pf_sort_u64(uint64_t *a, int64_t lo, int64_t hi) { /* descending
         if (j - lo < hi - i) { dyn_pf_sort_u64(a, lo, j); lo = i; } else { dyn_pf_sort_u64(a, i, hi); hi = j; }
     }
 }
+static uint64_t g_jcp_hit, g_jcp_miss_ro, g_jcp_nonro, g_jcp_nosha, g_jcp_matfail;
+#define JCP_INC(v) __atomic_fetch_add(&(v), 1u, __ATOMIC_RELAXED)
 static void dyn_prof_dump(void) {
     DynShared *ds = g_prof_ds;
     if (!ds || !g_ps || !g_pf_write) return;
@@ -5081,7 +5083,7 @@ static void dyn_prof_dump(void) {
         } else if (rip >= dll && rip < dll + 0x400000u) {
             n_dll++; if (keys) keys[nk++] = (uint64_t)(rip - dll);
         } else {
-            n_other++; if (okeys) okeys[nok++] = (uint64_t)(rip & ~(uintptr_t)0xFFF);
+            n_other++; if (okeys) okeys[nok++] = (uint64_t)(rip & ~(uintptr_t)0xF); /* 16 B: names the Nt* syscall stub */
         }
     }
     dyn_pf_s("\n[asid] chg="); dyn_pf_u(g_ctxs[0].prof_sync_chg);
@@ -5090,6 +5092,8 @@ static void dyn_prof_dump(void) {
     dyn_pf_s(" diff_pgd="); dyn_pf_u(g_ctxs[0].prof_diff_pgd);
     dyn_pf_s(" range_ok="); dyn_pf_u(g_ctxs[0].prof_range_ok);
     dyn_pf_s(" range_pages="); dyn_pf_u(g_ctxs[0].prof_range_pages);
+    dyn_pf_s("\n[jcprof] hit="); dyn_pf_u(g_jcp_hit); dyn_pf_s(" miss_ro="); dyn_pf_u(g_jcp_miss_ro);
+    dyn_pf_s(" nonro="); dyn_pf_u(g_jcp_nonro); dyn_pf_s(" nosha="); dyn_pf_u(g_jcp_nosha); dyn_pf_s(" matfail="); dyn_pf_u(g_jcp_matfail);
     dyn_pf_s("\n[dynprof] samples="); dyn_pf_u(ns); dyn_pf_s(" jit="); dyn_pf_u(n_jit); dyn_pf_s(" cold="); dyn_pf_u(n_cold);
     dyn_pf_s(" stub="); dyn_pf_u(n_stub); dyn_pf_s(" dll="); dyn_pf_u(n_dll); dyn_pf_s(" other="); dyn_pf_u(n_other);
     dyn_pf_s(" traces="); dyn_pf_u(g_pt_n); dyn_pf_s(" dllbase="); dyn_pf_x(dll); dyn_pf_s("\n[dynprof-ops]");
@@ -5358,6 +5362,9 @@ bad_tpl:
     return 0;
 }
 
+#ifndef JCP_INC
+#define JCP_INC(v) do {} while (0)
+#endif
 /* Compile an ASLR-immune PIC intra-page trace starting at `start_pc` on verified physical `frame`.
  * Returns executable code pointer (inside strict-W^X RX slab) or NULL if first insn is unsupported. */
 static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv, const uint8_t *page_in,
@@ -5380,10 +5387,12 @@ static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv
             void *mc = NULL;
             if (th && dynjit_materialize_cached_trace(st, ctx, dv, start_pc, frame, fg, th, allow_flush, &mc)) {
                 if (code_out) *code_out = mc;
+                JCP_INC(g_jcp_hit);
                 return 1;
             }
-        }
-    }
+            if (th) JCP_INC(g_jcp_matfail); else JCP_INC(g_jcp_miss_ro);
+        } else JCP_INC(g_jcp_nosha);
+    } else if (!tpl_out) JCP_INC(g_jcp_nonro);
     #define DYN_IS_RO_TGT(TREL) (page_is_ro && ((TREL) > -(64LL << 20)) && ((TREL) < (64LL << 20)))
 
     /* Phase 1: Decode connected intra-page basic blocks (BFS up to DYN_MAX_BBS / DYN_MAX_INSNS) */
