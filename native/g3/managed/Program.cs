@@ -272,7 +272,7 @@ internal static class Program
                 long tr=bs.Stats&&vcpuId==0?System.Diagnostics.Stopwatch.GetTimestamp():0;if(bs.Stats&&vcpuId==0)bs.IoTicks+=tr-ti;
                 rc=g3_io_resume(IO(28),v,irq);if(bs.Stats&&vcpuId==0)bs.KernelTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-tr;continue;}
             int pktSize=Marshal.ReadInt32(box,4);
-            if(Marshal.ReadInt32(box)!=1||(pktSize!=920&&pktSize!=1184)||Field(48)>uint.MaxValue||Field(56)==0||Field(72)!=(bs.Mib<<20))throw new InvalidDataException("CPU packet");
+            if(Marshal.ReadInt32(box)!=1||(pktSize!=920&&pktSize!=1184&&pktSize!=1336)||Field(48)>uint.MaxValue||Field(56)==0||Field(72)!=(bs.Mib<<20))throw new InvalidDataException("CPU packet");
             if(x64==null){
                 x64=new(bs.GetRam((nint)Field(56),checked((uint)Field(64)),bs.Mib<<20,checked((uint)Field(80)))){VcpuId=vcpuId,EnableIl=bs.Jit,ReportFirstUnknown=bs.DecodeDiag,DiagnoseSyscalls=bs.SyscallDiag,DiagnoseStats=bs.Stats&&vcpuId==0,DiagnoseHotPages=bs.HotPages&&vcpuId==0,DiagnoseAotTrace=bs.AotTrace&&vcpuId==0};
                 if(!bs.RefMode){x64.EnableHostMath();if(bs.Jit&&!bs.NoAot)x64.EnableAot(prefetch:bs.PrefetchAot);}
@@ -335,7 +335,7 @@ internal static class Program
                 (uint v,uint irq)=bs.Bus.Access(dma,IO(8),IO(12),(int)IO(16),IO(20)!=0,IO(24));
                 rc=g3_io_resume(IO(28),v,irq);continue;}
             int pktSize=Marshal.ReadInt32(box,4);
-            if(Marshal.ReadInt32(box)!=1||(pktSize!=920&&pktSize!=1184)||Field(48)>uint.MaxValue||Field(56)==0||Field(72)!=(bs.Mib<<20))throw new InvalidDataException("CPU packet");
+            if(Marshal.ReadInt32(box)!=1||(pktSize!=920&&pktSize!=1184&&pktSize!=1336)||Field(48)>uint.MaxValue||Field(56)==0||Field(72)!=(bs.Mib<<20))throw new InvalidDataException("CPU packet");
             vm??=CreateArm64Vm();
             var ev=vm.StepPacket(box,GetArm64Ram,bs.Mib,bs.Jit,Field(16),Field(24),Field(32),Field(48)!=0,Field(88),Field(40),out uint dir,out ulong addr,out ulong insn,out ulong left,out ulong cnt);
             localHandoffs++;if(bs.Observe!=null)bs.Sample(ev);

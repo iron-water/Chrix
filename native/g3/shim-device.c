@@ -318,6 +318,7 @@ typedef void (*pfn_inv_t)(uint32_t);
 typedef int (*pfn_enable_dj_t)(void *, void *, void *, uint32_t);
 typedef void (*pfn_dj_stats_t)(uint32_t, uint64_t *, uint64_t *, uint64_t *, uint64_t *);
 typedef void (*pfn_prof_t)(uint64_t *);
+typedef void (*pfn_bind_tlb_t)(uint32_t, const volatile uint64_t *);
 typedef void (*pfn_set_jc_t)(const void *, uint32_t, void *, uint32_t);
 static LONG g_jc_attached = 0;
 static uint64_t chrix_parse_u64_adv(const wchar_t **pp) {
@@ -354,6 +355,7 @@ typedef struct {
     pfn_inv_t inv;
     pfn_dj_stats_t dj_stats;
     pfn_prof_t prof;
+    pfn_bind_tlb_t bind_tlb;
     uint32_t pages;
     uint32_t entries;
     uint32_t has_dynjit;
@@ -380,6 +382,7 @@ static g3_aot_ctx *load_aot_ctx(const wchar_t *path, uint32_t noDynJit) {
     ctx->mod = mod; ctx->run = run; ctx->mark = mark; ctx->inv = inv;
     ctx->pages = pg(); ctx->entries = ent();
     ctx->prof = (pfn_prof_t)(void *)GetProcAddress(mod, "chrix_aot_prof");
+    ctx->bind_tlb = (pfn_bind_tlb_t)(void *)GetProcAddress(mod, "chrix_aot_bind_tlb_log");
     if (!noDynJit) {
         pfn_enable_dj_t en = (pfn_enable_dj_t)(void *)GetProcAddress(mod, "chrix_aot_enable_dynjit");
         HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
@@ -464,7 +467,17 @@ __declspec(dllexport) void *g3_aot_open(const wchar_t *path, uint32_t noDynJit, 
     }
     return ctx;
 }
-__declspec(dllexport) int g3_aot_run(void *ctx, void *state) { return ((g3_aot_ctx *)ctx)->run(state); }
+/* The vCPU thread's g2_packet (shim-extra.c `box`) carries the kernel's flushed-range log; hand the DLL a
+ * read-only pointer to it once per thread. AotState.vcpu_id is at offset 772 (aot_runtime.h ABI assert). */
+static __declspec(thread) const void *g_tlb_bound_ctx;
+__declspec(dllexport) int g3_aot_run(void *ctx, void *state) {
+    g3_aot_ctx *c = (g3_aot_ctx *)ctx;
+    if (c->bind_tlb && g_tlb_bound_ctx != ctx) {
+        c->bind_tlb(*(const uint32_t *)((const uint8_t *)state + 772), (const volatile uint64_t *)&box.tlb_magic);
+        g_tlb_bound_ctx = ctx;
+    }
+    return c->run(state);
+}
 __declspec(dllexport) void g3_aot_mark(void *ctx, uint32_t vcpu, uint32_t frame) { ((g3_aot_ctx *)ctx)->mark(vcpu, frame); }
 __declspec(dllexport) void g3_aot_inv(void *ctx, uint32_t frame) { ((g3_aot_ctx *)ctx)->inv(frame); }
 __declspec(dllexport) void g3_aot_dynjit_stats(void *ctx, uint32_t vcpu, uint64_t *c, uint64_t *s, uint64_t *b, uint64_t *f) {

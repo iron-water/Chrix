@@ -114,6 +114,7 @@ typedef struct AotState {
     uint64_t tlb_walks;
 } AotState;
 _Static_assert(sizeof(AotState) == 808 && offsetof(AotState, xmm) == 168 && offsetof(AotState, ymmh) == 424 && offsetof(AotState, budget) == 680 && offsetof(AotState, pgd) == 720 && offsetof(AotState, aot_hits) == 776 && offsetof(AotState, tlb_walks) == 800, "AotState ABI layout");
+_Static_assert(offsetof(AotState, vcpu_id) == 772, "vcpu_id offset is read by native/g3/shim-device.c g3_aot_run");
 
 typedef struct AotCtx AotCtx;
 typedef int (*AotFunc)(AotState *st, AotCtx *ctx, uint64_t base_va, uint32_t entry_id);
@@ -256,6 +257,11 @@ typedef struct __attribute__((aligned(128))) AotCtx {
     uint64_t    prof_asid_hit;
     uint64_t    prof_same_pgd_serial;
     uint64_t    prof_diff_pgd;
+    /* Kernel flushed-range log (shim g2_packet tail, bound per vCPU thread by chrix_aot_bind_tlb_log):
+     * magic, base serial, n (>8 = full), lo[8], hi[8]. NULL = always take the full re-tag path. */
+    const volatile uint64_t *tlb_log;
+    uint64_t    prof_range_ok;
+    uint64_t    prof_range_pages;
 } AotCtx;
 
 #define AOT_CTX_RBX_BIAS      ((int32_t)offsetof(AotCtx, read_tlb))
@@ -552,6 +558,57 @@ static __forceinline void aot_check_code_frame_fresh(const AotState *st, AotCtx 
     aot_check_code_frame_fresh_slow(st, ctx, frame, pg, cur_ke);
 }
 
+#define AOT_TLB_LOG_MAGIC 0x31424C5458524843ULL /* "CHRXTLB1", native/g2/bridge/adapter.c */
+#define AOT_TLB_LOG_MAX   8u
+#define AOT_VPN_MASK      ((1ULL << 52) - 1ULL)
+static __forceinline void aot_drop_vpn(AotCtx *ctx, uint64_t vpn) {
+    uint32_t i = (uint32_t)vpn & AOT_TLB_MASK;
+    if ((ctx->read_tlb[i].tag & AOT_VPN_MASK) == vpn) ctx->read_tlb[i].tag = 0;
+    if ((ctx->write_tlb[i].tag & AOT_VPN_MASK) == vpn) ctx->write_tlb[i].tag = 0;
+    if ((ctx->exec_tag[i] & AOT_VPN_MASK) == vpn) ctx->exec_tag[i] = 0;
+}
+static __forceinline int aot_slot_in(uint64_t tag, const uint64_t *lo, const uint64_t *hi, uint32_t n) {
+    uint64_t vpn = tag & AOT_VPN_MASK;
+    for (uint32_t k = 0; k < n; k++) if (vpn >= lo[k] && vpn < hi[k]) return 1;
+    return 0;
+}
+/* Same pgd, serial advanced only by logged kw_flush_tlb_range calls: drop exactly the flushed pages from
+ * the soft TLBs and keep the generation, instead of re-tagging (and later re-walking) every entry.
+ * Everything keyed on exec_gen/ro_gen (link slots, pc_cache, RSB, page_ok) is still bumped. */
+static int aot_try_range_flush(AotState *st, AotCtx *ctx) {
+    const volatile uint64_t *log = ctx->tlb_log;
+    if (!log || log[0] != AOT_TLB_LOG_MAGIC) return 0;
+    uint64_t base = log[1], n = log[2];
+    if (n > AOT_TLB_LOG_MAX || (uint32_t)base != (uint32_t)ctx->serial || (uint32_t)(base + n) != (uint32_t)st->serial) return 0;
+    uint64_t lo[AOT_TLB_LOG_MAX], hi[AOT_TLB_LOG_MAX], pages = 0;
+    for (uint32_t k = 0; k < (uint32_t)n; k++) {
+        uint64_t a = log[3 + k], b = log[3 + AOT_TLB_LOG_MAX + k];
+        if (a >= b || (a >> 48) != 0 || (b >> 48) > 1) return 0; /* user half only */
+        lo[k] = a >> 12; hi[k] = (b + 4095u) >> 12; pages += hi[k] - lo[k];
+    }
+    if (pages <= AOT_TLB_SIZE) {
+        for (uint32_t k = 0; k < (uint32_t)n; k++)
+            for (uint64_t v = lo[k]; v < hi[k]; v++) aot_drop_vpn(ctx, v);
+    } else {
+        for (uint32_t i = 0; i < AOT_TLB_SIZE; i++) {
+            if (aot_slot_in(ctx->read_tlb[i].tag, lo, hi, (uint32_t)n)) ctx->read_tlb[i].tag = 0;
+            if (aot_slot_in(ctx->write_tlb[i].tag, lo, hi, (uint32_t)n)) ctx->write_tlb[i].tag = 0;
+            if (aot_slot_in(ctx->exec_tag[i], lo, hi, (uint32_t)n)) ctx->exec_tag[i] = 0;
+        }
+    }
+    aot_zero_fast(ctx->pmd_tag, sizeof(ctx->pmd_tag));
+    ctx->stk_r_tag = 1ULL;
+    ctx->stk_w_tag = 1ULL;
+    ctx->dual_va_alias = 0ULL;
+    aot_bump_exec_gen(ctx);
+    aot_bump_ro_gen(ctx);
+    ctx->serial = st->serial;
+    if (ctx->asid_active < AOT_ASID_CAP && ctx->asids[ctx->asid_active].valid) ctx->asids[ctx->asid_active].serial = st->serial;
+    ctx->prof_range_ok++;
+    ctx->prof_range_pages += pages;
+    return 1;
+}
+
 static void aot_sync_context(AotState *st, AotCtx *ctx, int force_recheck) {
     uint32_t gsmc = __atomic_load_n(&g_global_smc_epoch, __ATOMIC_ACQUIRE);
     uint32_t gro_smc = __atomic_load_n(&g_global_ro_smc_epoch, __ATOMIC_ACQUIRE);
@@ -589,7 +646,8 @@ static void aot_sync_context(AotState *st, AotCtx *ctx, int force_recheck) {
         a0->last_code_mark = gmark; a0->last_force_recheck = grecheck;
         a0->last_dyn_epoch = ctx->last_dyn_epoch; a0->asid_epoch = ctx->asid_epoch;
         a0->gen = 1u; a0->valid = 1u;
-    } else if (st->pgd != ctx->pgd || st->serial != ctx->serial) {
+    } else if ((st->pgd != ctx->pgd || st->serial != ctx->serial) &&
+               !(st->pgd == ctx->pgd && aot_try_range_flush(st, ctx))) {
         ctx->prof_sync_chg++;
         if (st->pgd == ctx->pgd) ctx->prof_same_pgd_serial++;
         else ctx->prof_diff_pgd++;
@@ -2566,6 +2624,10 @@ __declspec(dllexport) uint32_t chrix_aot_entry_count(void) { return g_aot_entry_
 __declspec(dllexport) void chrix_aot_mark_code_frame(uint32_t vcpu_id, uint32_t frame) {
     aot_set_code_frame(frame);
     if (vcpu_id < AOT_MAX_VCPUS) aot_invalidate_write_tlb(&g_ctxs[vcpu_id]);
+}
+/* Optional: the shim binds its thread-local packet's TLB log once per vCPU thread (read-only here). */
+__declspec(dllexport) void chrix_aot_bind_tlb_log(uint32_t vcpu_id, const volatile uint64_t *log) {
+    if (vcpu_id < AOT_MAX_VCPUS) g_ctxs[vcpu_id].tlb_log = log;
 }
 __declspec(dllexport) void chrix_aot_invalidate_frame(uint32_t frame) {
     aot_clear_code_frame_on_write(frame);

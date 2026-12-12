@@ -5088,6 +5088,8 @@ static void dyn_prof_dump(void) {
     dyn_pf_s(" hit="); dyn_pf_u(g_ctxs[0].prof_asid_hit);
     dyn_pf_s(" same_pgd="); dyn_pf_u(g_ctxs[0].prof_same_pgd_serial);
     dyn_pf_s(" diff_pgd="); dyn_pf_u(g_ctxs[0].prof_diff_pgd);
+    dyn_pf_s(" range_ok="); dyn_pf_u(g_ctxs[0].prof_range_ok);
+    dyn_pf_s(" range_pages="); dyn_pf_u(g_ctxs[0].prof_range_pages);
     dyn_pf_s("\n[dynprof] samples="); dyn_pf_u(ns); dyn_pf_s(" jit="); dyn_pf_u(n_jit); dyn_pf_s(" cold="); dyn_pf_u(n_cold);
     dyn_pf_s(" stub="); dyn_pf_u(n_stub); dyn_pf_s(" dll="); dyn_pf_u(n_dll); dyn_pf_s(" other="); dyn_pf_u(n_other);
     dyn_pf_s(" traces="); dyn_pf_u(g_pt_n); dyn_pf_s(" dllbase="); dyn_pf_x(dll); dyn_pf_s("\n[dynprof-ops]");

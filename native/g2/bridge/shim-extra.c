@@ -3,7 +3,13 @@
  */
 struct kw_event_wire {uint32_t kind,access;uint64_t address,word;};
 struct kw_public {uint64_t base,pgd;const volatile uint32_t *irq;uint64_t budget,icount;struct kw_event_wire ev;};
-struct g2_packet {uint32_t version,size;uint64_t pgd,serial,budget,count,features,pend,base,first,end,zero,deadline_qpc;struct kw_event_wire ev;uint8_t regs[800];uint64_t xcr0;uint64_t ymmh[32];};
+struct g2_packet {uint32_t version,size;uint64_t pgd,serial,budget,count,features,pend,base,first,end,zero,deadline_qpc;struct kw_event_wire ev;uint8_t regs[800];uint64_t xcr0;uint64_t ymmh[32];
+    /* Copy of the adapter's flushed-range log (adapter.c chrix_cpu_state.tlb_*); tlb_n>8 = full flush. */
+    uint64_t tlb_magic,tlb_base,tlb_n,tlb_lo[8],tlb_hi[8];};
+_Static_assert(sizeof(struct g2_packet)==1336&&offsetof(struct g2_packet,tlb_magic)==1184,"G2 packet ABI");
+/* struct kw_cpu (kw_emu.h ABI 4) is 72 bytes; the adapter's private tail follows, TLB log at +24. */
+#define G2_KW_CPU_SIZE 72
+#define G2_TLB_LOG_MAGIC 0x31424C5458524843ULL
 /* Thread-local, NOT Fiber-local: the ordinary managed caller stack and all Linux
  * Fibers belonging to this vCPU intentionally rendezvous through the same packet.
  * A different Windows thread must never see its parked stack or register packet. */
@@ -24,6 +30,10 @@ static void g2_yield(struct kw_public *cpu,uint8_t *regs,uint64_t serial,uint64_
     memcpy(box.regs,regs,sizeof(box.regs));
     if(vcpu_tls.ymmh_ptr&&vcpu_tls.xcr0_ptr){box.xcr0=*vcpu_tls.xcr0_ptr;memcpy(box.ymmh,vcpu_tls.ymmh_ptr,sizeof(box.ymmh));}
     else{box.xcr0=7ULL;}
+    {const uint64_t *log=(const uint64_t*)((const uint8_t*)cpu+G2_KW_CPU_SIZE+24);
+     box.tlb_magic=log[0];box.tlb_base=log[1];box.tlb_n=log[2];
+     if(box.tlb_magic==G2_TLB_LOG_MAGIC&&box.tlb_n<=8){memcpy(box.tlb_lo,log+3,sizeof(box.tlb_lo));memcpy(box.tlb_hi,log+11,sizeof(box.tlb_hi));}
+     else{box.tlb_magic=0;box.tlb_n=0xFF;}}
     kcpu=cpu;k_irq_word=cpu->irq;kregs=regs;parked=GetCurrentFiber();
     SwitchToFiber(caller);
     if(parked||GetCurrentThreadId()!=tid)fatal("resumed invalid kernel stack");
