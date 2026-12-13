@@ -582,8 +582,10 @@ static void em_movdqu_ld(EmitBuf *e, int xmm, int base, int32_t disp) {
 static void em_movdqu_st(EmitBuf *e, int base, int32_t disp, int xmm) {
     eb_u8(e, 0xF3); em_rex(e, 0, xmm, 0, base); eb_u8(e, 0x0F); eb_u8(e, 0x7F); em_mem_disp(e, xmm, base, disp);
 }
-/* DynJIT v4.0: ALL 8 legacy x86-64 guest GPRs permanently pinned in host hardware registers!
- * Callee-saved (survive C calls): RAX(0)=R14, RBX(3)=R15, RSP(4)=R13, RBP(5)=R12, RSI(6)=RSI, RDI(7)=RDI.
+/* DynJIT v4.1: 7 legacy x86-64 guest GPRs pinned in host registers; guest RBP lives in st->r[5] (it is the
+ * least-referenced legacy GPR in sampled npm/python code) so that host R12 can hold the step budget `rem`
+ * (sub r12, imm; jle macro-fuses and has no store->load chain through ctx memory).
+ * Callee-saved (survive C calls): RAX(0)=R14, RBX(3)=R15, RSP(4)=R13, RSI(6)=RSI, RDI(7)=RDI, budget=R12.
  * Caller-saved (preserved in Slab-0 cold trampolines & em_flush_pinned): RCX(1)=R11, RDX(2)=R10.
  * Fixed runtime regs: RBP=st, RBX=&ctx->read_tlb[0], RSP=host stack; scratch={RAX,RCX,RDX,R8,R9}.
  * Guest rflags lives directly in [rbp + offsetof(AotState, rflags)] (dead at ~85% of ALU ops!). */
@@ -595,7 +597,7 @@ static __forceinline int dyn_pin_hr(int greg) {
         case 2: return HR_R10; /* guest RDX (volatile -> saved in Slab-0 trampolines) */
         case 3: return HR_R15; /* guest RBX */
         case 4: return HR_R13; /* guest RSP */
-        case 5: return HR_R12; /* guest RBP */
+        case 5: return -1;     /* guest RBP: memory (host R12 = budget) */
         case 6: return HR_RSI; /* guest RSI */
         case 7: return HR_RDI; /* guest RDI */
         default: return -1;
@@ -607,7 +609,6 @@ static void em_flush_pinned(EmitBuf *e) {
     em_st64(e, HR_RBP, 2 * 8, HR_R10);
     em_st64(e, HR_RBP, 3 * 8, HR_R15);
     em_st64(e, HR_RBP, 4 * 8, HR_R13);
-    em_st64(e, HR_RBP, 5 * 8, HR_R12);
     em_st64(e, HR_RBP, 6 * 8, HR_RSI);
     em_st64(e, HR_RBP, 7 * 8, HR_RDI);
 }
@@ -617,7 +618,6 @@ static void em_reload_pinned(EmitBuf *e) {
     em_ld64(e, HR_R10, HR_RBP, 2 * 8);
     em_ld64(e, HR_R15, HR_RBP, 3 * 8);
     em_ld64(e, HR_R13, HR_RBP, 4 * 8);
-    em_ld64(e, HR_R12, HR_RBP, 5 * 8);
     em_ld64(e, HR_RSI, HR_RBP, 6 * 8);
     em_ld64(e, HR_RDI, HR_RBP, 7 * 8);
 }
@@ -629,14 +629,12 @@ static void em_load_vol_pinned(EmitBuf *e) {
     em_ld64(e, HR_R11, HR_RBP, 1 * 8);
     em_ld64(e, HR_R10, HR_RBP, 2 * 8);
 }
-/* sub qword ptr [rbx + AOT_OFF_REM], steps (sets SF/ZF/OF for immediate jle!) */
+/* Step budget lives in host R12 while JIT code runs (ctx->rem is only a spill slot written at entry).
+ * sub r12, steps (sets SF/ZF/OF for an immediately following, macro-fused jle). */
+#define HR_REM HR_R12
 static void em_sub_rem(EmitBuf *e, int32_t steps) {
     if (steps <= 0) return;
-    if (steps <= 127) {
-        eb_u8(e, 0x48); eb_u8(e, 0x83); em_mem_disp(e, 5, HR_RBX, AOT_OFF_REM); eb_u8(e, (uint8_t)steps);
-    } else {
-        eb_u8(e, 0x48); eb_u8(e, 0x81); em_mem_disp(e, 5, HR_RBX, AOT_OFF_REM); eb_u32(e, (uint32_t)steps);
-    }
+    em_alu_ri(e, 1, 5, HR_REM, steps);
 }
 /* Call helper index in ctx->dyn_helpers[hi] */
 static void em_call_helper(EmitBuf *e, int hi) {
@@ -2539,7 +2537,8 @@ static int dyn_init_shared_locked(void) {
     em_ld64(&eb, HR_RCX, HR_RBP, (int32_t)offsetof(AotState, poll_at));
     em_alu_rr(&eb, 8, 5, HR_RAX, HR_RCX); /* rax = budget - poll_at */
     em_st64(&eb, HR_RSP, 0x40, HR_RAX);   /* save init_rem */
-    em_st64(&eb, HR_RBX, AOT_OFF_REM, HR_RAX); /* ctx->rem */
+    em_st64(&eb, HR_RBX, AOT_OFF_REM, HR_RAX); /* ctx->rem (spill copy) */
+    em_mov64_rr(&eb, HR_REM, HR_RAX);   /* live budget register */
     em_reload_pinned(&eb);              /* load ALL 8 legacy guest GPRs (RAX..RDI) */
     /* jmp r8 */
     eb_u8(&eb, 0x41); eb_u8(&eb, 0xFF); eb_u8(&eb, 0xE0);
@@ -2553,7 +2552,8 @@ static int dyn_init_shared_locked(void) {
     em_flush_pinned(&eb);               /* store ALL 8 pinned guest GPRs back to st->r[] */
     em_st64(&eb, HR_RBP, (int32_t)offsetof(AotState, rip), HR_R8);
     em_ld64(&eb, HR_RCX, HR_RSP, 0x40); /* init_rem */
-    em_ld64(&eb, HR_RDX, HR_RBX, AOT_OFF_REM); /* ctx->rem */
+    em_mov64_rr(&eb, HR_RDX, HR_REM);   /* live budget */
+    em_st64(&eb, HR_RBX, AOT_OFF_REM, HR_REM);
     em_alu_rr(&eb, 8, 5, HR_RCX, HR_RDX); /* done = init_rem - rem */
     /* st->steps_done += done; st->budget -= done */
     em_ld64(&eb, HR_RDX, HR_RBP, (int32_t)offsetof(AotState, steps_done));
@@ -2578,8 +2578,8 @@ static int dyn_init_shared_locked(void) {
     /* 3. dyn_dispatch_stub: r8=target_pc, ctx->rem already updated (2-way L1/L2 cache-line pc_cache!) */
     ds->dispatch_stub = (void *)(eb.buf + eb.pos);
     em_endbr64(&eb);
-    /* cmp qword ptr [rbx + AOT_OFF_REM], 0; jle budget_exit */
-    eb_u8(&eb, 0x48); eb_u8(&eb, 0x83); em_mem_disp(&eb, 7, HR_RBX, AOT_OFF_REM); eb_u8(&eb, 0);
+    /* test r12, r12; jle budget_exit */
+    em_test_rr(&eb, 8, HR_REM, HR_REM);
     uint32_t j_bud = em_jcc_rel32(&eb, 14); /* jle budget_exit */
     /* Update cur_page_va = target_pc & ~4095 for ASLR-immune PIC traces! */
     em_mov64_rr(&eb, HR_RDX, HR_R8);
@@ -5254,6 +5254,14 @@ static void dyn_prof_dump(void) {
             dyn_pf_s("\n");
         }
     }
+    /* Per-host-offset histogram of JIT samples (for per-host-instruction attribution in top traces). */
+    uint64_t *jo = (uint64_t *)g_dyn_valloc(NULL, (size_t)ns * 8u + 64u, DYN_MEM_COMMIT | DYN_MEM_RESERVE, DYN_PAGE_READWRITE);
+    uint32_t njo = 0, nju = 0;
+    if (jo) {
+        for (uint32_t q = 0; q < ns; q++) { uintptr_t rip = (uintptr_t)g_ps[q]; if (rip >= base && rip < base + DYN_RESERVE_BYTES) jo[njo++] = (uint64_t)(rip - base); }
+        if (njo) dyn_pf_sort_u64(jo, 0, (int64_t)njo - 1);
+        for (uint32_t q = 0; q < njo;) { uint32_t w = q; while (w < njo && jo[w] == jo[q]) w++; jo[nju++] = (jo[q] << 24) | (uint64_t)((w - q) > 0xFFFFFFu ? 0xFFFFFFu : (w - q)); q = w; }
+    }
     /* Top traces by samples: key = samples << 24 | trace index */
     uint64_t *tk = keys ? keys : okeys;
     uint32_t ntk = 0;
@@ -5276,6 +5284,10 @@ static void dyn_prof_dump(void) {
             if (r < 150u) {
                 dyn_pf_s("\n[dynprof-H] ");
                 dyn_pf_hex(ds->base + t->code_start, t->code_len > 6000u ? 6000u : t->code_len);
+                if (jo && nju) {
+                    dyn_pf_s("\n[dynprof-S]");
+                    for (uint32_t q = 0; q < nju; q++) { uint64_t o = jo[q] >> 24; if (o >= t->code_start && o < (uint64_t)t->code_start + t->code_len) { dyn_pf_s(" "); dyn_pf_u(o - t->code_start); dyn_pf_s(":"); dyn_pf_u(jo[q] & 0xFFFFFFu); } }
+                }
                 if (g_prof_ram && gmax > gmin && gmax <= 4096u) { dyn_pf_s("\n[dynprof-G] "); dyn_pf_u(gmin); dyn_pf_s(" "); dyn_pf_hex(g_prof_ram + t->frame + gmin, (uint32_t)(gmax - gmin)); }
             }
             dyn_pf_s("\n");
@@ -6264,11 +6276,12 @@ retry_emit:
                     if (!dyn_emit_write(&eb, colds, &ncold, 8, ins_va, next_va, idx, 4 /* add r13, 8 on SMC */, next_va)) goto fail_emit;
                     em_alu_ri(&eb, 1, 0, HR_R13, 8);
                     break;
-                case DOP_LEAVE:
-                    em_mov64_rr(&eb, HR_R8, HR_R12);
+                case DOP_LEAVE: /* rsp = rbp + 8; rbp = [rbp] (guest RBP in st->r[5]) */
+                    em_ld64(&eb, HR_R8, HR_RBP, 5 * 8);
                     if (!dyn_emit_stk_read8_to(&eb, colds, &ncold, ins_va, idx, HR_RAX)) goto fail_emit;
-                    em_lea64(&eb, HR_R13, HR_R12, 8);
-                    em_mov64_rr(&eb, HR_R12, HR_RAX);
+                    em_ld64(&eb, HR_R13, HR_RBP, 5 * 8);
+                    em_alu_ri(&eb, 1, 0, HR_R13, 8);
+                    em_st64(&eb, HR_RBP, 5 * 8, HR_RAX);
                     break;
                 case DOP_ALU_RR:
                 case DOP_ALU_RI:
@@ -7125,7 +7138,7 @@ retry_emit:
                 case DOP_REP_MOVS:
                 case DOP_REP_STOS: {
                     /* Compute remaining budget for this REP op in HR_R9 */
-                    em_ld64(&eb, HR_R9, HR_RBX, AOT_OFF_REM);
+                    em_mov64_rr(&eb, HR_R9, HR_REM);
                     if (idx) em_alu_ri(&eb, 1, 5, HR_R9, (int32_t)idx);
                     em_alu_ri(&eb, 1, 7, HR_R9, 1);
                     uint32_t jge = em_jcc_rel8(&eb, 13);
@@ -7143,8 +7156,7 @@ retry_emit:
                     uint32_t j_done = em_jcc_rel8(&eb, 4); /* jz ok */
                     /* Non-CONT exit: ctx->rem -= (idx + done); rip = (rc==SMC && r1==0) ? next_va : ins_va */
                     if (idx) em_sub_rem(&eb, (int32_t)idx);
-                    /* sub qword ptr [rbx + AOT_OFF_REM], rcx */
-                    em_rex(&eb, 1, HR_RCX, 0, HR_RBX); eb_u8(&eb, 0x29); em_mem_disp(&eb, HR_RCX, HR_RBX, AOT_OFF_REM);
+                    em_alu_rr(&eb, 8, 5, HR_REM, HR_RCX); /* rem -= done */
                     em_load_cur_va(&eb, HR_R8, (int64_t)di->off);
                     em_alu_ri(&eb, 0, 7, HR_RAX, AOT_EXIT_SMC);
                     uint32_t j_nsmc = em_jcc_rel8(&eb, 5);
@@ -7159,7 +7171,7 @@ retry_emit:
                     em_alu_ri(&eb, 1, 7, HR_RCX, 1);
                     uint32_t j_le1 = em_jcc_rel8(&eb, 6);
                     em_alu_ri(&eb, 1, 5, HR_RCX, 1);
-                    em_rex(&eb, 1, HR_RCX, 0, HR_RBX); eb_u8(&eb, 0x29); em_mem_disp(&eb, HR_RCX, HR_RBX, AOT_OFF_REM);
+                    em_alu_rr(&eb, 8, 5, HR_REM, HR_RCX);
                     eb_patch_rel8_here(&eb, j_le1);
                     break;
                 }
@@ -8661,6 +8673,18 @@ retry_emit:
                     } else {
                         hcc = em_test_cond_rflags(&eb, di->sub);
                     }
+                    /* Both edges forward inside this trace and no flag materialisation on the taken edge: charge the
+                     * block once with flag-neutral lea r12 (after the compare's faultable read, so cold paths still
+                     * see the pre-block budget) and branch straight to the target block - no per-edge stub/jmp. */
+                    if (tbb > bi && rel_off > (int64_t)bb_off[bi] && fbb > bi && !(jcc_mat[bi] & 1u) && nbrfix + 2 <= DYN_MAX_BBS * 2) {
+                        em_lea64(&eb, HR_REM, HR_REM, -(int32_t)(idx + 1u));
+                        brfix[nbrfix++] = (DynBranchFixup){ em_jcc_rel32(&eb, hcc), (uint16_t)tbb };
+                        if (jcc_mat[bi] & 2u) {
+                            if ((jcc_mat[bi] >> 2) == 1u) em_save_flags_arith(&eb); else em_save_flags_logic(&eb);
+                        }
+                        if (fbb != bi + 1) brfix[nbrfix++] = (DynBranchFixup){ em_jmp_rel32(&eb), (uint16_t)fbb };
+                        break;
+                    }
                     uint32_t jnot = em_jcc_rel32(&eb, hcc ^ 1);
                     /* Taken path */
                     if (jcc_mat[bi] & 1u) {
@@ -8896,7 +8920,7 @@ retry_emit:
         eb_patch_rel8_here(&eb, j_es);
         em_mov32_rr(&eb, HR_RCX, HR_R8);
         em_shift_ri(&eb, 0, 5, HR_RCX, 16);
-        em_rex(&eb, 1, HR_RCX, 0, HR_RBX); eb_u8(&eb, 0x29); em_mem_disp(&eb, HR_RCX, HR_RBX, AOT_OFF_REM);
+        em_alu_rr(&eb, 8, 5, HR_REM, HR_RCX);
         em_alu_ri(&eb, 0, 4, HR_R8, 0xFFFF);
         /* add r8, qword ptr [rbx + AOT_OFF_CUR_PAGE_VA] (4B PIC VA reconstruction!) */
         em_rex(&eb, 1, HR_R8, 0, HR_RBX); eb_u8(&eb, 0x03); em_mem_disp(&eb, HR_R8, HR_RBX, AOT_OFF_CUR_PAGE_VA);
