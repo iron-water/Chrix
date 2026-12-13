@@ -572,6 +572,26 @@ static __forceinline int aot_slot_in(uint64_t tag, const uint64_t *lo, const uin
     for (uint32_t k = 0; k < n; k++) if (vpn >= lo[k] && vpn < hi[k]) return 1;
     return 0;
 }
+/* Per-vCPU superset of the 2 MiB VA regions any code translation was ever cached from (exec TLB fills, which
+ * every link slot / pc_cache / RSB / page_ok entry derives from). Bits are only ever set, never cleared, so a
+ * clear bit proves no exec_gen/ro_gen-keyed cache can refer to that region in any address space. */
+#define AOT_CODE_RGN_BITS 16u
+static uint64_t g_prof_range_nocode;
+static uint64_t g_code_rgn[AOT_MAX_VCPUS][(1u << AOT_CODE_RGN_BITS) / 64u];
+static __forceinline uint32_t aot_code_rgn_bit(uint64_t rgn) { return (uint32_t)((rgn * 0x9E3779B97F4A7C15ULL) >> (64u - AOT_CODE_RGN_BITS)); }
+static __forceinline uint64_t *aot_code_rgn_of(const AotCtx *ctx) { return g_code_rgn[(uint32_t)(ctx - g_ctxs) & (AOT_MAX_VCPUS - 1u)]; }
+static __forceinline void aot_code_rgn_mark(AotCtx *ctx, uint64_t va) {
+    uint32_t b = aot_code_rgn_bit(va >> 21); aot_code_rgn_of(ctx)[b >> 6] |= 1ULL << (b & 63u);
+}
+/* 1 if a flushed page range [lo_vpn, hi_vpn) may overlap a region code was ever translated from. */
+static int aot_code_rgn_hit(const AotCtx *ctx, uint64_t lo_vpn, uint64_t hi_vpn) {
+    uint64_t r0 = lo_vpn >> 9, r1 = (hi_vpn + 511u) >> 9;
+    if (r1 - r0 > 4096u) return 1;
+    const uint64_t *bm = aot_code_rgn_of(ctx);
+    for (uint64_t r = r0; r < r1; r++) { uint32_t b = aot_code_rgn_bit(r); if (bm[b >> 6] & (1ULL << (b & 63u))) return 1; }
+    return 0;
+}
+
 /* Same pgd, serial advanced only by logged kw_flush_tlb_range calls: drop exactly the flushed pages from
  * the soft TLBs and keep the generation, instead of re-tagging (and later re-walking) every entry.
  * Everything keyed on exec_gen/ro_gen (link slots, pc_cache, RSB, page_ok) is still bumped. */
@@ -599,9 +619,15 @@ static int aot_try_range_flush(AotState *st, AotCtx *ctx) {
     aot_zero_fast(ctx->pmd_tag, sizeof(ctx->pmd_tag));
     ctx->stk_r_tag = 1ULL;
     ctx->stk_w_tag = 1ULL;
-    ctx->dual_va_alias = 0ULL;
-    aot_bump_exec_gen(ctx);
-    aot_bump_ro_gen(ctx);
+    int code_hit = 0;
+    for (uint32_t k = 0; k < (uint32_t)n && !code_hit; k++) code_hit = aot_code_rgn_hit(ctx, lo[k], hi[k]);
+    if (code_hit) {
+        ctx->dual_va_alias = 0ULL;
+        aot_bump_exec_gen(ctx);
+        aot_bump_ro_gen(ctx);
+    } else {
+        g_prof_range_nocode++;
+    }
     ctx->serial = st->serial;
     if (ctx->asid_active < AOT_ASID_CAP && ctx->asids[ctx->asid_active].valid) ctx->asids[ctx->asid_active].serial = st->serial;
     ctx->prof_range_ok++;
@@ -1463,6 +1489,7 @@ static __forceinline int aot_translate_exec_ro(AotState *st, AotCtx *ctx, uint64
     uint8_t ro = 0u;
     uint64_t pte = 0ULL;
     if (!aot_walk_inline_ex(st, ctx, va, 2u, &f, &ro, &pte)) return 0;
+    aot_code_rgn_mark(ctx, va);
     aot_check_code_frame_fresh(st, ctx, f);
     ctx->exec_tag[idx] = key;
     ctx->exec_frame[idx] = f;

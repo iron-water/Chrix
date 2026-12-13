@@ -5161,6 +5161,7 @@ static void dyn_prof_dump(void) {
     dyn_pf_s(" diff_pgd="); dyn_pf_u(g_ctxs[0].prof_diff_pgd);
     dyn_pf_s(" range_ok="); dyn_pf_u(g_ctxs[0].prof_range_ok);
     dyn_pf_s(" range_pages="); dyn_pf_u(g_ctxs[0].prof_range_pages);
+    dyn_pf_s(" range_nocode="); dyn_pf_u(g_prof_range_nocode);
     dyn_pf_s("\n[jcprof] hit="); dyn_pf_u(g_jcp_hit); dyn_pf_s(" miss_ro="); dyn_pf_u(g_jcp_miss_ro);
     dyn_pf_s(" nonro="); dyn_pf_u(g_jcp_nonro); dyn_pf_s(" nosha="); dyn_pf_u(g_jcp_nosha); dyn_pf_s(" matfail="); dyn_pf_u(g_jcp_matfail);
     if (g_pv && g_pv_n) {
