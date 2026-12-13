@@ -4688,7 +4688,7 @@ static int dyn_emit_link_chain(EmitBuf *e, DynVcpuState *dv, DynColdFixup *colds
     if (e->tpl_relocs) {
         if (*ncold + 2 <= DYN_MAX_COLD && e->tpl_nlinks < DYN_LINK_BATCH) {
             slot_idx = e->tpl_nlinks++;
-            em_sub_rem(e, (int32_t)steps);
+            if (steps) em_sub_rem(e, (int32_t)steps); else em_test_rr(e, 8, HR_REM, HR_REM);
             uint32_t jb = em_jcc_rel32(e, 14); /* jle cold_budget */
             DynColdFixup *bf = &colds[(*ncold)++];
             __builtin_memset(bf, 0, sizeof(*bf));
@@ -4726,8 +4726,8 @@ static int dyn_emit_link_chain(EmitBuf *e, DynVcpuState *dv, DynColdFixup *colds
         slot->tgt_page_va = 0ULL;
         slot->tgt_frame = 0u;
         slot->tgt_fg = 0u;
-        em_sub_rem(e, (int32_t)steps);
-        uint32_t jb = em_jcc_rel32(e, 14); /* jle cold_budget */
+        if (steps) em_sub_rem(e, (int32_t)steps); else em_test_rr(e, 8, HR_REM, HR_REM);
+            uint32_t jb = em_jcc_rel32(e, 14); /* jle cold_budget */
         DynColdFixup *bf = &colds[(*ncold)++];
         __builtin_memset(bf, 0, sizeof(*bf));
         bf->kind = 4; bf->w = AOT_EXIT_BUDGET; bf->steps_pre = 0; bf->jcc_off = jb; bf->ins_va = (uint64_t)tgt_rel;
@@ -5876,6 +5876,10 @@ retry_emit:
     int nbrfix = 0;
     DynRsbFixup *rsbfix = sc->rsbfix;
     int nrsbfix = 0;
+    /* Out-of-line trace-exit edges: a JCC whose taken edge leaves the trace while the fallthrough stays branches to a
+     * stub emitted after the main body, so the in-trace path is a not-taken branch with no inline link code. */
+    struct { uint32_t jcc_off; int64_t rel_off; uint16_t steps; uint8_t mat; uint8_t ro; } defx[DYN_MAX_BBS];
+    int ndefx = 0;
     (void)has_cross;
 
     for (int bi = 0; bi < n_bb; bi++) {
@@ -8676,12 +8680,31 @@ retry_emit:
                     /* Both edges forward inside this trace and no flag materialisation on the taken edge: charge the
                      * block once with flag-neutral lea r12 (after the compare's faultable read, so cold paths still
                      * see the pre-block budget) and branch straight to the target block - no per-edge stub/jmp. */
-                    if (tbb > bi && rel_off > (int64_t)bb_off[bi] && fbb > bi && !(jcc_mat[bi] & 1u) && nbrfix + 2 <= DYN_MAX_BBS * 2) {
+                    if (tbb > bi && rel_off > (int64_t)bb_off[bi] && (fbb > bi || fbb < 0) && !(jcc_mat[bi] & 1u) && nbrfix + 2 <= DYN_MAX_BBS * 2) {
                         em_lea64(&eb, HR_REM, HR_REM, -(int32_t)(idx + 1u));
                         brfix[nbrfix++] = (DynBranchFixup){ em_jcc_rel32(&eb, hcc), (uint16_t)tbb };
                         if (jcc_mat[bi] & 2u) {
                             if ((jcc_mat[bi] >> 2) == 1u) em_save_flags_arith(&eb); else em_save_flags_logic(&eb);
                         }
+                        if (fbb < 0) {
+                            /* Fallthrough leaves the trace: budget already charged, link chain only re-tests it. */
+                            if (!dyn_emit_link_chain(&eb, dv, colds, &ncold, (int64_t)di->end, 0u, DYN_IS_RO_TGT((int64_t)di->end))) goto fail_emit;
+                        } else if (fbb != bi + 1) {
+                            brfix[nbrfix++] = (DynBranchFixup){ em_jmp_rel32(&eb), (uint16_t)fbb };
+                        }
+                        break;
+                    }
+                    if (tbb < 0 && fbb > bi && ndefx < DYN_MAX_BBS) {
+                        defx[ndefx].jcc_off = em_jcc_rel32(&eb, hcc);
+                        defx[ndefx].rel_off = rel_off;
+                        defx[ndefx].steps = (uint16_t)(idx + 1u);
+                        defx[ndefx].mat = (uint8_t)((jcc_mat[bi] & 1u) ? (((jcc_mat[bi] >> 2) == 1u) ? 1u : 2u) : 0u);
+                        defx[ndefx].ro = (uint8_t)(DYN_IS_RO_TGT(rel_off) ? 1u : 0u);
+                        ndefx++;
+                        if (jcc_mat[bi] & 2u) {
+                            if ((jcc_mat[bi] >> 2) == 1u) em_save_flags_arith(&eb); else em_save_flags_logic(&eb);
+                        }
+                        em_sub_rem(&eb, (int32_t)(idx + 1u));
                         if (fbb != bi + 1) brfix[nbrfix++] = (DynBranchFixup){ em_jmp_rel32(&eb), (uint16_t)fbb };
                         break;
                     }
@@ -8884,6 +8907,13 @@ retry_emit:
 #ifdef CHRIX_AOT_PROFILE
     g_ph_main_end = eb.pos;
 #endif
+    /* Out-of-line taken trace exits (host flags still hold the JCC's compare on entry) */
+    for (int i = 0; i < ndefx; i++) {
+        eb_patch_rel_here(&eb, defx[i].jcc_off);
+        if (defx[i].mat == 1u) em_save_flags_arith(&eb);
+        else if (defx[i].mat == 2u) em_save_flags_logic(&eb);
+        if (!dyn_emit_link_chain(&eb, dv, colds, &ncold, defx[i].rel_off, defx[i].steps, defx[i].ro)) goto fail_emit;
+    }
     /* Patch forward intra-trace branches & RSB post-CALL return pointers */
     for (int i = 0; i < nbrfix; i++) {
         uint32_t tgt = bb_code_off[brfix[i].target_bb];
