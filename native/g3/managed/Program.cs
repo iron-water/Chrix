@@ -21,6 +21,7 @@ internal static class Program
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_set_cpus(uint cpus);
     [DllImport(Shim,ExactSpelling=true)]static extern void g3_set_wait_stats(int on);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_secondary_boot(uint cpuId);
+    [DllImport(Shim,ExactSpelling=true)]static extern void g3_prefer_perf_cores();
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_set_ram_section(nint sectionHandle);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_large_pages_active();
     [DllImport("kernel32",ExactSpelling=true)]static extern uint GetCurrentThreadId();
@@ -155,6 +156,7 @@ internal static class Program
         var pin=bytes!=null?GCHandle.Alloc(bytes,GCHandleType.Pinned):default;
         try{
             long tk=stats?System.Diagnostics.Stopwatch.GetTimestamp():0;
+            g3_prefer_perf_cores(); /* this thread becomes vCPU 0 */
             int rc0=initSec!=0?g3_boot_section(initSec,initSz,digest,cmd,mib,machine,verifySec?1:0):g2_boot(pin.AddrOfPinnedObject(),(uint)bytes!.Length,cmd,mib,0,0);
             if(stats)bs.KernelTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-tk;
             int rc=RunVcpuLoop(0U,rc0);

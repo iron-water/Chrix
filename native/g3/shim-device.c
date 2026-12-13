@@ -219,12 +219,37 @@ static void host_write_smp(const void *p,unsigned n){
     const char *s=p;while(n){DWORD m=0;if(!WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),s,n,&m,NULL)||!m){ReleaseSRWLockExclusive(&console_lock);fatal("console write");}s+=m;n-=m;}
     ReleaseSRWLockExclusive(&console_lock);
 }
+/* Hybrid CPUs (P+E cores): a hidden, non-foreground worker gets low scheduling QoS and its vCPU threads
+ * drift onto efficiency cores even with EcoQoS disabled. Softly prefer the highest-EfficiencyClass CPU sets
+ * for each vCPU thread (unprivileged; intersects any user-selected affinity; no-op on homogeneous CPUs). */
+__declspec(dllexport) void g3_prefer_perf_cores(void);
+static void chrix_prefer_perf_cores(void){
+    ULONG len=0;GetSystemCpuSetInformation(NULL,0,&len,GetCurrentProcess(),0);
+    if(len==0||len>1u<<20)return;
+    uint8_t *buf=(uint8_t*)HeapAlloc(GetProcessHeap(),0,len);if(!buf)return;
+    ULONG ids[64];unsigned n=0;BYTE maxc=0,minc=255;
+    if(GetSystemCpuSetInformation((PSYSTEM_CPU_SET_INFORMATION)buf,len,&len,GetCurrentProcess(),0)){
+        for(int pass=0;pass<2;pass++)for(ULONG o=0;o+sizeof(DWORD)*2<=len;){
+            const SYSTEM_CPU_SET_INFORMATION *ci=(const SYSTEM_CPU_SET_INFORMATION*)(buf+o);if(ci->Size==0)break;
+            if(ci->Type==CpuSetInformation&&!ci->CpuSet.Allocated){ /* parked cores unpark on demand: keep them */
+                BYTE c=ci->CpuSet.EfficiencyClass;
+                if(pass==0){if(c>maxc)maxc=c;if(c<minc)minc=c;}
+                else if(c==maxc&&n<64U)ids[n++]=ci->CpuSet.Id;
+            }
+            o+=ci->Size;
+        }
+        if(maxc>minc&&n>0U)SetThreadSelectedCpuSets(GetCurrentThread(),ids,n);
+    }
+    HeapFree(GetProcessHeap(),0,buf);
+}
+__declspec(dllexport) void g3_prefer_perf_cores(void){chrix_prefer_perf_cores();}
 __declspec(dllexport) int g3_secondary_boot(uint32_t cpu_id){
     if(cpu_id<1U||cpu_id>=smp_cpus||!sec_start_ev[cpu_id])return 252;
     WaitForSingleObject(sec_start_ev[cpu_id],INFINITE);
     if(InterlockedCompareExchange(&g_halted,0,0)||!sec_entry[cpu_id])return 0;
     tid=GetCurrentThreadId();
     vcpu_tls.cpu_id=cpu_id;
+    chrix_prefer_perf_cores();
     caller=ConvertThreadToFiberEx(NULL,FIBER_FLAG_FLOAT_SWITCH);if(!caller)return 252;
     void *first=CreateFiberEx(64*1024,1024*1024,FIBER_FLAG_FLOAT_SWITCH,(LPFIBER_START_ROUTINE)sec_entry[cpu_id],sec_idle[cpu_id]);
     if(!first){ConvertFiberToThread();return 252;}
