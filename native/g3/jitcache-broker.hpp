@@ -321,7 +321,7 @@ static inline void commit(PreparedCache &jc) {
             for (uint32_t ei = 0; ei < nEntries; ++ei) {
                 JitMissEntry me = mh->entries[ei];
                 if (me.page_idx >= nPages || me.off >= 4096u) continue;
-                uint16_t cleanFlags = me.flags & 3u;
+                uint16_t cleanFlags = me.flags & 15u;
                 const uint64_t *sh = &pageShas[static_cast<size_t>(me.page_idx) * 4u];
                 Key k{{sh[0], sh[1], sh[2], sh[3]}, me.off, cleanFlags};
                 if (keyToRecOff.find(k) != keyToRecOff.end()) continue;

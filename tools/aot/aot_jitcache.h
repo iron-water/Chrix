@@ -14,7 +14,7 @@
  * - The AppContainer Worker only receives a SECTION_MAP_READ view of verified cache blobs
  *   and copies/relocates trace bytes into PAGE_READWRITE slabs before sealing PAGE_EXECUTE_READ (W^X).
  * - Worker never supplies native host machine code back to Broker; miss section carries
- *   only raw 4 KiB guest bytes + guest offset + v3/shani flags, re-hashed and recompiled by Broker.
+ *   only raw 4 KiB guest bytes + guest offset + ISA capability flags (v3/shani/f16c/aes), re-hashed and recompiled by Broker.
  */
 
 #define CHRIX_JITCACHE_MAGIC       0x4A434843u /* 'CHCJ' */
@@ -45,7 +45,7 @@ JITC_STATIC_ASSERT(sizeof(JitCacheHdr) == 32, "JitCacheHdr size");
 typedef struct JitCacheSlot {
     uint64_t h[4];        /* 32-byte SHA-256 of the 4 KiB RO guest code page */
     uint16_t off;         /* guest page offset [0..4095] */
-    uint16_t flags;       /* bit 0: v3_active, bit 1: shani */
+    uint16_t flags;       /* bit 0: v3_active, bit 1: shani, bit 2: f16c, bit 3: aes */
     uint32_t rec_off;     /* byte offset from cache base to JitTplHdr (0 = empty) */
 } JitCacheSlot;
 JITC_STATIC_ASSERT(sizeof(JitCacheSlot) == 40, "JitCacheSlot size");

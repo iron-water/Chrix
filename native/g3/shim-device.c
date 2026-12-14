@@ -220,25 +220,43 @@ static void host_write_smp(const void *p,unsigned n){
     ReleaseSRWLockExclusive(&console_lock);
 }
 /* Hybrid CPUs (P+E cores): a hidden, non-foreground worker gets low scheduling QoS and its vCPU threads
- * drift onto efficiency cores even with EcoQoS disabled. Softly prefer the highest-EfficiencyClass CPU sets
- * for each vCPU thread (unprivileged; intersects any user-selected affinity; no-op on homogeneous CPUs). */
+ * drift onto efficiency cores even with EcoQoS disabled.
+ * On 1-vCPU runs, softly prefer all allowed highest-EfficiencyClass CPU sets.
+ * On multi-vCPU runs, passing an identical multi-core soft CPU set to every vCPU thread causes the Windows 11
+ * balanced heterogeneous scheduler to stack 2..8 background vCPU threads onto 1-2 P-cores; assign each vCPU
+ * a distinct 1-element soft CPU set (P-cores first, then lower-efficiency cores if vCPU count exceeds P-core
+ * count), strictly intersected with the process affinity mask (unprivileged; no-op on homogeneous CPUs). */
 __declspec(dllexport) void g3_prefer_perf_cores(void);
 static void chrix_prefer_perf_cores(void){
     ULONG len=0;GetSystemCpuSetInformation(NULL,0,&len,GetCurrentProcess(),0);
     if(len==0||len>1u<<20)return;
     uint8_t *buf=(uint8_t*)HeapAlloc(GetProcessHeap(),0,len);if(!buf)return;
-    ULONG ids[64];unsigned n=0;BYTE maxc=0,minc=255;
+    DWORD_PTR procMask=0,sysMask=0;
+    BOOL hasAff=GetProcessAffinityMask(GetCurrentProcess(),&procMask,&sysMask);
+    ULONG p_ids[64],e_ids[64];unsigned np=0,ne=0;BYTE maxc=0,minc=255;
     if(GetSystemCpuSetInformation((PSYSTEM_CPU_SET_INFORMATION)buf,len,&len,GetCurrentProcess(),0)){
         for(int pass=0;pass<2;pass++)for(ULONG o=0;o+sizeof(DWORD)*2<=len;){
             const SYSTEM_CPU_SET_INFORMATION *ci=(const SYSTEM_CPU_SET_INFORMATION*)(buf+o);if(ci->Size==0)break;
             if(ci->Type==CpuSetInformation&&!ci->CpuSet.Allocated){ /* parked cores unpark on demand: keep them */
+                if(hasAff&&ci->CpuSet.Group==0&&ci->CpuSet.LogicalProcessorIndex<64){
+                    if((procMask&(((DWORD_PTR)1)<<ci->CpuSet.LogicalProcessorIndex))==0){o+=ci->Size;continue;}
+                }
                 BYTE c=ci->CpuSet.EfficiencyClass;
                 if(pass==0){if(c>maxc)maxc=c;if(c<minc)minc=c;}
-                else if(c==maxc&&n<64U)ids[n++]=ci->CpuSet.Id;
+                else if(c==maxc&&np<64U)p_ids[np++]=ci->CpuSet.Id;
+                else if(c<maxc&&ne<64U)e_ids[ne++]=ci->CpuSet.Id;
             }
             o+=ci->Size;
         }
-        if(maxc>minc&&n>0U)SetThreadSelectedCpuSets(GetCurrentThread(),ids,n);
+        if(maxc>minc&&np>0U){
+            if(smp_cpus<=1U){
+                SetThreadSelectedCpuSets(GetCurrentThread(),p_ids,np);
+            }else{
+                unsigned cid=vcpu_tls.cpu_id;
+                ULONG pick=(cid<np)?p_ids[cid]:(ne>0U?e_ids[(cid-np)%ne]:p_ids[cid%np]);
+                SetThreadSelectedCpuSets(GetCurrentThread(),&pick,1U);
+            }
+        }
     }
     HeapFree(GetProcessHeap(),0,buf);
 }
