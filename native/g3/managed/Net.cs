@@ -5,12 +5,57 @@ using System.IO.MemoryMappedFiles;
 using System.Threading.Channels;
 namespace Chrix.Devices;
 
-internal sealed class EthernetDevice(Func<byte[],byte[]> submit,Func<byte[]> receive,Func<byte[]>? receiveBatch=null):Virtio(1,2,1u<<5)
+internal sealed class EthernetDevice(Func<byte[],byte[]> submit,Func<byte[]> receive,Func<byte[]>? receiveBatch=null,Func<byte[],byte[]>? submitBatch=null):Virtio(1,2,1u<<5)
 {
     static readonly byte[] Mac=[2,0,0,0,3,1];
     static readonly long BackoffTicks=Math.Max(1L,Stopwatch.Frequency/5000); // ~0.2 ms sub-ms backoff
-    readonly Queue<byte[]> rxQueue=new();
-    byte[]? frame;long nextCheck,nextTx;internal long Sent,Received;
+    // TX batch (op 16): one RPC carries up to MaxTxBatch frames packed as [u16 len][frame]; the reply
+    // is the u16 count of the in-order prefix the backend admitted. Unadmitted chains are rewound to
+    // the avail ring (never completed), so a Busy ring cannot duplicate or drop a frame.
+    internal const int MaxTxBatch=64,MaxTxBatchBytes=MaxTxBatch*(2+1518);
+    readonly Queue<byte[]> rxQueue=new();readonly List<Chain> txChains=new(MaxTxBatch);
+    readonly byte[] txScratch=new byte[1530];byte[] txPacked=new byte[MaxTxBatchBytes];
+    byte[]? frame;long nextCheck,nextTx;internal long Sent,Received,TxBatches,TxMaxBatch;
+    internal override void Pump(Dma mem,(ulong p,ulong size)[] rings){
+        if(submitBatch==null){base.Pump(mem,rings);return;}
+        if(!Configured)return;
+        PumpQueue(mem,rings,0);
+        PumpTx(mem,rings);
+    }
+    void PumpTx(Dma mem,(ulong p,ulong size)[] rings){
+        var q=Q[1];if(!q.Ready)return;
+        for(int round=0;round<4;round++){ // same 128-chain bound per pump as the per-frame path
+            long now=Stopwatch.GetTimestamp();if(now<nextTx)return;
+            txChains.Clear();int pos=0;
+            try{
+                while(txChains.Count<MaxTxBatch){
+                    var c=q.Claim(mem,rings);if(c==null)break;
+                    txChains.Add(c);
+                    if(c.Count(true)!=0)throw new InvalidDataException("network TX direction");
+                    int n=c.Count(false);if(n<26||n>1530)throw new InvalidDataException("network TX envelope");
+                    c.ReadInto(txScratch,0);
+                    if(txScratch[0]!=0||txScratch[1]!=0||!txScratch.AsSpan(18,6).SequenceEqual(Mac))throw new InvalidDataException("network TX envelope");
+                    BinaryPrimitives.WriteUInt16LittleEndian(txPacked.AsSpan(pos),(ushort)(n-12));
+                    Buffer.BlockCopy(txScratch,12,txPacked,pos+2,n-12);pos+=n-10;
+                }
+            }catch{q.Next=unchecked((ushort)(q.Next-txChains.Count));txChains.Clear();throw;}
+            int count=txChains.Count;if(count==0)return;
+            int accepted;
+            try{
+                var reply=submitBatch!(txPacked.AsSpan(0,pos).ToArray());
+                if(reply.Length!=2)throw new InvalidDataException("network TX batch reply");
+                accepted=BinaryPrimitives.ReadUInt16LittleEndian(reply);
+                if(accepted>count)throw new InvalidDataException("network TX batch reply count");
+            }catch{q.Next=unchecked((ushort)(q.Next-count));txChains.Clear();throw;}
+            q.Next=unchecked((ushort)(q.Next-(count-accepted)));
+            for(int i=0;i<accepted;i++){q.CompleteClaimed(mem,txChains[i],0);Completions++;Sent++;}
+            if(accepted>0&&(mem.U16(q.Avail)&1)==0)Volatile.Write(ref Irq,Irq|1u);
+            TxBatches++;if(count>TxMaxBatch)TxMaxBatch=count;
+            txChains.Clear();
+            if(accepted<count){nextTx=now+BackoffTicks;return;}
+            if(count<MaxTxBatch)return;
+        }
+    }
     protected override uint Config(uint off,int width){uint n=0;for(int i=0;i<width&&off+i<Mac.Length;i++)n|=(uint)Mac[off+i]<<(8*i);return n;}
     internal override void ResetDevice(){frame=null;rxQueue.Clear();nextCheck=nextTx=0;}
     byte[]? DequeueRx(){
@@ -156,6 +201,50 @@ internal sealed class NetworkBackend:IDisposable
             if(inFlight>=maxInFlight)return Admission.Busy;
             var packet=new byte[4+b.Length];BinaryPrimitives.WriteUInt32BigEndian(packet,(uint)b.Length);b.CopyTo(packet,4);
             if(!outbound!.Writer.TryWrite(packet))throw new IOException("network TX mailbox closed");inFlight++;return Admission.Accepted;}
+    }
+    // Op 16 TX batch: [u16 len][frame]* with at most EthernetDevice.MaxTxBatch frames. Every frame is
+    // validated before any is admitted (a malformed batch is rejected whole); admission is an in-order
+    // prefix. Returns the admitted count, or -1 once this grant generation is retired (revoked/closed).
+    internal int OfferBatch(byte[] packed){
+        if(packed.Length is 0 or >EthernetDevice.MaxTxBatchBytes)throw new UnauthorizedAccessException("invalid TX batch size");
+        int count=0;
+        for(int p=0;p<packed.Length;){
+            if(p+2>packed.Length)throw new UnauthorizedAccessException("short TX batch entry");
+            int n=BinaryPrimitives.ReadUInt16LittleEndian(packed.AsSpan(p));p+=2;
+            if(n is <14 or >1518||n>packed.Length-p||!packed.AsSpan(p+6,6).SequenceEqual(SourceMac))throw new UnauthorizedAccessException("invalid ethernet source/frame");
+            p+=n;if(++count>EthernetDevice.MaxTxBatch)throw new UnauthorizedAccessException("TX batch count");
+        }
+        lock(gate){if(!Live)return -1;
+            int accepted=0,pos=0;
+            if(shmActive){
+                uint w=shmView!.ReadUInt32(64);
+                Interlocked.MemoryBarrier();
+                uint r=shmView.ReadUInt32(128);
+                uint free=(uint)(ShmRingSize-1)-unchecked(w-r),cur=w;
+                while(pos<packed.Length){
+                    int n=BinaryPrimitives.ReadUInt16LittleEndian(packed.AsSpan(pos));uint need=(uint)(4+n);
+                    if(free<need)break;
+                    BinaryPrimitives.WriteUInt32BigEndian(shmTxScratch,(uint)n);
+                    Buffer.BlockCopy(packed,pos+2,shmTxScratch,4,n);
+                    WriteRingBytes(ShmHeaderSize,cur,shmTxScratch,(int)need);
+                    cur=unchecked(cur+need);free-=need;pos+=2+n;accepted++;
+                }
+                if(accepted>0){
+                    Interlocked.MemoryBarrier();
+                    shmView.Write(64,cur);
+                    Interlocked.MemoryBarrier();
+                    txEvent!.Set();
+                }
+                return accepted;
+            }
+            while(pos<packed.Length&&inFlight<maxInFlight){
+                int n=BinaryPrimitives.ReadUInt16LittleEndian(packed.AsSpan(pos));
+                var packet=new byte[4+n];BinaryPrimitives.WriteUInt32BigEndian(packet,(uint)n);Buffer.BlockCopy(packed,pos+2,packet,4,n);
+                if(!outbound!.Writer.TryWrite(packet))throw new IOException("network TX mailbox closed");
+                inFlight++;pos+=2+n;accepted++;
+            }
+            return accepted;
+        }
     }
     internal bool Poll(out byte[] bytes){lock(gate){bytes=[];if(!Live)return false;
         if(shmActive){

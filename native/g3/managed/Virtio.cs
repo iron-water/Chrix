@@ -26,6 +26,8 @@ internal sealed class Chain(Dma ram,List<Segment> segments,ushort head)
     internal readonly List<Segment> Parts=segments;internal readonly ushort Head=head;
     internal int Count(bool write){int sum=0;for(int i=0;i<Parts.Count;i++){var s=Parts[i];if(s.Write==write)sum+=s.Size;}return sum;}
     internal byte[] Read(){var b=new byte[Count(false)];int off=0;foreach(var s in Parts){if(!s.Write){ram.Copy(s.Address,b,off,s.Size,false);off+=s.Size;}}return b;}
+    // Copies the driver-readable bytes into dst[at..]; the caller has already bounded Count(false).
+    internal int ReadInto(byte[] dst,int at){int n=Count(false);if(n>dst.Length-at)throw new InvalidDataException("chain exceeds buffer");int off=at;foreach(var s in Parts){if(!s.Write){ram.Copy(s.Address,dst,off,s.Size,false);off+=s.Size;}}return n;}
     internal void Write(byte[] b)=>Write(b,b.Length);
     internal void Write(byte[] b,int srcOffset,int count){if(count>Count(true))throw new InvalidDataException("short receive chain");int off=0;foreach(var s in Parts)if(s.Write&&off<count){int n=Math.Min(s.Size,count-off);ram.Copy(s.Address,b,srcOffset+off,n,true);off+=n;}}
     internal void Write(byte[] b,int count){Write(b,0,count);}
@@ -79,5 +81,6 @@ internal abstract class Virtio(uint deviceId,int queues,uint optionalFeatures)
     }
     internal void Fail(){Rejects++;Status|=64;Volatile.Write(ref Irq,Irq|2u);}
     protected abstract int? Handle(int index,Chain chain);
-    internal virtual void Pump(Dma mem,(ulong p,ulong size)[] rings){if(!Configured)return;for(int i=0;i<Q.Length;i++){var q=Q[i];for(int batch=0;batch<128;batch++){var c=q.Peek(mem,rings);if(c==null)break;var n=Handle(i,c);if(n==null)break;q.Complete(mem,c,n.Value);Completions++;if((mem.U16(q.Avail)&1)==0)Volatile.Write(ref Irq,Irq|1u);}}}
+    internal virtual void Pump(Dma mem,(ulong p,ulong size)[] rings){if(!Configured)return;for(int i=0;i<Q.Length;i++)PumpQueue(mem,rings,i);}
+    protected void PumpQueue(Dma mem,(ulong p,ulong size)[] rings,int i){var q=Q[i];for(int batch=0;batch<128;batch++){var c=q.Peek(mem,rings);if(c==null)break;var n=Handle(i,c);if(n==null)break;q.Complete(mem,c,n.Value);Completions++;if((mem.U16(q.Avail)&1)==0)Volatile.Write(ref Irq,Irq|1u);}}
 }

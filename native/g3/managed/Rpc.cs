@@ -219,8 +219,13 @@ internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Gu
         }finally{ArrayPool<byte>.Shared.Return(frame);}
     }
     internal byte[] Dispatch(ushort op,ulong off,uint size,byte[] bytes){
-        if(op is 8 or 9 or 14){if(network==null||off!=0||size!=0)throw new UnauthorizedAccessException();
+        if(op is 8 or 9 or 14 or 16){if(network==null||off!=0||size!=0)throw new UnauthorizedAccessException();
             if(op==8){switch(network.Offer(bytes)){case NetworkBackend.Admission.Accepted:return [];case NetworkBackend.Admission.Busy:return [NetworkBackend.Retry];}}
+            else if(op==16){
+                int accepted=network.OfferBatch(bytes),frames=0;
+                if(accepted<0){for(int p=0;p<bytes.Length;frames++)p+=2+BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(p));Interlocked.Increment(ref Denied);accepted=frames;} // link down consumes the whole batch, as op 8 does
+                var reply=new byte[2];BinaryPrimitives.WriteUInt16LittleEndian(reply,(ushort)accepted);return reply;
+            }
             else if(op==9){if(bytes.Length!=0)throw new UnauthorizedAccessException();if(network.Poll(out var frame))return frame;}
             else{if(bytes.Length!=0)throw new UnauthorizedAccessException();if(network.PollBatch(out var batch))return batch;}
             // Running guest still has an adapter: link-down is a consumed TX/empty RX, not a fatal RPC error.

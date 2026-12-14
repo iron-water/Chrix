@@ -35,6 +35,7 @@ static class Program
         }
         File.WriteAllText(Path.Combine(dir,"eof"),"clean exit");return 0;
     }
+    static byte[] Pack(params byte[][] frames){var o=new List<byte>();foreach(var f in frames){o.Add((byte)f.Length);o.Add((byte)(f.Length>>8));o.AddRange(f);}return o.ToArray();}
     static byte[] Frame(byte tag,bool marker=false){byte[] b=new byte[1518];new byte[]{2,0,0,0,3,1}.CopyTo(b,6);b[^1]=tag;if(marker)Marker.CopyTo(b.AsSpan(16));return b;}
     static async Task Until(Func<bool> ok,int ms,string why){var clock=Stopwatch.StartNew();while(!ok()){if(clock.ElapsedMilliseconds>=ms)throw new TimeoutException(why);await Task.Delay(2);}}
     static async Task<bool> Within(Task t,int ms){try{await t.WaitAsync(TimeSpan.FromMilliseconds(ms));return true;}catch(TimeoutException){return false;}}
@@ -58,6 +59,10 @@ static class Program
             static void Denies(Action action){try{action();}catch(UnauthorizedAccessException){return;}throw new Exception("invalid network request admitted");}
             var wrong=Frame(1);wrong[6]^=1;Denies(()=>slow.Tx(wrong));Denies(()=>slow.Tx(new byte[1519]));Denies(()=>slow.Tx(new byte[13]));
             Denies(()=>slow.Rpc.Dispatch(8,1,0,Frame(1)));Denies(()=>slow.Rpc.Dispatch(9,0,0,[1]));
+            // Op 16 batch: any malformed entry rejects the whole batch before admission.
+            var good=Pack(Frame(1));Denies(()=>slow.Rpc.Dispatch(16,0,0,Pack(Frame(1),wrong)));Denies(()=>slow.Rpc.Dispatch(16,0,0,[]));
+            Denies(()=>slow.Rpc.Dispatch(16,0,0,good[..^1]));Denies(()=>slow.Rpc.Dispatch(16,0,0,[..good,0]));Denies(()=>slow.Rpc.Dispatch(16,1,0,good));
+            Denies(()=>slow.Rpc.Dispatch(16,0,0,Pack(Enumerable.Range(0,65).Select(_=>new byte[]{0,0,0,0,0,0,2,0,0,0,3,1,8,0}).ToArray())));
             var offline=new ResourceSession(null,null,null,Guid.NewGuid(),b=>b);Denies(()=>offline.Dispatch(8,0,0,Frame(1)));}
         await peer.Echo(1);
         int pid=int.Parse(File.ReadAllText(Path.Combine(slow.Dir,"ready")));using var child=Process.GetProcessById(pid);
@@ -91,6 +96,7 @@ static class Program
         Need(!releaseAfterCut||slow.Has("eof"),"cooperative helper did not exit by EOF");
         Need(!duplex||(slow.Has("pipe-closed")&&child.ExitCode==0),"cooperative RX cancellation did not reach helper");
         await peer.Echo(4);slow.Rpc.Revoke("network");Need(!slow.Enabled,"repeated revoke reopened grant");
+        Need(slow.Rpc.Dispatch(16,0,0,Pack(Frame(0xfa),Frame(0xfb))) is [2,0]&&!slow.Has("forbidden"),"revoked TX batch was not consumed as link-down");
     }
     static async Task RetryDescriptor(){
         byte[] frame=Frame(42),ram=new byte[4096];var mem=new Dma(ram);int offers=0;
@@ -98,16 +104,34 @@ static class Program
         void W(uint off,uint val)=>nic.Register(mem,off,4,true,val);
         W(112,1);W(112,3);W(36,1);W(32,1);W(112,11);W(48,1);W(56,4);W(128,128);W(144,256);W(160,384);W(68,1);W(112,15);
         mem.W32(128,1024);mem.W32(136,(uint)(12+frame.Length));frame.CopyTo(ram,1036);mem.W16(258,1);
-        var rings=nic.ActiveRings.ToList();nic.Pump(mem,rings);Need(mem.U16(386)==0&&nic.Sent==0,"busy TX was consumed");
+        var rl=new List<(ulong p,ulong size)>();nic.AppendActiveRings(rl);var rings=rl.ToArray();nic.Pump(mem,rings);Need(mem.U16(386)==0&&nic.Sent==0,"busy TX was consumed");
         await Until(()=>{nic.Pump(mem,rings);return mem.U16(386)==1;},500,"TX was not retried");nic.Pump(mem,rings);
         Need(offers==2&&nic.Completions==1&&nic.Sent==1,"duplicate TX");Console.WriteLine("PASS descriptor retained on busy, completed once on admission");
+    }
+    // Op 16 TX batch: an admitted prefix completes once and in order; the unadmitted tail is rewound to
+    // the avail ring (never completed or dropped) and is resubmitted unchanged after the backoff.
+    static async Task RetryBatchTail(){
+        byte[] f0=Frame(40),f1=Frame(41),ram=new byte[8192];var mem=new Dma(ram);var seen=new List<int>();int calls=0;
+        var nic=new EthernetDevice(_=>throw new Exception("per-frame path used"),()=>[],null,packed=>{calls++;int n=0;
+            for(int p=0;p<packed.Length;n++){int len=BinaryPrimitives.ReadUInt16LittleEndian(packed.AsSpan(p));seen.Add(packed[p+2+len-1]);p+=2+len;}
+            ushort admit=(ushort)(calls==1?1:n);var r=new byte[2];BinaryPrimitives.WriteUInt16LittleEndian(r,admit);return r;});
+        void W(uint off,uint val)=>nic.Register(mem,off,4,true,val);
+        W(112,1);W(112,3);W(36,1);W(32,1);W(112,11);W(48,1);W(56,4);W(128,128);W(144,256);W(160,384);W(68,1);W(112,15);
+        mem.W32(128,1024);mem.W32(136,(uint)(12+f0.Length));f0.CopyTo(ram,1036);
+        mem.W32(144,4096);mem.W32(152,(uint)(12+f1.Length));f1.CopyTo(ram,4108);
+        mem.W16(260,0);mem.W16(262,1);mem.W16(258,2);
+        var rl=new List<(ulong p,ulong size)>();nic.AppendActiveRings(rl);var rings=rl.ToArray();
+        nic.Pump(mem,rings);Need(mem.U16(386)==1&&nic.Sent==1&&mem.U32(388)==0,"batch prefix not completed exactly once");
+        await Until(()=>{nic.Pump(mem,rings);return mem.U16(386)==2;},500,"batch tail was not retried");nic.Pump(mem,rings);
+        Need(calls==2&&nic.Sent==2&&nic.Completions==2&&mem.U32(396)==1&&seen.SequenceEqual(new[]{40,41,41}),"batch tail duplicated, dropped or reordered");
+        Console.WriteLine("PASS TX batch admits an in-order prefix, rewinds the tail, completes each frame once");
     }
     static async Task<int> Main(string[] args){try{
         if(args is ["--helper",var dir])return Helper(dir,true);
         if(args.Length==0)return Helper(Environment.GetEnvironmentVariable("CHRIX_TEST_HELPER_DIR")??throw new Exception("fixture directory required"),false);
         if(args is not ["--test",var root])return 2;
         Need(!Directory.Exists(root),"need new output directory");Directory.CreateDirectory(root);
-        await RetryDescriptor();await Case(root,"cooperative",true,false);await Case(root,"duplex",false,false,true);
+        await RetryDescriptor();await RetryBatchTail();await Case(root,"cooperative",true,false);await Case(root,"duplex",false,false,true);
         await Case(root,"stalled",false,false);await Case(root,"dispose",false,true);return 0;
     }catch(Exception e){Console.Error.WriteLine(e.Message);return 1;}}
 }
