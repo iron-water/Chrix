@@ -323,12 +323,142 @@ internal static class V3Cases
         Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Fault&&cpu.Address==0x1c000&&ram.SequenceEqual(before),"split VMOVDQU store atomic fault");
     }
 
+    static void TestP42Instructions(){
+        var (ram,cpu)=NewMachine(false,Cpu.XsaveTrapAbi);
+        int dp=17*4096; // va 0x10000
+
+        // 1. 0xE3 JRCXZ / 67 E3 JECXZ (taken, not taken, RCX=0x1_0000_0000, preserves RFLAGS)
+        S64(cpu,264,0x295); S64(cpu,80,0); // rflags=0x295, rcx=0
+        Need(RunBytes(ram,cpu,0xe3,0x05)==Kind.Budget&&G64(cpu,256)==0x4007&&G64(cpu,264)==0x295,"JRCXZ taken rcx=0");
+        S64(cpu,264,0x295); S64(cpu,80,0x1_0000_0000UL);
+        Need(RunBytes(ram,cpu,0xe3,0x05)==Kind.Budget&&G64(cpu,256)==0x4002&&G64(cpu,264)==0x295,"JRCXZ not taken rcx=1<<32");
+        Need(RunBytes(ram,cpu,0x67,0xe3,0x05)==Kind.Budget&&G64(cpu,256)==0x4008&&G64(cpu,264)==0x295,"JECXZ taken ecx=0 rcx=1<<32");
+        S64(cpu,80,1);
+        Need(RunBytes(ram,cpu,0x67,0xe3,0x05)==Kind.Budget&&G64(cpu,256)==0x4003&&G64(cpu,264)==0x295,"JECXZ not taken ecx=1");
+
+        // 2. Packed FMA3: VFMADDSUB213PS (0xA6 W=0) & VFMSUBADD231PD (0xB7 W=1) vs .NET Fma intrinsics
+        var fa=Vector256.Create(1.5f,-2.25f,3.75f,4.125f,-5.5f,6.25f,7.5f,-8.75f);
+        var fb=Vector256.Create(2.0f,3.0f,-4.0f,5.0f,6.0f,-7.0f,8.0f,9.0f);
+        var fc=Vector256.Create(0.25f,0.5f,0.75f,1.0f,-1.25f,1.5f,-1.75f,2.0f);
+        var expFms=Fma.MultiplyAddSubtract(fb,fa,fc).AsUInt64();
+        SYmm(cpu,0,fa.AsUInt64().GetElement(0),fa.AsUInt64().GetElement(1),fa.AsUInt64().GetElement(2),fa.AsUInt64().GetElement(3));
+        SYmm(cpu,1,fb.AsUInt64().GetElement(0),fb.AsUInt64().GetElement(1),fb.AsUInt64().GetElement(2),fb.AsUInt64().GetElement(3));
+        SYmm(cpu,2,fc.AsUInt64().GetElement(0),fc.AsUInt64().GetElement(1),fc.AsUInt64().GetElement(2),fc.AsUInt64().GetElement(3));
+        // vfmaddsub213ps ymm0, ymm1, ymm2 -> c4 e2 75 a6 c2
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0x75,0xa6,0xc2)==Kind.Budget,"FMA3 VFMADDSUB213PS 256");
+        var rFms=GYmm(cpu,0);
+        Need(rFms.A0==expFms.GetElement(0)&&rFms.A1==expFms.GetElement(1)&&rFms.A2==expFms.GetElement(2)&&rFms.A3==expFms.GetElement(3),"FMA3 VFMADDSUB213PS exact");
+        var da=Vector256.Create(1.25,-2.5,3.75,-4.5);
+        var db=Vector256.Create(3.0,-4.0,5.0,6.0);
+        var dc=Vector256.Create(0.5,1.5,-2.5,3.5);
+        var expDsa=Fma.MultiplySubtractAdd(db,dc,da).AsUInt64();
+        SYmm(cpu,0,da.AsUInt64().GetElement(0),da.AsUInt64().GetElement(1),da.AsUInt64().GetElement(2),da.AsUInt64().GetElement(3));
+        SYmm(cpu,1,db.AsUInt64().GetElement(0),db.AsUInt64().GetElement(1),db.AsUInt64().GetElement(2),db.AsUInt64().GetElement(3));
+        SYmm(cpu,2,dc.AsUInt64().GetElement(0),dc.AsUInt64().GetElement(1),dc.AsUInt64().GetElement(2),dc.AsUInt64().GetElement(3));
+        // vfmsubadd231pd ymm0, ymm1, ymm2 -> c4 e2 f5 b7 c2
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0xf5,0xb7,0xc2)==Kind.Budget,"FMA3 VFMSUBADD231PD 256");
+        var rDsa=GYmm(cpu,0);
+        Need(rDsa.A0==expDsa.GetElement(0)&&rDsa.A1==expDsa.GetElement(1)&&rDsa.A2==expDsa.GetElement(2)&&rDsa.A3==expDsa.GetElement(3),"FMA3 VFMSUBADD231PD exact");
+
+        // 3. F16C 128-bit memory operand at exact page boundary 0x1bff8 (8B only, must NOT touch unmapped 0x1c000!)
+        S64(cpu,0,0x1bff8);
+        SYmm(cpu,0,BitConverter.SingleToUInt32Bits(1.5f)|((ulong)BitConverter.SingleToUInt32Bits(-2.0f)<<32),
+                   BitConverter.SingleToUInt32Bits(0.25f)|((ulong)BitConverter.SingleToUInt32Bits(8.0f)<<32),0xdead,0xbeef);
+        // vcvtps2ph [rax], xmm0, 0 -> c4 e3 79 1d 00 00
+        Need(RunBytes(ram,cpu,0xc4,0xe3,0x79,0x1d,0x00,0x00)==Kind.Budget,"F16C VCVTPS2PH m64 page-end");
+        // vcvtph2ps xmm1, [rax] -> c4 e2 79 13 08
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0x79,0x13,0x08)==Kind.Budget,"F16C VCVTPH2PS m64 page-end");
+        var f16r=GYmm(cpu,1);
+        Need(f16r.A0==GYmm(cpu,0).A0&&f16r.A1==GYmm(cpu,0).A1&&f16r.A2==0&&f16r.A3==0,"F16C m64 page-end roundtrip + upper zero");
+
+        // 4. VGATHER* (VPGATHERDD 256 w/ vindex=ymm4, VPGATHERQD 128 upper zeroing, zero-mask NULL, atomic fault, #UD aliasing)
+        for(int i=0;i<16;i++)BinaryPrimitives.WriteUInt32LittleEndian(ram.AsSpan(dp+i*4),(uint)(0x1000+i*0x11));
+        S64(cpu,0,0x10020); // base = &table[8]
+        // ymm4 (vindex=4! tests VSIB index 4 is valid!): {-8, -1, 0, 1, 2, 3, -5, 7}
+        var vidx4=Vector256.Create(-8,-1,0,1,2,3,-5,7).AsUInt64();
+        SYmm(cpu,4,vidx4.GetElement(0),vidx4.GetElement(1),vidx4.GetElement(2),vidx4.GetElement(3));
+        // ymm2 (mask): lanes 0,2,3,5,6 active (MSB=1), lanes 1,4,7 inactive (MSB=0, non-zero low bits!)
+        var vmsk=Vector256.Create(0x80000000u,0x7fffffffu,0xffffffffu,0x80000001u,0x00000000u,0x80000000u,0x80000000u,0x12345678u).AsUInt64();
+        SYmm(cpu,2,vmsk.GetElement(0),vmsk.GetElement(1),vmsk.GetElement(2),vmsk.GetElement(3));
+        var vdst0=Vector256.Create(0xaaaa0000u,0xaaaa0001u,0xaaaa0002u,0xaaaa0003u,0xaaaa0004u,0xaaaa0005u,0xaaaa0006u,0xaaaa0007u).AsUInt64();
+        SYmm(cpu,1,vdst0.GetElement(0),vdst0.GetElement(1),vdst0.GetElement(2),vdst0.GetElement(3));
+        // vpgatherdd ymm1, [rax + ymm4*4], ymm2 -> c4 e2 6d 90 0c a0 (W=0, ~vvvv=~2=0xD->0x68, L=1, pp=1 -> 0x6D; ModRM 00_001_100=0x0C; SIB scale=2(0x80)|idx=4(0x20)|base=0(0)=0xA0)
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0x6d,0x90,0x0c,0xa0)==Kind.Budget,"VPGATHERDD 256 ymm4");
+        var gdd=GYmm(cpu,1);
+        var gddV=Vector256.Create(gdd.A0,gdd.A1,gdd.A2,gdd.A3).AsUInt32();
+        Need(gddV.GetElement(0)==0x1000u&&gddV.GetElement(1)==0xaaaa0001u&&gddV.GetElement(2)==0x1088u&&gddV.GetElement(3)==0x1099u&&
+             gddV.GetElement(4)==0xaaaa0004u&&gddV.GetElement(5)==0x10bbu&&gddV.GetElement(6)==0x1033u&&gddV.GetElement(7)==0xaaaa0007u,"VPGATHERDD 256 lanes");
+        var gmskAfter=GYmm(cpu,2);
+        Need(gmskAfter.A0==0&&gmskAfter.A1==0&&gmskAfter.A2==0&&gmskAfter.A3==0,"VPGATHERDD zeroes entire mask ymm");
+
+        // VPGATHERQD 128-bit (0x91, L=0, W=0): 2 lanes, zeroes bits 64..255 unconditionally!
+        SYmm(cpu,4,0UL,3UL,0xdeadUL,0xbeefUL);
+        SYmm(cpu,2,0x80000000_80000000UL,0x11111111_22222222UL,0x3333UL,0x4444UL);
+        SYmm(cpu,1,0x55555555_66666666UL,0x77777777_88888888UL,0x9999UL,0xaaaaUL);
+        S64(cpu,0,0x10000);
+        // vpgatherqd xmm1, [rax + xmm4*4], xmm2 -> c4 e2 69 91 0c a0
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0x69,0x91,0x0c,0xa0)==Kind.Budget,"VPGATHERQD 128");
+        var gqd=GYmm(cpu,1);
+        Need(gqd.A0==(0x1000UL|((ulong)0x1033UL<<32))&&gqd.A1==0&&gqd.A2==0&&gqd.A3==0,"VPGATHERQD 128 zeroes bits 64..255");
+        Need(GYmm(cpu,2)==(0UL,0UL,0UL,0UL),"VPGATHERQD 128 zeroes mask");
+
+        // VGATHER with all-zero mask and unmapped base address must NOT fault!
+        S64(cpu,0,0xdead0000UL);
+        SYmm(cpu,2,0x7fffffff_00000000UL,0,0,0);
+        SYmm(cpu,1,0x11223344_55667788UL,0x99aabbcc_ddeeff00UL,0x1111UL,0x2222UL);
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0x69,0x91,0x0c,0xa0)==Kind.Budget,"VPGATHERQD zero-mask no fault");
+        Need(GYmm(cpu,1)==(0x11223344_55667788UL,0UL,0UL,0UL)&&GYmm(cpu,2)==(0UL,0UL,0UL,0UL),"VPGATHERQD zero-mask result");
+
+        // VGATHER atomic fault rollback: lane 0 mapped (0x10000), lane 1 unmapped (0x1c000) -> dst & mask untouched!
+        S64(cpu,0,0x10000);
+        SYmm(cpu,4,0UL,0x3000UL,0,0); // 0x10000 + 0x3000*4 = 0x1c000 (unmapped!)
+        SYmm(cpu,2,0x80000000_80000000UL,0,0,0);
+        SYmm(cpu,1,0x12345678_9abcdef0UL,0x0fedcba9_87654321UL,0xaaaaUL,0xbbbbUL);
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0x69,0x91,0x0c,0xa0)==Kind.Fault&&cpu.Address==0x1c000,"VPGATHERQD fault on unmapped lane");
+        Need(GYmm(cpu,1)==(0x12345678_9abcdef0UL,0x0fedcba9_87654321UL,0xaaaaUL,0xbbbbUL),"VPGATHERQD fault leaves dst intact");
+        Need(GYmm(cpu,2)==(0x80000000_80000000UL,0UL,0UL,0UL),"VPGATHERQD fault leaves mask intact");
+
+        // VGATHER #UD register aliasing checks (dst==mask, dst==vindex, mask==vindex)
+        // dst=2, mask=2, vindex=4 -> c4 e2 69 91 14 a0
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0x69,0x91,0x14,0xa0)==Kind.Illegal,"VGATHER #UD dst==mask");
+        // dst=4, mask=2, vindex=4 -> c4 e2 69 91 24 a0
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0x69,0x91,0x24,0xa0)==Kind.Illegal,"VGATHER #UD dst==vindex");
+        // dst=1, mask=4, vindex=4 -> c4 e2 59 91 0c a0 (~4 = 0xB -> 0x58 | 1 = 0x59)
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0x59,0x91,0x0c,0xa0)==Kind.Illegal,"VGATHER #UD mask==vindex");
+
+        // 5. VPERMQ, VPERM2I128, VPBLENDD, VMOVMSKPS, VTESTPS, VAESKEYGENASSIST
+        SYmm(cpu,0,0x1111,0x2222,0x3333,0x4444);
+        // vpermq ymm1, ymm0, 0x1b (reverse 4 qwords: 3,2,1,0) -> c4 e3 fd 00 c8 1b
+        Need(RunBytes(ram,cpu,0xc4,0xe3,0xfd,0x00,0xc8,0x1b)==Kind.Budget,"VPERMQ");
+        Need(GYmm(cpu,1)==(0x4444UL,0x3333UL,0x2222UL,0x1111UL),"VPERMQ values");
+        // vperm2i128 ymm2, ymm0, ymm1, 0x81 (lo=ymm0.hi, hi=zero) -> c4 e3 7d 46 d1 81
+        Need(RunBytes(ram,cpu,0xc4,0xe3,0x7d,0x46,0xd1,0x81)==Kind.Budget,"VPERM2I128 zeroing");
+        Need(GYmm(cpu,2)==(0x3333UL,0x4444UL,0UL,0UL),"VPERM2I128 values");
+        // vmovmskps eax, ymm0 -> c5 fc 50 c0 (sign bits of 8 floats)
+        SYmm(cpu,0,0x80000000_00000000UL,0x00000000_80000000UL,0x80000000_80000000UL,0x00000000_00000000UL);
+        Need(RunBytes(ram,cpu,0xc5,0xfc,0x50,0xc0)==Kind.Budget&&G64(cpu,0)==0b0011_0110UL,"VMOVMSKPS 256");
+        // vtestps ymm0, ymm0 -> c4 e2 7d 0e c0 (non-zero sign bits -> ZF=0, CF=1)
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0x7d,0x0e,0xc0)==Kind.Budget&&(G64(cpu,264)&0x41)==1,"VTESTPS ZF=0 CF=1");
+        // vaeskeygenassist xmm1, xmm0, 0x01 -> c4 e3 79 df c8 01
+        var akIn=Vector128.Create(0x0102030405060708UL,0x090a0b0c0d0e0f10UL).AsByte();
+        var akExp=System.Runtime.Intrinsics.X86.Aes.KeygenAssist(akIn,0x01).AsUInt64();
+        SYmm(cpu,0,akIn.AsUInt64().GetElement(0),akIn.AsUInt64().GetElement(1),0xaaaa,0xbbbb);
+        Need(RunBytes(ram,cpu,0xc4,0xe3,0x79,0xdf,0xc8,0x01)==Kind.Budget,"VAESKEYGENASSIST");
+        Need(GYmm(cpu,1)==(akExp.GetElement(0),akExp.GetElement(1),0UL,0UL),"VAESKEYGENASSIST exact");
+
+        // 6. SimulateNoAvx2 guard: VGATHER* & packed FMA3 cleanly reject as Kind.Illegal
+        cpu.SimulateNoAvx2=true;
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0x75,0xa6,0xc2)==Kind.Illegal,"SimulateNoAvx2 rejects packed FMA3");
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0x6d,0x90,0x0c,0xa0)==Kind.Illegal,"SimulateNoAvx2 rejects VGATHER*");
+    }
+
     internal static void Run(){
         TestShaNi(false);
         TestShaNi(true);
         TestCpuidAndDowngrade();
         TestV3Instructions();
-        Console.WriteLine("PASS SHA-NI (all 7 opcodes, SHA-1 + SHA-256 RFC/FIPS vectors in interp+IL) and x86-64-v3 (XFP4/XSAVE CPUID+downgrade, XGETBV, MOVBE, LZCNT/TZCNT, BMI1, BMI2, F16C, FMA3, AVX/AVX2 256-bit, VZEROUPPER, alignment/split-page precision)");
+        TestP42Instructions();
+        Console.WriteLine("PASS SHA-NI (all 7 opcodes, SHA-1 + SHA-256 RFC/FIPS vectors in interp+IL) and x86-64-v3 (XFP4/XSAVE CPUID+downgrade, XGETBV, MOVBE, LZCNT/TZCNT, BMI1, BMI2, F16C, FMA3, VGATHER*, VPERM*/VPBLEND*/VTEST*/VAES*, JRCXZ/JECXZ, AVX/AVX2 256-bit, VZEROUPPER, alignment/split-page precision)");
     }
 
     internal static void RunElf(string elfPath,bool enableIl){

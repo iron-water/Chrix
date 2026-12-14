@@ -430,7 +430,7 @@ internal sealed partial class Cpu(Physical ram)
         segment=segPrefix==0x64?fs:segPrefix==0x65?gs:0;bool notrack=segPrefix==0x3e&&op==0xff;
         // 67 does not alter the relative displacement, stack width or target
         // width of direct branches in long mode (e.g. linker-relaxed PLT calls).
-        bool relBranch=op is 0xe8 or 0xe9 or 0xeb or >=0x70 and <=0x7f;
+        bool relBranch=op is 0xe3 or 0xe8 or 0xe9 or 0xeb or >=0x70 and <=0x7f;
         bool addrScalar=op<0x40 || op is >=0x50 and <=0x5f or 0x69 or 0x6b or >=0x80 and <=0x8f or >=0x90 and <=0x99 or >=0xa0 and <=0xa3 or >=0xb0 and <=0xbf or 0xc0 or 0xc1 or 0xc6 or 0xc7 or >=0xd0 and <=0xd3 or 0xf6 or 0xf7 or 0xfe or 0xff;
         bool limited=addr32&&!relBranch&&!addrScalar||segPrefix is 0x26 or 0x36||segPrefix==0x3e&&!notrack,nopOnly=repeat66||segPrefix==0x2e;
         // ELF TLS descriptors use the standard linker relaxation padding
@@ -497,6 +497,7 @@ internal sealed partial class Cpu(Physical ram)
         else if(op is >=0x50 and <=0x57)Push(r[(op&7)+((rex&1)<<3)]);
         else if(op is >=0x58 and <=0x5f){ulong v=M.Read(r[4],8);r[4]+=8;r[(op&7)+((rex&1)<<3)]=v;}
         else if(op is 0x68 or 0x6a){int n=op==0x68?4:1;Push(Sign(Imm(n),n));}
+        else if(op==0xe3){ulong d=Sign(Imm(1),1);if((addr32?(uint)r[1]:r[1])==0)cur+=d;}
         else if(op is 0xe8 or 0xe9 or 0xeb||op is >=0x70 and <=0x7f){int n=op is 0xe8 or 0xe9?4:1;ulong d=Sign(Imm(n),n);if(op==0xe8)Push(cur);if(op>=0xe8||Test(op&15))cur+=d;}
         else if(op is 0xc3 or 0xc2){ulong args=op==0xc2?Imm(2):0;ulong v=M.Read(r[4],8);r[4]+=8+args;cur=v;}
         else if(op==0x0f){byte second=Next();bool mmx=!shortWord&&(OriginalMmxBinary(second)||second is 0x6e or 0x6f or >=0x71 and <=0x73 or 0x77 or 0x7e or 0x7f);

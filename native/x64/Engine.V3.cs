@@ -487,6 +487,8 @@ internal sealed partial class Cpu
         // F16C
         if(map==2&&pp==1&&W==0&&op==0x13){ExecVcvtPh2Ps(L!=0);return;}
         if(map==3&&pp==1&&W==0&&op==0x1d){ExecVcvtPs2Ph(L!=0);return;}
+        // VGATHER* (map 2, pp=1, op 0x90..0x93)
+        if(map==2&&pp==1&&op is >=0x90 and <=0x93){ExecVgather(op,W!=0,L!=0,vvvv);return;}
         // FMA3 (map 2, pp=1, op 0x96..0xbf)
         if(map==2&&pp==1&&op is >=0x96 and <=0xbf){ExecFma3(op,W!=0,L!=0,vvvv);return;}
         // AVX / AVX2
@@ -618,6 +620,54 @@ internal sealed partial class Cpu
         static ushort TruncHalf(ushort b)=>(b&0x7fff)==0?(ushort)(b&0x8000):(ushort)(b-1);
     }
 
+    void ExecVgather(byte op,bool val64,bool is256,int maskReg){
+        byte spec=Next();
+        int mod=spec>>6;
+        if(mod==3||(spec&7)!=4)throw new Unsupported();
+        byte sib=Next();
+        int scale=sib>>6;
+        int vindex=((sib>>3)&7)|((rex&2)<<2);
+        int dst=Ext(spec);
+        if(dst==maskReg||dst==vindex||maskReg==vindex)throw new Unsupported();
+        bool hasBase=!(mod==0&&(sib&7)==5);
+        int baseReg=hasBase?((sib&7)|((rex&1)<<3)):-1;
+        ulong disp=mod switch{0=>hasBase?0UL:Sign(Imm(4),4),1=>Sign(Imm(1),1),_=>Sign(Imm(4),4)};
+        ulong baseAddr=hasBase?(addr32?(uint)r[baseReg]:r[baseReg]):0UL;
+        baseAddr+=disp;
+        bool idx64=op is 0x91 or 0x93;
+        int lanes=(!idx64&&!val64)?(is256?8:4):(is256?4:2);
+        var idxVec=is256?GetYmm(vindex):Vector256.Create(xmm[vindex],Vector128<byte>.Zero);
+        var maskVec=is256?GetYmm(maskReg):Vector256.Create(xmm[maskReg],Vector128<byte>.Zero);
+        var dstVec=is256?GetYmm(dst):Vector256.Create(xmm[dst],Vector128<byte>.Zero);
+        Span<ulong> vals=stackalloc ulong[8];
+        Span<bool> active=stackalloc bool[8];
+        for(int i=0;i<lanes;i++){
+            bool on=val64?((long)maskVec.AsUInt64().GetElement(i)<0):((int)maskVec.AsUInt32().GetElement(i)<0);
+            active[i]=on;
+            if(!on)continue;
+            long ix=idx64?(long)idxVec.AsInt64().GetElement(i):(long)idxVec.AsInt32().GetElement(i);
+            ulong laneOff=baseAddr+((ulong)ix<<scale);
+            ulong ea=segment+(addr32?(uint)laneOff:laneOff);
+            ulong v=val64?M.TryRead8(ea):M.TryRead4(ea);
+            ThrowIfMmuFault(M);
+            vals[i]=v;
+        }
+        if(val64){
+            Span<ulong> out64=stackalloc ulong[4];
+            var d64=dstVec.AsUInt64();
+            for(int i=0;i<lanes;i++)out64[i]=active[i]?vals[i]:d64.GetElement(i);
+            if(is256)SetYmm(dst,Vector256.Create(out64).AsByte());
+            else SetXmmVex(dst,Vector128.Create(out64[..2]).AsByte());
+        }else{
+            Span<uint> out32=stackalloc uint[8];
+            var d32=dstVec.AsUInt32();
+            for(int i=0;i<lanes;i++)out32[i]=active[i]?(uint)vals[i]:d32.GetElement(i);
+            if(is256&&!idx64)SetYmm(dst,Vector256.Create(out32).AsByte());
+            else SetXmmVex(dst,Vector128.Create(out32[..4]).AsByte());
+        }
+        SetYmm(maskReg,Vector256<byte>.Zero);
+    }
+
     void ExecFma3(byte op,bool isDouble,bool is256,int vvvv){
         byte spec=Next();var rm=Mod(spec);int dst=Ext(spec);
         bool scalar=(op&1)!=0&&op is >=0x99 and <=0xbf&&(op&0x0f) is 0x09 or 0x0b or 0x0d or 0x0f;
@@ -699,6 +749,15 @@ internal sealed partial class Cpu
 
     void ExecVex0F(int pp,bool isW,bool is256,int vvvv,byte op){
         byte spec=Next();var rm=Mod(spec);int rg=Ext(spec);
+        // VLDMXCSR (C5 F8 AE /2) & VSTMXCSR (C5 F8 AE /3)
+        if(!is256&&pp==0&&op==0xae&&vvvv==0){
+            int g=(spec>>3)&7;
+            if(rm.Reg>=0||g is not (2 or 3))throw new Unsupported();
+            ulong a0=segment+Addr(rm);
+            if(g==2){uint v0=(uint)M.Read(a0,4);if((v0&~MxcsrMask)!=0)throw new VectorAlignment(a0,Access.Read);PutMxcsr(v0);}
+            else M.Write(a0,4,GetMxcsr());
+            return;
+        }
         // Full 128/256 moves: VMOVUPS/D, VMOVAPS/D, VMOVDQU/A
         if((pp is 0 or 1&&op is 0x10 or 0x11 or 0x28 or 0x29)||(pp is 1 or 2&&op is 0x6f or 0x7f)){
             bool store=op is 0x11 or 0x29 or 0x7f;
@@ -1271,6 +1330,7 @@ internal sealed partial class Cpu
                 0x0e=>Sse41.Blend(a.AsUInt16(),b.AsUInt16(),imm).AsByte(),
                 0x0f=>Ssse3.AlignRight(a,b,imm),
                 0x44=>Pclmulqdq.CarrylessMultiply(a.AsUInt64(),b.AsUInt64(),imm).AsByte(),
+                0xdf=>Aes.KeygenAssist(b,imm),
                 _=>throw new Unsupported(),
             };
             SetXmmVex(rg,res);

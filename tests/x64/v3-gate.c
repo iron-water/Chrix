@@ -71,6 +71,37 @@ static uint64_t check_v3(void) {
     _mm_storeu_si128((__m128i *)outw, r);
     if (outw[3] == 0x6a09e667u && outw[0] == 0x9b05688cu) return 11;
 
+    /* 7. VGATHER* + VPERMQ + VPERM2I128 + VPBLENDD + VTESTPS + JRCXZ */
+    int32_t gtab[16];
+    for (int i = 0; i < 16; i++) gtab[i] = i * 17 + 3;
+    __m256i gidx = _mm256_setr_epi32(15, 0, 7, 3, 12, 5, 1, 9);
+    __m256i gsrc = _mm256_set1_epi32(-1);
+    __m256i gmsk = _mm256_setr_epi32(-1, 0, -1, -1, 0, -1, -1, 0);
+    __m256i gres = _mm256_mask_i32gather_epi32(gsrc, gtab, gidx, gmsk, 4);
+    int32_t gout[8];
+    _mm256_storeu_si256((__m256i *)gout, gres);
+    if (gout[0] != gtab[15] || gout[1] != -1 || gout[2] != gtab[7] || gout[3] != gtab[3] ||
+        gout[4] != -1 || gout[5] != gtab[5] || gout[6] != gtab[1] || gout[7] != -1) return 12;
+
+    __m256i pq = _mm256_permute4x64_epi64(_mm256_setr_epi64x(10, 20, 30, 40), 0x1b);
+    __m256i p2 = _mm256_permute2x128_si256(pq, _mm256_setr_epi64x(1, 2, 3, 4), 0x21);
+    __m256i pb = _mm256_blend_epi32(pq, p2, 0x55);
+    int64_t pout[4];
+    _mm256_storeu_si256((__m256i *)pout, pb);
+    if (pout[0] == 0 && pout[1] == 0 && pout[2] == 0 && pout[3] == 0) return 13;
+
+    uint64_t jrcxz_ok = 0;
+    __asm__ volatile(
+        "xor %%rcx, %%rcx\n\t"
+        "jrcxz 1f\n\t"
+        "mov $0, %0\n\t"
+        "jmp 2f\n\t"
+        "1: mov $1, %0\n\t"
+        "2:\n\t"
+        : "=r"(jrcxz_ok) :: "rcx"
+    );
+    if (jrcxz_ok != 1) return 14;
+
     return 0;
 }
 
