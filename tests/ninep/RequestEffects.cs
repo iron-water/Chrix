@@ -119,7 +119,7 @@ internal static partial class Program
             W(112, 3); W(36, 1); W(32, 1); W(112, 11); W(56, 2); W(128, 128); W(144, 256); W(160, 384); W(68, 1); W(112, 15);
             dma.W32(128, 512); dma.W32(136, (uint)req.Length); dma.W16(140, 1); dma.W16(142, 1);
             dma.W32(144, 1024); dma.W32(152, (uint)capacity); dma.W16(156, 2); dma.W16(258, 1);
-            req.CopyTo(mem, 512); dev.Pump(dma, dev.ActiveRings.ToList()); Check(dma.U16(386) == 1, "used ring");
+            req.CopyTo(mem, 512); var rl = new List<(ulong p, ulong size)>(); dev.AppendActiveRings(rl); dev.Pump(dma, rl.ToArray()); Check(dma.U16(386) == 1, "used ring");
             return mem.AsSpan(1024, (int)dma.U32(392)).ToArray();
         }
         using var c = new Client(share, Transfer); c.Attach(); c.Walk(1, 2, "kept"); c.Open(2, 2);

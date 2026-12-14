@@ -14,7 +14,7 @@ internal sealed class NinePDevice(Func<byte[],byte[]> serve):Virtio(9,1,1)
         12 or 14=>24,16 or 72 or 104=>20,118=>11,
         100=>p.Length==21&&p[13..].SequenceEqual("9P2000.L"u8)?21:20,
         110 when p.Length>=17=>9+13*Math.Min((int)BinaryPrimitives.ReadUInt16LittleEndian(p[15..]),16),_=>7};
-    protected override int? Handle(int index,Chain c){int capacity=c.Count(true);if(c.Count(false) is <7 or >65536||capacity<7)throw new InvalidDataException("9P framing");
+    protected override int? Handle(int index,Chain c){int capacity=c.Count(true);if(c.Count(false)<7||c.Count(false)>NinePShare.MaxMsize||capacity<7)throw new InvalidDataException("9P framing");
         var p=c.Read();byte[] r;if(capacity<CommitReplySize(p)){if(capacity<11)throw new InvalidDataException("short 9P reply buffer");
             r=[11,0,0,0,7,p[5],p[6],90,0,0,0];}else r=serve(p);
         if(r.Length>capacity)throw new InvalidDataException("short 9P reply buffer");c.Write(r);Requests++;return r.Length;}
@@ -29,6 +29,10 @@ internal sealed class NinePShare:IDisposable
     readonly Dictionary<uint,Fid> fids=[];readonly Dictionary<string,ulong> ids=new(StringComparer.Ordinal),pendingIds=new(StringComparer.Ordinal);
     ulong nextQid=1; // removing a path after rename must never recycle a still-observable QID
     readonly string root;readonly bool writable;readonly UTF8Encoding utf=new(false,true);uint msize=65536;
+    // Largest msize the server will negotiate. Linux clamps its request to the virtio transport maximum
+    // (~500 KB with 128-entry queues) and the RPC frame limit is 2 MiB, so a 1 MiB cap leaves headroom
+    // for Twrite/Rread headers on both sides. Kernels >= 5.15 ask for 128 KiB unless mounted with msize=.
+    internal const uint MaxMsize=1024*1024;
     readonly object gate=new();readonly SafeFileHandle? rootAnchor;readonly DirectoryId grantedId;readonly int bindError;readonly bool supportsTransactions;bool disposed;
     readonly Dictionary<string,SafeFileHandle> pins=new(StringComparer.Ordinal);
     [DllImport("kernel32",EntryPoint="CreateFileW",SetLastError=true,CharSet=CharSet.Unicode)]static extern SafeFileHandle OpenPath(string name,uint access,FileShare share,nint sa,uint creation,uint flags,nint template);
@@ -348,7 +352,7 @@ internal sealed class NinePShare:IDisposable
                 apply?.Invoke();foreach(var pair in pendingIds)ids.Add(pair.Key,pair.Value);nextQid+=(ulong)pendingIds.Count;return reply;}
             switch(type){
             case 100:{uint req=r.ReadUInt32();string version=Str(r);
-                return Reply(w=>{Need(req>=256,22);uint size=Math.Min(req,65536);w.Write(size);Str(w,version=="9P2000.L"?version:"unknown");
+                return Reply(w=>{Need(req>=256,22);uint size=Math.Min(req,MaxMsize);w.Write(size);Str(w,version=="9P2000.L"?version:"unknown");
                     return ()=>{ResetFids();msize=size;};});}
             case 104:{uint fid=r.ReadUInt32(),afid=r.ReadUInt32();Str(r);Str(r);r.ReadUInt32();
                 return Reply(w=>{Need(afid==uint.MaxValue,13);CheckNewFid(fid);Qid(w,root);return ()=>fids.Add(fid,new(root,grantedId));});}

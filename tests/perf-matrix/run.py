@@ -40,6 +40,8 @@ HERE = Path(__file__).resolve().parent
 SRC_DIR = HERE / "src"
 
 DEFAULT_RUNTIME = ROOT / ".work" / "p32-rt"
+ADMIN_OPT_IN = False
+KEEP_LOG = False
 DEFAULT_ASSETS = ROOT / ".work" / "w13-aot" / "amd64-assets-git" / "manifest.json"
 DEFAULT_WORK = ROOT / ".work" / "p41-matrix"
 DEFAULT_DISTRO = "Ubuntu-26.04"
@@ -620,6 +622,8 @@ def run_chrix_single_boot(
         ]
         if spec.get("share_rw") and share_dir is not None:
             argv.extend(["--share-rw", str(share_dir)])
+        if ADMIN_OPT_IN:
+            argv.append("--admin-opt-in")
 
         t0 = time.perf_counter()
         try:
@@ -670,6 +674,8 @@ def run_chrix_single_boot(
                 f"digest={parsed.get('digest') if parsed else None} expected={expected_digest}"
             )
             res["logTail"] = combined.splitlines()[-25:]
+        elif KEEP_LOG:
+            res["logTail"] = [l for l in combined.splitlines() if l.startswith(("[devices]", "[broker]"))]
         return res
 
 
@@ -694,7 +700,14 @@ def main() -> int:
     ap.add_argument("--only", default="", help="Comma-separated substring filter on benchmark ids")
     ap.add_argument("--skip-build", action="store_true", help="Reuse already-built binaries and bench-overlay.ext4")
     ap.add_argument("--out", type=Path, default=None, help="JSON report output path")
+    ap.add_argument("--admin-opt-in", action="store_true", help="Pass --admin-opt-in to chrix boot (required when this shell is elevated)")
+    ap.add_argument("--keep-log", action="store_true", help="Keep the [devices]/[broker] log tail for successful boots too")
+    ap.add_argument("--ninep-msize", type=int, default=0, help="A/B knob: remount /mnt/host with this 9P msize before share_rw benchmarks (0 = boot default)")
     args = ap.parse_args()
+    global ADMIN_OPT_IN
+    ADMIN_OPT_IN = args.admin_opt_in
+    global KEEP_LOG
+    KEEP_LOG = args.keep_log
 
     rt = args.runtime.resolve()
     cli = rt / "chrix.exe"
@@ -810,7 +823,11 @@ def main() -> int:
             )
 
         # Build job.cpio for this benchmark
-        job_script = f"#!/bin/sh\nset -e\n{spec['guest_cmd']}\n"
+        remount = ""
+        if spec.get("share_rw") and args.ninep_msize > 0:
+            remount = (f"umount /mnt/host\nmount -t 9p -o rw,nosuid,nodev,noexec,trans=virtio,version=9p2000.L,cache=none,msize={args.ninep_msize} host /mnt/host\n"
+                       "grep ' /mnt/host ' /proc/mounts\n")
+        job_script = f"#!/bin/sh\nset -e\n{remount}{spec['guest_cmd']}\n"
         job_cpio, job_sha = build_job_cpio(base_cpio, job_script, job_dir / f"{bid}.cpio")
 
         # 2. Chrix Cold jitcache: 1 warmup + N measured boots (CHRIX_NO_JITCACHE=1)

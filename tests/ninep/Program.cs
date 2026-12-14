@@ -182,6 +182,6 @@ internal static partial class Program
         using var c = new Client(root, true); c.Attach(); FileIO(c, root); Directories(c, root); Refusals(c, root, outside); c.Clunk(1);
         RootIdentity(args[0]);
         RequestEffects(args[0]); QidBudget(args[0]); ShortReplies(args[0]);
-        LengthEdits(args[0]); EditorSave(args[0]);
+        LargeMsize(args[0]); LengthEdits(args[0]); EditorSave(args[0]);
     }
 }

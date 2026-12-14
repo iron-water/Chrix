@@ -109,7 +109,7 @@ internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Gu
     internal Action<byte[]>? Observe;
     internal Action? OnRevokeHostCmd{get;set;}
     internal Action? OnRevokeShm{get;set;}
-    internal void Revoke(string kind){if(kind=="network"){network?.Dispose();return;}lock(grants){if(kind=="share"){shareRevoked=true;share?.Dispose();}else if(kind=="observe")Observe=null;else if(kind=="hostcmd"){hostCmdRevoked=true;OnRevokeHostCmd?.Invoke();}else if(kind=="shm"){shmRevoked=true;OnRevokeShm?.Invoke();}else throw new ArgumentException("unknown revocation");}}
+    internal void Revoke(string kind){if(kind=="network"){network?.Dispose();return;}lock(grants){if(kind=="share"){Volatile.Write(ref shareRevoked,true);share?.Dispose();}else if(kind=="observe")Observe=null;else if(kind=="hostcmd"){hostCmdRevoked=true;OnRevokeHostCmd?.Invoke();}else if(kind=="shm"){shmRevoked=true;OnRevokeShm?.Invoke();}else throw new ArgumentException("unknown revocation");}}
     sealed class BlockWork{internal byte[] Header=[];internal ushort Op;internal ulong Off;internal uint Size;internal int Len;internal byte[]? Payload;}
     internal void Serve(Stream input,Stream output){
         // Block frames stay on the reader thread: an extra thread hop costs more than the pipe
@@ -231,6 +231,12 @@ internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Gu
             // Running guest still has an adapter: link-down is a consumed TX/empty RX, not a fatal RPC error.
             Interlocked.Increment(ref Denied);return [];
         }
+        // 9P data path: NinePShare serialises itself on its own gate and fails closed (EACCES) once revoke
+        // disposes it, so only the revoke flag snapshot is needed here; share I/O never runs under grants.
+        if(op==6&&share!=null&&off==0&&size==0&&bytes.Length<=NinePShare.MaxMsize){
+            if(Volatile.Read(ref shareRevoked)){if(bytes.Length<7)throw new UnauthorizedAccessException();byte[] err=[11,0,0,0,7,bytes[5],bytes[6],13,0,0,0];Interlocked.Increment(ref Denied);return err;}
+            return share.Serve(bytes);
+        }
         lock(grants)return DispatchLocked(op,off,size,bytes);
     }
     byte[] DispatchLocked(ushort op,ulong off,uint size,byte[] bytes){
@@ -239,7 +245,6 @@ internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Gu
         if(op==1&&bytes.Length==0&&off==0&&size==0){var r=new byte[24];BinaryPrimitives.WriteInt64LittleEndian(r,ro?.Length??0);BinaryPrimitives.WriteInt64LittleEndian(r.AsSpan(8),rw?.Length??0);r[16]=(byte)(share==null||shareRevoked?0:1);r[17]=(byte)(network?.Enabled==true?1:0);r[18]=(byte)(Observe==null?0:1);r[19]=(byte)(hostCmd==null||hostCmdRevoked?0:1);r[20]=(byte)(shm==null||shmRevoked?0:1);r[21]=(byte)Math.Clamp(cpus,1U,8U);return r;}
         if(op is 2 or 3 or 4){IBlock d=(op==2?ro:rw)??throw new UnauthorizedAccessException();if(off>(ulong)d.Length||size>(ulong)d.Length-off||off%512!=0||size%512!=0||size>Max||bytes.Length!=(op==4?size:0))throw new UnauthorizedAccessException();if(op==4){d.Write((long)off,bytes);return [];}var r=new byte[size];d.Read((long)off,r);return r;}
         if(op==5&&rw!=null&&bytes.Length==0&&off==0&&size==0){rw.Flush();return [];}
-        if(op==6&&share!=null&&off==0&&size==0&&bytes.Length<=65536){if(shareRevoked){if(bytes.Length<7)throw new UnauthorizedAccessException();byte[] err=[11,0,0,0,7,bytes[5],bytes[6],13,0,0,0];Interlocked.Increment(ref Denied);return err;}return share.Serve(bytes);}
         if(op==7&&off==0&&size==0&&bytes.Length<=256*1024)return control(bytes);
         if(op==12&&off==0&&size==0&&bytes.Length<=256*1024){if(hostCmd==null||hostCmdRevoked){Interlocked.Increment(ref Denied);throw new UnauthorizedAccessException();}return hostCmd(bytes);}
         if(op==13&&off==0&&size==0&&bytes.Length<=256*1024){if(shm==null||shmRevoked){Interlocked.Increment(ref Denied);throw new UnauthorizedAccessException();}return shm(bytes);}
