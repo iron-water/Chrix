@@ -30,12 +30,13 @@ internal interface IBlock:IDisposable
 // The device claims a batch of descriptor chains, starts every transfer, then completes them.
 internal interface IPipelinedBlock:IBlock
 {
+    void ReadArray(long at,byte[] dst,int count);
     ResourceClient.Pending BeginRead(long at,byte[] dst);
     ResourceClient.Pending BeginWrite(long at,byte[] src,int offset,int count);
     ResourceClient.Pending BeginFlush();
     // One round trip for a whole queue batch: the pipe is latency bound, so coalescing sector
     // requests is what actually raises throughput once several requests are outstanding.
-    byte[] Batch(byte[] payload);
+    byte[] Batch(ReadOnlySpan<byte> payload);
 }
 internal sealed class FileBlock(FileStream f,bool ro):IBlock
 {
@@ -50,7 +51,7 @@ internal sealed class BlockDevice(IBlock store):Virtio(2,1,(1u<<1)|(1u<<2)|(1u<<
     internal long Reads,Writes,Flushes,Batches,MaxBatched,Pipelined,PumpTicks,WaitTicks;internal IBlock Store=>store;
     byte[] readBuf=new byte[65536+1];
     internal bool Settled(Dma ram)=>Configured && Q[0].Ready && ram.U16(Q[0].Avail+2)==Q[0].Next;
-    const int MaxBatch=16,MaxBatchBytes=1024*1024,MaxBatchPayload=2*1024*1024;
+    const int MaxBatch=32,MaxBatchBytes=1024*1024,MaxBatchPayload=2*1024*1024;
     // Measured 2026-12-13 over the single duplex pipe: sequential I/O stays flat, 8-way parallel
     // read/write medians improve ~9-12% (inside this host's run-to-run noise band), so the batch
     // path stays on for RemoteBlock; a single outstanding request keeps the original round trip.
@@ -109,7 +110,7 @@ internal sealed class BlockDevice(IBlock store):Virtio(2,1,(1u<<1)|(1u<<2)|(1u<<
         try{
             if(r.Status==0){
                 switch(r.Type){
-                    case 0:{byte[] buf=ArrayPool<byte>.Shared.Rent(r.DataLen);try{store.Read(r.At,buf.AsSpan(0,r.DataLen));c.Write(buf,0,r.DataLen);}finally{ArrayPool<byte>.Shared.Return(buf);}c.LastByte(0);used=r.DataLen+1;Reads++;break;}
+                    case 0:{byte[] buf=ArrayPool<byte>.Shared.Rent(r.DataLen);try{if(store is IPipelinedBlock pb)pb.ReadArray(r.At,buf,r.DataLen);else store.Read(r.At,buf.AsSpan(0,r.DataLen));c.Write(buf,0,r.DataLen);}finally{ArrayPool<byte>.Shared.Return(buf);}c.LastByte(0);used=r.DataLen+1;Reads++;break;}
                     case 1:store.Write(r.At,r.Data!.AsSpan(r.DataOffset,r.DataLen));c.LastByte(0);Writes++;break;
                     case 4:store.Flush();c.LastByte(0);Flushes++;break;
                     case 8:{var id=new byte[20];"chrix-virtio"u8.CopyTo(id);c.Write(id);c.LastByte(0);used=21;break;}
@@ -121,18 +122,20 @@ internal sealed class BlockDevice(IBlock store):Virtio(2,1,(1u<<1)|(1u<<2)|(1u<<
         if((mem.U16(q.Avail)&1)==0)Volatile.Write(ref Irq,Irq|1u);
     }
     void RunBatch(IPipelinedBlock pb,int start,int end,int entries,int payloadLen){
-        byte[] payload=new byte[payloadLen];int pos=4;
-        BinaryPrimitives.WriteUInt16LittleEndian(payload,(ushort)entries);BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(2),0);
-        for(int i=start;i<end;i++){
-            var r=batch[i];if(r.Status!=0)continue;
-            byte kind=r.Type switch{0=>(byte)(store.ReadOnly?2:3),1=>(byte)4,4=>(byte)5,_=>(byte)0};
-            if(kind==0)continue;
-            payload[pos]=kind;BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(pos+4),r.Type==4?0u:(uint)r.DataLen);BinaryPrimitives.WriteUInt64LittleEndian(payload.AsSpan(pos+8),(ulong)r.At);pos+=16;
-            if(r.Type==1){Buffer.BlockCopy(r.Data!,r.DataOffset,payload,pos,r.DataLen);pos+=r.DataLen;}
-        }
+        byte[] payload=ArrayPool<byte>.Shared.Rent(payloadLen);int pos=4;
         byte[] response;
-        try{response=pb.Batch(payload);}
-        catch(IOException){for(int i=start;i<end;i++)if(batch[i].Status==0)batch[i].Status=1;return;}
+        try{
+            BinaryPrimitives.WriteUInt16LittleEndian(payload,(ushort)entries);BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(2),0);
+            for(int i=start;i<end;i++){
+                var r=batch[i];if(r.Status!=0)continue;
+                byte kind=r.Type switch{0=>(byte)(store.ReadOnly?2:3),1=>(byte)4,4=>(byte)5,_=>(byte)0};
+                if(kind==0)continue;
+                payload[pos]=kind;BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(pos+4),r.Type==4?0u:(uint)r.DataLen);BinaryPrimitives.WriteUInt64LittleEndian(payload.AsSpan(pos+8),(ulong)r.At);pos+=16;
+                if(r.Type==1){Buffer.BlockCopy(r.Data!,r.DataOffset,payload,pos,r.DataLen);pos+=r.DataLen;}
+            }
+            response=pb.Batch(payload.AsSpan(0,payloadLen));
+        }catch(IOException){for(int i=start;i<end;i++)if(batch[i].Status==0)batch[i].Status=1;return;}
+        finally{ArrayPool<byte>.Shared.Return(payload);}
         ApplyBatch(response,start,end,entries);
     }
     void Prepare(Req r){

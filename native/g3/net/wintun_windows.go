@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -71,13 +72,11 @@ func loadWinTun(dllPath string) (*winTunAPI, error) {
 }
 
 func writeFramed(w io.Writer, mu *sync.Mutex, frame []byte) error {
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(len(frame)))
-	buf := make([]byte, 4+len(frame))
-	copy(buf[:4], hdr[:])
+	var buf [4 + 1518]byte
+	binary.BigEndian.PutUint32(buf[:4], uint32(len(frame)))
 	copy(buf[4:], frame)
 	mu.Lock()
-	_, err := w.Write(buf)
+	_, err := w.Write(buf[:4+len(frame)])
 	mu.Unlock()
 	return err
 }
@@ -303,7 +302,8 @@ func runWinTun(ctx context.Context, transport net.Conn, dllPath, adapterName str
 
 	// Host -> Guest (WinTUN L3 IPv4 -> Ethernet L2 -> transport)
 	go func() {
-		eth := make([]byte, 14+1504)
+		framed := make([]byte, 4+14+1504)
+		eth := framed[4:]
 		copy(eth[0:6], guestMAC[:])
 		copy(eth[6:12], gwMAC[:])
 		binary.BigEndian.PutUint16(eth[12:14], 0x0800)
@@ -320,8 +320,13 @@ func runWinTun(ctx context.Context, transport net.Conn, dllPath, adapterName str
 				if pktSize >= 20 && pktSize <= 1504 {
 					src := unsafe.Slice((*byte)(unsafe.Pointer(pktPtr)), pktSize)
 					if (src[0] >> 4) == 4 {
-						copy(eth[14:14+pktSize], src)
-						if err := writeFramed(transport, &writeMu, eth[:14+pktSize]); err != nil {
+						frameLen := 14 + pktSize
+						binary.BigEndian.PutUint32(framed[:4], frameLen)
+						copy(eth[14:frameLen], src)
+						writeMu.Lock()
+						_, err := transport.Write(framed[:4+frameLen])
+						writeMu.Unlock()
+						if err != nil {
 							api.releaseRecvPacket.Call(session, pktPtr)
 							errCh <- err
 							return
@@ -342,10 +347,11 @@ func runWinTun(ctx context.Context, transport net.Conn, dllPath, adapterName str
 
 	// Guest -> Host (transport L2 Ethernet -> ARP/DHCP or WinTUN L3 IPv4)
 	go func() {
+		br := bufio.NewReaderSize(transport, 128*1024)
 		var hdr [4]byte
 		buf := make([]byte, 1536)
 		for {
-			if _, err := io.ReadFull(transport, hdr[:]); err != nil {
+			if _, err := io.ReadFull(br, hdr[:]); err != nil {
 				errCh <- err
 				return
 			}
@@ -355,7 +361,7 @@ func runWinTun(ctx context.Context, transport net.Conn, dllPath, adapterName str
 				return
 			}
 			frame := buf[:n]
-			if _, err := io.ReadFull(transport, frame); err != nil {
+			if _, err := io.ReadFull(br, frame); err != nil {
 				errCh <- err
 				return
 			}

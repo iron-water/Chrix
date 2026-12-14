@@ -257,8 +257,8 @@ internal static class Broker
             {
                 warmCin = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None);
                 warmCout = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None);
-                warmReq = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None);
-                warmRsp = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None);
+                warmReq = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None, 256 * 1024);
+                warmRsp = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None, 256 * 1024);
                 warmClaim = SharedCacheService.TryClaimWarmWorker(
                     p.Runtime, sharedAotPath, machine, p.Ram,
                     p.Digest, p.Cmdline, p.Mode, epoch.ToString("N"),
@@ -316,8 +316,8 @@ internal static class Broker
 
                 using var cin = warmCin ?? new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable);
                 using var cout = warmCout ?? new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
-                using var req = warmReq ?? new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
-                using var rsp = warmRsp ?? new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable);
+                using var req = warmReq ?? new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable, 256 * 1024);
+                using var rsp = warmRsp ?? new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable, 256 * 1024);
                 warmCin = warmCout = warmReq = warmRsp = null;
 
                 var session = new ResourceSession(roBlock, rw == null ? null : new FileBlock(rw, false), share, epoch, control != null ? control.Service : b => b.AsSpan().SequenceEqual("G3-CONTROL-PING"u8) ? b : "DENY"u8.ToArray(), net, hostCmd != null ? hostCmd.DispatchGuest : null, shm != null ? b => shm.Handle(b, fromGuest: true) : null, p.Cpus);
@@ -372,7 +372,11 @@ internal static class Broker
                 try
                 {
                     cin.DisposeLocalCopyOfClientHandle(); cout.DisposeLocalCopyOfClientHandle(); req.DisposeLocalCopyOfClientHandle(); rsp.DisposeLocalCopyOfClientHandle();
-                    rpc = Task.Run(() => session.Serve(req, rsp));
+                    // Dedicated AboveNormal RPC thread keeps block/9P/net dispatch responsive under 4-vCPU load.
+                    var rpcDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    rpc = rpcDone.Task;
+                    new Thread(() => { try { session.Serve(req, rsp); rpcDone.TrySetResult(); } catch (Exception ex) { rpcDone.TrySetException(ex); } })
+                    { Name = "chrix-broker-rpc", IsBackground = true, Priority = ThreadPriority.AboveNormal }.Start();
                     reader = Task.Run(() => cout.CopyTo(output));
                     bool keys = !Console.IsInputRedirected; bool old = false;
                     if (keys) { old = Console.TreatControlCAsInput; Console.TreatControlCAsInput = true; }

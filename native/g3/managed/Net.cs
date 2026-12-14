@@ -5,7 +5,9 @@ using System.IO.MemoryMappedFiles;
 using System.Threading.Channels;
 namespace Chrix.Devices;
 
-internal sealed class EthernetDevice(Func<byte[],byte[]> submit,Func<byte[]> receive,Func<byte[]>? receiveBatch=null,Func<byte[],byte[]>? submitBatch=null):Virtio(1,2,1u<<5)
+internal delegate byte[] SpanRpc(ReadOnlySpan<byte> payload);
+
+internal sealed class EthernetDevice(Func<byte[],byte[]> submit,Func<byte[]> receive,Func<byte[]>? receiveBatch=null,Func<byte[],byte[]>? submitBatch=null,SpanRpc? submitBatchSpan=null):Virtio(1,2,1u<<5)
 {
     static readonly byte[] Mac=[2,0,0,0,3,1];
     static readonly long BackoffTicks=Math.Max(1L,Stopwatch.Frequency/5000); // ~0.2 ms sub-ms backoff
@@ -13,11 +15,11 @@ internal sealed class EthernetDevice(Func<byte[],byte[]> submit,Func<byte[]> rec
     // is the u16 count of the in-order prefix the backend admitted. Unadmitted chains are rewound to
     // the avail ring (never completed), so a Busy ring cannot duplicate or drop a frame.
     internal const int MaxTxBatch=64,MaxTxBatchBytes=MaxTxBatch*(2+1518);
-    readonly Queue<byte[]> rxQueue=new();readonly List<Chain> txChains=new(MaxTxBatch);
-    readonly byte[] txScratch=new byte[1530];byte[] txPacked=new byte[MaxTxBatchBytes];
-    byte[]? frame;long nextCheck,nextTx;internal long Sent,Received,TxBatches,TxMaxBatch;
+    readonly List<Chain> txChains=new(MaxTxBatch);
+    readonly byte[] txScratch=new byte[1530],rxScratch=new byte[12+1518];byte[] txPacked=new byte[MaxTxBatchBytes];
+    byte[]? frame,rxBatchBlob;int rxBatchPos;long nextCheck,nextTx;internal long Sent,Received,TxBatches,TxMaxBatch;
     internal override void Pump(Dma mem,(ulong p,ulong size)[] rings){
-        if(submitBatch==null){base.Pump(mem,rings);return;}
+        if(submitBatch==null&&submitBatchSpan==null){base.Pump(mem,rings);return;}
         if(!Configured)return;
         PumpQueue(mem,rings,0);
         PumpTx(mem,rings);
@@ -42,7 +44,7 @@ internal sealed class EthernetDevice(Func<byte[],byte[]> submit,Func<byte[]> rec
             int count=txChains.Count;if(count==0)return;
             int accepted;
             try{
-                var reply=submitBatch!(txPacked.AsSpan(0,pos).ToArray());
+                var reply=submitBatchSpan!=null?submitBatchSpan(txPacked.AsSpan(0,pos)):submitBatch!(txPacked.AsSpan(0,pos).ToArray());
                 if(reply.Length!=2)throw new InvalidDataException("network TX batch reply");
                 accepted=BinaryPrimitives.ReadUInt16LittleEndian(reply);
                 if(accepted>count)throw new InvalidDataException("network TX batch reply count");
@@ -57,29 +59,22 @@ internal sealed class EthernetDevice(Func<byte[],byte[]> submit,Func<byte[]> rec
         }
     }
     protected override uint Config(uint off,int width){uint n=0;for(int i=0;i<width&&off+i<Mac.Length;i++)n|=(uint)Mac[off+i]<<(8*i);return n;}
-    internal override void ResetDevice(){frame=null;rxQueue.Clear();nextCheck=nextTx=0;}
-    byte[]? DequeueRx(){
-        if(rxQueue.Count>0)return rxQueue.Dequeue();
-        if(receiveBatch!=null){
-            var blob=receiveBatch();
-            if(blob.Length==0)return null;
-            int pos=0;
-            while(pos+2<=blob.Length){
-                int len=BinaryPrimitives.ReadUInt16LittleEndian(blob.AsSpan(pos,2));
-                pos+=2;
-                if(len is <14 or >1518||pos+len>blob.Length)throw new InvalidDataException("network RX batch length");
-                var pkt=new byte[len];
-                Buffer.BlockCopy(blob,pos,pkt,0,len);
-                rxQueue.Enqueue(pkt);
-                pos+=len;
-            }
-            if(pos!=blob.Length)throw new InvalidDataException("network RX batch trailing bytes");
-            return rxQueue.Count>0?rxQueue.Dequeue():null;
+    internal override void ResetDevice(){frame=null;rxBatchBlob=null;rxBatchPos=0;nextCheck=nextTx=0;}
+    bool EnsureRxBatch(){
+        if(rxBatchBlob!=null&&rxBatchPos<rxBatchBlob.Length)return true;
+        long now=Stopwatch.GetTimestamp();if(now<nextCheck)return false;
+        var blob=receiveBatch!();
+        if(blob.Length==0){nextCheck=Stopwatch.GetTimestamp()+BackoffTicks;return false;}
+        int pos=0;
+        while(pos+2<=blob.Length){
+            int len=BinaryPrimitives.ReadUInt16LittleEndian(blob.AsSpan(pos,2));
+            pos+=2;
+            if(len is <14 or >1518||pos+len>blob.Length)throw new InvalidDataException("network RX batch length");
+            pos+=len;
         }
-        var single=receive();
-        if(single.Length==0)return null;
-        if(single.Length is <14 or >1518)throw new InvalidDataException("network RX length");
-        return single;
+        if(pos!=blob.Length)throw new InvalidDataException("network RX batch trailing bytes");
+        rxBatchBlob=blob;rxBatchPos=0;
+        return true;
     }
     protected override int? Handle(int index,Chain c){
         if(index==1){long now=Stopwatch.GetTimestamp();if(now<nextTx)return null;
@@ -87,13 +82,29 @@ internal sealed class EthernetDevice(Func<byte[],byte[]> submit,Func<byte[]> rec
             var result=submit(b[12..]);if(result is [NetworkBackend.Retry]){nextTx=now+BackoffTicks;return null;} // keep this descriptor; no duplicate admission
             if(result.Length!=0)throw new InvalidDataException("network TX reply");Sent++;return 0;}
         if(c.Count(false)!=0||c.Count(true)<26)throw new InvalidDataException("network RX direction");
-        if(frame==null){
-            if(rxQueue.Count==0){long now=Stopwatch.GetTimestamp();if(now<nextCheck)return null;}
-            var b=DequeueRx();
-            if(b==null){nextCheck=Stopwatch.GetTimestamp()+BackoffTicks;return null;}
-            frame=b;
+        if(receiveBatch!=null&&frame==null){
+            if(!EnsureRxBatch())return null;
+            int len=BinaryPrimitives.ReadUInt16LittleEndian(rxBatchBlob.AsSpan(rxBatchPos,2));
+            int retLen=12+len;
+            if(c.Count(true)<retLen)throw new InvalidDataException("network RX short buffer");
+            Buffer.BlockCopy(rxBatchBlob!,rxBatchPos+2,rxScratch,12,len);
+            c.Write(rxScratch,0,retLen);
+            rxBatchPos+=2+len;
+            if(rxBatchPos>=rxBatchBlob!.Length){rxBatchBlob=null;rxBatchPos=0;}
+            Received++;return retLen;
         }
-        byte[] ret=new byte[12+frame.Length];frame.CopyTo(ret,12);if(c.Count(true)<ret.Length)throw new InvalidDataException("network RX short buffer");c.Write(ret);frame=null;Received++;return ret.Length;
+        if(frame==null){
+            long now=Stopwatch.GetTimestamp();if(now<nextCheck)return null;
+            var single=receive();
+            if(single.Length==0){nextCheck=Stopwatch.GetTimestamp()+BackoffTicks;return null;}
+            if(single.Length is <14 or >1518)throw new InvalidDataException("network RX length");
+            frame=single;
+        }
+        int singleLen=12+frame.Length;
+        if(c.Count(true)<singleLen)throw new InvalidDataException("network RX short buffer");
+        Buffer.BlockCopy(frame,0,rxScratch,12,frame.Length);
+        c.Write(rxScratch,0,singleLen);
+        frame=null;Received++;return singleLen;
     }
 }
 internal sealed class NetworkBackend:IDisposable
@@ -115,6 +126,8 @@ internal sealed class NetworkBackend:IDisposable
     readonly EventWaitHandle? txEvent,rxEvent;
     readonly byte[] shmHdrBuf=new byte[4];
     readonly byte[] shmTxScratch=new byte[4+1518];
+    readonly byte[] shmTxPackBuf=new byte[EthernetDevice.MaxTxBatch*(4+1518)];
+    readonly byte[] shmRxPackBuf=new byte[96*1024];
     bool shmActive;
     internal bool FastMode{get;}
     internal string TransportMode{get;}
@@ -172,12 +185,13 @@ internal sealed class NetworkBackend:IDisposable
         shmView!.WriteArray(ringBase+off,src,0,first);
         if(first<count)shmView.WriteArray(ringBase,src,first,count-first);
     }
-    void ReadRingBytes(long ringBase,uint pos,byte[] dst,int count){
+    void ReadRingBytes(long ringBase,uint pos,byte[] dst,int dstOffset,int count){
         int off=(int)(pos&ShmRingMask);
         int first=Math.Min(count,ShmRingSize-off);
-        shmView!.ReadArray(ringBase+off,dst,0,first);
-        if(first<count)shmView.ReadArray(ringBase,dst,first,count-first);
+        shmView!.ReadArray(ringBase+off,dst,dstOffset,first);
+        if(first<count)shmView.ReadArray(ringBase,dst,dstOffset+first,count-first);
     }
+    void ReadRingBytes(long ringBase,uint pos,byte[] dst,int count)=>ReadRingBytes(ringBase,pos,dst,0,count);
     internal Admission Offer(byte[] b){
         if(b.Length is <14 or >1518||!b.AsSpan(6,6).SequenceEqual(SourceMac))throw new UnauthorizedAccessException("invalid ethernet source/frame");
         lock(gate){if(!Live)return Admission.Retired;
@@ -220,18 +234,19 @@ internal sealed class NetworkBackend:IDisposable
                 uint w=shmView!.ReadUInt32(64);
                 Interlocked.MemoryBarrier();
                 uint r=shmView.ReadUInt32(128);
-                uint free=(uint)(ShmRingSize-1)-unchecked(w-r),cur=w;
+                uint free=(uint)(ShmRingSize-1)-unchecked(w-r);
+                int packPos=0;
                 while(pos<packed.Length){
                     int n=BinaryPrimitives.ReadUInt16LittleEndian(packed.AsSpan(pos));uint need=(uint)(4+n);
                     if(free<need)break;
-                    BinaryPrimitives.WriteUInt32BigEndian(shmTxScratch,(uint)n);
-                    Buffer.BlockCopy(packed,pos+2,shmTxScratch,4,n);
-                    WriteRingBytes(ShmHeaderSize,cur,shmTxScratch,(int)need);
-                    cur=unchecked(cur+need);free-=need;pos+=2+n;accepted++;
+                    BinaryPrimitives.WriteUInt32BigEndian(shmTxPackBuf.AsSpan(packPos,4),(uint)n);
+                    Buffer.BlockCopy(packed,pos+2,shmTxPackBuf,packPos+4,n);
+                    packPos+=(int)need;free-=need;pos+=2+n;accepted++;
                 }
                 if(accepted>0){
+                    WriteRingBytes(ShmHeaderSize,w,shmTxPackBuf,packPos);
                     Interlocked.MemoryBarrier();
-                    shmView.Write(64,cur);
+                    shmView.Write(64,unchecked(w+(uint)packPos));
                     Interlocked.MemoryBarrier();
                     txEvent!.Set();
                 }
@@ -279,22 +294,20 @@ internal sealed class NetworkBackend:IDisposable
                 uint initAvail=unchecked(w-r);
                 if(initAvail<4)return true;
                 const long rxBase=ShmHeaderSize+ShmRingSize;
-                using var ms=new MemoryStream(Math.Min(maxBytes,(int)Math.Min(initAvail,65536u)));
-                Span<byte> lenBuf=stackalloc byte[2];
-                int frames=0;
+                int cap=Math.Min(maxBytes,shmRxPackBuf.Length);
+                int outPos=0,frames=0;
                 uint curR=r;
                 while(frames<maxFrames){
                     uint avail=unchecked(w-curR);
                     if(avail<4)break;
-                    ReadRingBytes(rxBase,curR,shmHdrBuf,4);
+                    ReadRingBytes(rxBase,curR,shmHdrBuf,0,4);
                     uint n=BinaryPrimitives.ReadUInt32BigEndian(shmHdrBuf);
                     if(n is <14 or >1518){BeginClose();return false;}
                     if(avail<4u+n)break;
-                    if(frames>0&&ms.Length+2+n>maxBytes)break;
-                    BinaryPrimitives.WriteUInt16LittleEndian(lenBuf,(ushort)n);
-                    ms.Write(lenBuf);
-                    ReadRingBytes(rxBase,unchecked(curR+4u),shmTxScratch,(int)n);
-                    ms.Write(shmTxScratch,0,(int)n);
+                    if(outPos+2+(int)n>cap)break;
+                    BinaryPrimitives.WriteUInt16LittleEndian(shmRxPackBuf.AsSpan(outPos,2),(ushort)n);
+                    ReadRingBytes(rxBase,unchecked(curR+4u),shmRxPackBuf,outPos+2,(int)n);
+                    outPos+=2+(int)n;
                     curR=unchecked(curR+4u+n);
                     frames++;
                 }
@@ -303,7 +316,7 @@ internal sealed class NetworkBackend:IDisposable
                     shmView.Write(256,curR);
                     Interlocked.MemoryBarrier();
                     if(initAvail>=(uint)(ShmRingSize>>1))rxEvent!.Set();
-                    packed=ms.ToArray();
+                    packed=shmRxPackBuf.AsSpan(0,outPos).ToArray();
                 }
                 return true;
             }

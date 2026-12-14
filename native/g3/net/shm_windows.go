@@ -193,6 +193,27 @@ func (c *shmRingConn) Write(p []byte) (int, error) {
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if len(c.writeAcc) == 0 {
+		off := 0
+		for len(p)-off >= 4 {
+			frameLen := binary.BigEndian.Uint32(p[off : off+4])
+			if frameLen < 14 || frameLen > 1518 {
+				return len(p), fmt.Errorf("bad outgoing frame length %d", frameLen)
+			}
+			need := 4 + int(frameLen)
+			if len(p)-off < need {
+				break
+			}
+			if err := c.writeCompleteFrame(p[off : off+need]); err != nil {
+				return 0, err
+			}
+			off += need
+		}
+		if off < len(p) {
+			c.writeAcc = append(c.writeAcc, p[off:]...)
+		}
+		return len(p), nil
+	}
 	c.writeAcc = append(c.writeAcc, p...)
 	for len(c.writeAcc) >= 4 {
 		frameLen := binary.BigEndian.Uint32(c.writeAcc[:4])
