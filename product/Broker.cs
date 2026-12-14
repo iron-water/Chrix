@@ -182,9 +182,13 @@ internal static class Broker
         bool hasPrioPriv = HostCapabilities.HasPrivilege("SeIncreaseBasePriorityPrivilege") && HostCapabilities.TryEnablePrivilege("SeIncreaseBasePriorityPrivilege");
         bool wsPriv = HostCapabilities.TryEnablePrivilege("SeIncreaseWorkingSetPrivilege");
         bool boostWs = wsPriv || hasLpPriv || (brokerElevated && p.AdminOptIn);
-        bool gcLargePages = p.GcLargePages && hasLpPriv && !brokerElevated && !force4k;
-        if (p.GcLargePages && !gcLargePages)
-            Console.Error.WriteLine("[memory] gc-large-pages skipped (requires non-elevated SeLockMemoryPrivilege on Worker token; falling back to 4 KiB GC pages)");
+        // Zero-capability AppContainer Workers cannot reserve .NET 11 CoreCLR GC regions with MEM_LARGE_PAGES
+        // (CoreCLR aborts startup with 0x8007000E even when the non-elevated Broker holds SeLockMemoryPrivilege
+        // and VirtualAlloc(512 MiB, MEM_LARGE_PAGES) succeeds outside AppContainer). Keep guest RAM on the
+        // Broker-owned 2 MiB SEC_LARGE_PAGES section and fall back gracefully to 4 KiB GC pages.
+        bool gcLargePages = false;
+        if (p.GcLargePages)
+            Console.Error.WriteLine("[memory] gc-large-pages skipped (zero-capability AppContainer Worker cannot reserve .NET 11 GC regions with MEM_LARGE_PAGES; falling back to 4 KiB GC pages while guest RAM keeps Broker 2 MiB section if available)");
 
         uint launchFlags =
             ((brokerElevated && p.AdminOptIn) ? 1u : 0u)
