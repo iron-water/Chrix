@@ -168,17 +168,21 @@ internal static class Broker
         }
 
         // Optional Broker-owned 2 MiB large-page section: Worker gets ONLY this anonymous RAM handle, zero SeLockMemoryPrivilege.
+        // CHRIX_NO_LARGE_PAGES=1 forces the 4 KiB control group for P3.1 A/B measurement on a host that already holds the privilege.
+        bool force4k = string.Equals(Environment.GetEnvironmentVariable("CHRIX_NO_LARGE_PAGES"), "1", StringComparison.Ordinal);
         bool hasLpPriv = HostCapabilities.HasPrivilege("SeLockMemoryPrivilege");
-        bool wantLargePages = p.LargePages || hasLpPriv;
+        bool wantLargePages = !force4k && (p.LargePages || hasLpPriv);
         using var ramSection = wantLargePages ? TryCreateLargePageSection(p.Ram) : null;
         bool largePageBacked = ramSection != null;
-        if (p.LargePages && !largePageBacked)
-            Console.Error.WriteLine("[memory] large-pages requested but SeLockMemoryPrivilege unavailable; falling back to 4 KiB pages (Tier 0 baseline)");
+        if (force4k)
+            Console.Error.WriteLine("[memory] CHRIX_NO_LARGE_PAGES=1: forcing 4 KiB RAM backing (P3.1 control group)");
+        else if (p.LargePages && !largePageBacked)
+            Console.Error.WriteLine($"[memory] large-pages requested but the 2 MiB section was not created (SeLockMemoryPrivilege={hasLpPriv}); falling back to 4 KiB pages (Tier 0 baseline)");
 
         bool hasPrioPriv = HostCapabilities.HasPrivilege("SeIncreaseBasePriorityPrivilege") && HostCapabilities.TryEnablePrivilege("SeIncreaseBasePriorityPrivilege");
         bool wsPriv = HostCapabilities.TryEnablePrivilege("SeIncreaseWorkingSetPrivilege");
         bool boostWs = wsPriv || hasLpPriv || (brokerElevated && p.AdminOptIn);
-        bool gcLargePages = p.GcLargePages && hasLpPriv && !brokerElevated;
+        bool gcLargePages = p.GcLargePages && hasLpPriv && !brokerElevated && !force4k;
         if (p.GcLargePages && !gcLargePages)
             Console.Error.WriteLine("[memory] gc-large-pages skipped (requires non-elevated SeLockMemoryPrivilege on Worker token; falling back to 4 KiB GC pages)");
 

@@ -121,12 +121,82 @@ class GuestRunner:
         self._close()
 
 
+class _GUID(ctypes.Structure):
+    _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8)]
+
+
+class _WinTrustFileInfo(ctypes.Structure):
+    _fields_ = [("cbStruct", ctypes.c_uint32), ("pcwszFilePath", ctypes.c_wchar_p),
+                ("hFile", ctypes.c_void_p), ("pgKnownSubject", ctypes.c_void_p)]
+
+
+class _WinTrustData(ctypes.Structure):
+    _fields_ = [
+        ("cbStruct", ctypes.c_uint32),
+        ("pPolicyCallbackData", ctypes.c_void_p),
+        ("pSipClientData", ctypes.c_void_p),
+        ("dwUIChoice", ctypes.c_uint32),
+        ("fdwRevocationChecks", ctypes.c_uint32),
+        ("dwUnionChoice", ctypes.c_uint32),
+        ("pFile", ctypes.POINTER(_WinTrustFileInfo)),
+        ("dwStateAction", ctypes.c_uint32),
+        ("hWVTStateData", ctypes.c_void_p),
+        ("pwszURLReference", ctypes.c_wchar_p),
+        ("dwProvFlags", ctypes.c_uint32),
+        ("dwUIContext", ctypes.c_uint32),
+        ("pSignatureSettings", ctypes.c_void_p),
+    ]
+
+
+WINTRUST_ACTION_GENERIC_VERIFY_V2 = _GUID(
+    0x00AAC56B, 0xCD44, 0x11D0, (ctypes.c_ubyte * 8)(0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE)
+)
+
+
+def authenticode_valid(path: Path) -> bool:
+    """Offline WinVerifyTrust check, mirroring product/HostCapabilities.VerifyAuthenticodeSignature.
+
+    Done through ctypes instead of Get-AuthenticodeSignature because Windows PowerShell 5.1 fails
+    to autoload Microsoft.PowerShell.Security whenever a PowerShell 7 PSModulePath is inherited.
+    """
+    wintrust = ctypes.WinDLL("wintrust.dll")
+    wintrust.WinVerifyTrust.restype = ctypes.c_long
+    wintrust.WinVerifyTrust.argtypes = [ctypes.c_void_p, ctypes.POINTER(_GUID), ctypes.POINTER(_WinTrustData)]
+    file_info = _WinTrustFileInfo(cbStruct=ctypes.sizeof(_WinTrustFileInfo), pcwszFilePath=str(path))
+    data = _WinTrustData(
+        cbStruct=ctypes.sizeof(_WinTrustData),
+        dwUIChoice=2,               # WTD_UI_NONE
+        fdwRevocationChecks=0,      # WTD_REVOKE_NONE (offline-safe)
+        dwUnionChoice=1,            # WTD_CHOICE_FILE
+        pFile=ctypes.pointer(file_info),
+        dwStateAction=1,            # WTD_STATEACTION_VERIFY
+        dwProvFlags=0x00000010 | 0x00000080,  # WTD_SAFER_FLAG | WTD_CACHE_ONLY_URL_RETRIEVAL
+    )
+    action = WINTRUST_ACTION_GENERIC_VERIFY_V2
+    try:
+        return wintrust.WinVerifyTrust(None, ctypes.byref(action), ctypes.byref(data)) == 0
+    finally:
+        data.dwStateAction = 2      # WTD_STATEACTION_CLOSE
+        wintrust.WinVerifyTrust(None, ctypes.byref(action), ctypes.byref(data))
+
+
 def test_p0_capabilities(cli: Path, env: dict, report: dict) -> dict:
     info = json.loads(run_cli(cli, env, "host-info").stdout)
     assert info["Version"] == 1
     assert info["Tier"] in ("userspace-baseline", "userspace-with-1a-prep", "admin-accelerated")
     assert info["LargePageMinimumBytes"] >= 2 * 1024 * 1024
-    assert info["HasSignedWinTun"] is False
+    # P3.2: a WHQL/Authenticode-signed wintun.dll may legitimately sit next to the worker, so the gate
+    # must not demand its absence. It only has to prove host-info never reports an unverified path.
+    signed_wintun_path = info.get("SignedWinTunPath")
+    if info["HasSignedWinTun"]:
+        assert signed_wintun_path and Path(signed_wintun_path).is_file(), (
+            f"HasSignedWinTun=True but SignedWinTunPath is not a file: {signed_wintun_path!r}"
+        )
+        status = authenticode_valid(Path(signed_wintun_path))
+        assert status, f"wintun.dll at {signed_wintun_path} failed offline WinVerifyTrust re-verification"
+    else:
+        assert not signed_wintun_path, f"HasSignedWinTun=False but SignedWinTunPath={signed_wintun_path!r}"
     topo = info["CpuTopology"]
     assert topo["LogicalProcessors"] >= 1 and topo["AllCoresMask"] > 0
     if topo["IsHybrid"]:
@@ -143,12 +213,14 @@ def test_p0_capabilities(cli: Path, env: dict, report: dict) -> dict:
         "isCloudFilesAvailable": info["IsCloudFilesAvailable"],
         "preferredExplorerBackend": info["PreferredExplorerBackend"],
         "hasLargePagePrivilege": info["HasLargePagePrivilege"],
+        "hasSignedWinTun": info["HasSignedWinTun"],
+        "signedWinTunPath": signed_wintun_path,
         "homeFileSystem": info["HomeFileSystem"],
         "hasReFsVolume": info["HasReFsVolume"],
         "cpuTopology": topo,
         "ok": True,
     }
-    print(f"[PASS] P0 HostCapabilities: tier={info['Tier']} projfs={info['IsProjFsRunning']} hybrid={topo['IsHybrid']} P={topo['PerformanceCores']} E={topo['EfficiencyCores']}")
+    print(f"[PASS] P0 HostCapabilities: tier={info['Tier']} projfs={info['IsProjFsRunning']} hybrid={topo['IsHybrid']} P={topo['PerformanceCores']} E={topo['EfficiencyCores']} largePages={info['HasLargePagePrivilege']} signedWinTun={info['HasSignedWinTun']}")
     return info
 
 
@@ -447,11 +519,18 @@ def test_1b_smp_scheduling_and_large_pages(cli: Path, env: dict, host_info: dict
         assert applied_prio == 0x8000, f"expected degraded ABOVE_NORMAL_PRIORITY_CLASS (0x8000) when non-elevated, got 0x{applied_prio:x}"
         assert "[scheduler] degraded" in log
 
+    # P3.1: once the host token really holds SeLockMemoryPrivilege, --large-pages MUST back the guest
+    # RAM with 2 MiB pages; a silent 4 KiB fallback is a regression, not an acceptable degradation.
+    if host_info["HasLargePagePrivilege"]:
+        assert lp_active, f"SeLockMemoryPrivilege present but largePages=False:\n{log[-800:]}"
+        assert "[memory] large-pages requested but" not in log, "unexpected 4 KiB fallback with the privilege present"
+
     report["path1b_schedulerAndLargePages"] = {
         "workerAppContainer": True,
         "workerCapabilities": 0,
         "workerElevated": worker_elev,
         "tier": tier,
+        "hostHasLargePagePrivilege": host_info["HasLargePagePrivilege"],
         "largePagesActive": lp_active,
         "appliedAffinityHex": hex(applied_aff),
         "pCoreMaskHex": hex(expected_pcores),
