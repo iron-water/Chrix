@@ -78,6 +78,8 @@ enum JitStubId {
     JSTUB_CROSS = 12,
     JSTUB_RD_BASE = 16, /* + 0..5 = cold_rd_tramp[0..5] */
     JSTUB_WR_BASE = 22, /* + 0..5 = cold_wr_tramp[0..5] */
+    JSTUB_REP_MOVS_BASE = 28, /* + 0..3 = rep_movs_fast[0..3] (w=1,2,4,8) */
+    JSTUB_REP_STOS_BASE = 32, /* + 0..3 = rep_stos_fast[0..3] (w=1,2,4,8) */
 };
 
 typedef struct JitTplReloc {

@@ -158,6 +158,8 @@ typedef struct __attribute__((aligned(128))) DynShared {
     void             *cold_wr32_tramp;
     void             *cold_probe_tramp;
     void             *cold_cross_tramp;
+    void             *rep_movs_fast[4];  /* 0=b, 1=w, 2=d, 3=q checked page-chunked ERMS stubs */
+    void             *rep_stos_fast[4];  /* 0=b, 1=w, 2=d, 3=q checked page-chunked ERMS stubs */
     uint64_t          stat_blocks;
     uint64_t          stat_compiles;
     uint64_t          stat_flushes;
@@ -455,6 +457,12 @@ static void em_alu_rr(EmitBuf *e, int w, int sub, int dst, int src) {
     eb_u8(e, op);
     eb_u8(e, (uint8_t)(0xC0 | ((src & 7) << 3) | (dst & 7)));
 }
+static __forceinline void em_cmovcc_rr(EmitBuf *e, int w, int cc, int dst, int src) {
+    if (w == 2) eb_u8(e, 0x66);
+    em_rex(e, w == 8, dst, 0, src);
+    eb_u8(e, 0x0F); eb_u8(e, (uint8_t)(0x40 + (cc & 15)));
+    eb_u8(e, (uint8_t)(0xC0 | ((dst & 7) << 3) | (src & 7)));
+}
 /* TEST r, r (w=1,2,4,8) */
 static void em_test_rr(EmitBuf *e, int w, int a, int b) {
     if (w == 2) eb_u8(e, 0x66);
@@ -524,6 +532,10 @@ static uint16_t jitc_stub_id(const DynShared *ds, const void *target) {
         if (target == ds->cold_rd_tramp[i]) return (uint16_t)(JSTUB_RD_BASE + i);
         if (target == ds->cold_wr_tramp[i]) return (uint16_t)(JSTUB_WR_BASE + i);
     }
+    for (uint16_t i = 0u; i < 4u; i++) {
+        if (target == ds->rep_movs_fast[i]) return (uint16_t)(JSTUB_REP_MOVS_BASE + i);
+        if (target == ds->rep_stos_fast[i]) return (uint16_t)(JSTUB_REP_STOS_BASE + i);
+    }
     return 0u;
 }
 static const void *jitc_stub_ptr(const DynShared *ds, uint16_t id) {
@@ -543,6 +555,8 @@ static const void *jitc_stub_ptr(const DynShared *ds, uint16_t id) {
         default:
             if (id >= JSTUB_RD_BASE && id < JSTUB_RD_BASE + 6u) return ds->cold_rd_tramp[id - JSTUB_RD_BASE];
             if (id >= JSTUB_WR_BASE && id < JSTUB_WR_BASE + 6u) return ds->cold_wr_tramp[id - JSTUB_WR_BASE];
+            if (id >= JSTUB_REP_MOVS_BASE && id < JSTUB_REP_MOVS_BASE + 4u) return ds->rep_movs_fast[id - JSTUB_REP_MOVS_BASE];
+            if (id >= JSTUB_REP_STOS_BASE && id < JSTUB_REP_STOS_BASE + 4u) return ds->rep_stos_fast[id - JSTUB_REP_STOS_BASE];
             return NULL;
     }
 }
@@ -3069,6 +3083,149 @@ static int dyn_init_shared_locked(void) {
         em_alu_ri(&eb, 1, 0, HR_RSP, 0x38);
         em_test_rr(&eb, 4, HR_RAX, HR_RAX);
         eb_u8(&eb, 0xC3);
+
+        /* Checked page-chunked ERMS REP STOSB/W/D/Q fast stubs (k=0..3 -> w=1,2,4,8).
+         * Preconditions: DF=0, r11(guest_rcx)>0, rax(avail_budget)>=1.
+         * Returns: rdi=updated guest_rdi, r11=remaining guest_rcx, rax=done, rcx=rem_todo (0 iff budget slice completed cleanly).
+         * Invariants: write_tlb strictly excludes code frames, RO pages, ram_zero & unmapped pages;
+         * any TLB miss or page-straddling element exits immediately with exact rdi/r11/rax(done)/rcx(>0). */
+        for (int k = 0; k < 4; k++) {
+            while (eb.pos & 15u) eb_u8(&eb, 0x90);
+            ds->rep_stos_fast[k] = (void *)(eb.buf + eb.pos);
+            em_alu_rr(&eb, 8, 7, HR_RAX, HR_R11); /* cmp avail, r11 */
+            em_cmovcc_rr(&eb, 8, 7, HR_RAX, HR_R11); /* cmova rax, r11 -> rax = orig_todo = min(avail, r11) */
+            em_alu_rr(&eb, 8, 5, HR_R11, HR_RAX); /* r11 = tail = orig_rcx - orig_todo */
+            eb_u8(&eb, 0x41); eb_u8(&eb, 0x53);   /* push r11 (tail) */
+            eb_u8(&eb, 0x50);                     /* push rax (orig_todo) */
+            em_mov64_rr(&eb, HR_R11, HR_RAX);     /* r11 = rem_todo */
+            em_mov64_rr(&eb, HR_R8, HR_RDI);      /* r8 = cur_dst_va */
+            uint32_t loop_pos = eb.pos;
+            em_mov64_rr(&eb, HR_RCX, HR_R8);
+            em_mov32_rr(&eb, HR_RDX, HR_R8);
+            em_shift_ri(&eb, 1, 5, HR_RCX, 12);
+            em_shift_ri(&eb, 0, 5, HR_RDX, 8);
+            em_rex(&eb, 1, HR_RCX, 0, HR_RBX); eb_u8(&eb, 0x0B); em_mem_disp(&eb, HR_RCX, HR_RBX, AOT_OFF_GEN_SHIFT);
+            em_alu_ri(&eb, 0, 4, HR_RDX, (int32_t)(AOT_TLB_MASK << 4));
+            em_rex(&eb, 1, HR_RCX, HR_RDX, HR_RBX); eb_u8(&eb, 0x39); em_mem_sib(&eb, HR_RCX, HR_RBX, HR_RDX, 0, AOT_OFF_WRITE_TLB);
+            uint32_t j_miss = em_jcc_rel32(&eb, 5);
+            em_rex(&eb, 1, HR_RDX, HR_RDX, HR_RBX); eb_u8(&eb, 0x8B); em_mem_sib(&eb, HR_RDX, HR_RBX, HR_RDX, 0, AOT_OFF_WRITE_TLB + 8);
+            em_mov32_rr(&eb, HR_RAX, HR_R8);
+            em_alu_ri(&eb, 0, 4, HR_RAX, 4095);
+            em_mov_ri32(&eb, HR_RCX, 4096u);
+            em_alu_rr(&eb, 4, 5, HR_RCX, HR_RAX); /* ecx = 4096 - (cur_dst_va & 4095), zero-extended u64 */
+            uint32_t j_strad = 0u;
+            if (k > 0) {
+                em_shift_ri(&eb, 0, 5, HR_RCX, (uint8_t)k);
+                em_test_rr(&eb, 4, HR_RCX, HR_RCX);
+                j_strad = em_jcc_rel32(&eb, 4);
+            }
+            em_alu_rr(&eb, 8, 7, HR_R11, HR_RCX);
+            em_cmovcc_rr(&eb, 8, 2, HR_RCX, HR_R11); /* rcx = min(r11, page_rem_elems) */
+            em_alu_rr(&eb, 8, 5, HR_R11, HR_RCX);
+            em_lea64_sib(&eb, HR_RDI, HR_RDX, HR_R8, 0, 0); /* host_dst = write_tlb.delta + cur_dst_va */
+            em_mov64_rr(&eb, HR_RAX, HR_RCX);
+            if (k > 0) em_shift_ri(&eb, 1, 4, HR_RAX, (uint8_t)k);
+            em_alu_rr(&eb, 8, 0, HR_R8, HR_RAX);
+            em_mov64_rr(&eb, HR_RAX, HR_R14);
+            eb_u8(&eb, 0xF3);
+            if (k == 0) { eb_u8(&eb, 0xAA); }
+            else if (k == 1) { eb_u8(&eb, 0x66); eb_u8(&eb, 0xAB); }
+            else if (k == 2) { eb_u8(&eb, 0xAB); }
+            else { eb_u8(&eb, 0x48); eb_u8(&eb, 0xAB); }
+            em_test_rr(&eb, 8, HR_R11, HR_R11);
+            uint32_t j_back = em_jcc_rel32(&eb, 5);
+            eb_patch32(&eb, j_back, (int32_t)loop_pos - (int32_t)(j_back + 4u));
+            eb_patch32(&eb, j_miss, (int32_t)eb.pos - (int32_t)(j_miss + 4u));
+            if (k > 0) eb_patch32(&eb, j_strad, (int32_t)eb.pos - (int32_t)(j_strad + 4u));
+            em_mov64_rr(&eb, HR_RDI, HR_R8);
+            em_mov64_rr(&eb, HR_RCX, HR_R11); /* rcx = rem_todo (0 iff budget slice completed cleanly) */
+            eb_u8(&eb, 0x58);                 /* pop rax (orig_todo) */
+            em_alu_rr(&eb, 8, 5, HR_RAX, HR_R11); /* rax = done */
+            eb_u8(&eb, 0x5A);                 /* pop rdx (tail) */
+            em_alu_rr(&eb, 8, 0, HR_R11, HR_RDX); /* r11 = rem_todo + tail */
+            eb_u8(&eb, 0xC3);
+        }
+
+        /* Checked page-chunked ERMS REP MOVSB/W/D/Q fast stubs (k=0..3 -> w=1,2,4,8).
+         * Preconditions: DF=0, r11(guest_rcx)>0, rax(avail_budget)>=1.
+         * Host REP MOVSB/W/D/Q with DF=0 preserves exact architectural forward overlap semantics
+         * even across aliased physical frames; any read/write TLB miss or page straddle falls back cleanly. */
+        for (int k = 0; k < 4; k++) {
+            while (eb.pos & 15u) eb_u8(&eb, 0x90);
+            ds->rep_movs_fast[k] = (void *)(eb.buf + eb.pos);
+            em_alu_rr(&eb, 8, 7, HR_RAX, HR_R11); /* cmp avail, r11 */
+            em_cmovcc_rr(&eb, 8, 7, HR_RAX, HR_R11); /* cmova rax, r11 -> rax = orig_todo = min(avail, r11) */
+            em_alu_rr(&eb, 8, 5, HR_R11, HR_RAX); /* r11 = tail */
+            eb_u8(&eb, 0x41); eb_u8(&eb, 0x53);   /* push r11 (tail) */
+            eb_u8(&eb, 0x50);                     /* push rax (orig_todo) */
+            em_mov64_rr(&eb, HR_R11, HR_RAX);     /* r11 = rem_todo */
+            em_mov64_rr(&eb, HR_R8, HR_RDI);      /* r8 = cur_dst_va */
+            em_mov64_rr(&eb, HR_R9, HR_RSI);      /* r9 = cur_src_va */
+            uint32_t loop_pos = eb.pos;
+            /* write_tlb check for r8 -> rdi = dst_delta */
+            em_mov64_rr(&eb, HR_RCX, HR_R8);
+            em_mov32_rr(&eb, HR_RDX, HR_R8);
+            em_shift_ri(&eb, 1, 5, HR_RCX, 12);
+            em_shift_ri(&eb, 0, 5, HR_RDX, 8);
+            em_rex(&eb, 1, HR_RCX, 0, HR_RBX); eb_u8(&eb, 0x0B); em_mem_disp(&eb, HR_RCX, HR_RBX, AOT_OFF_GEN_SHIFT);
+            em_alu_ri(&eb, 0, 4, HR_RDX, (int32_t)(AOT_TLB_MASK << 4));
+            em_rex(&eb, 1, HR_RCX, HR_RDX, HR_RBX); eb_u8(&eb, 0x39); em_mem_sib(&eb, HR_RCX, HR_RBX, HR_RDX, 0, AOT_OFF_WRITE_TLB);
+            uint32_t j_dmiss = em_jcc_rel32(&eb, 5);
+            em_rex(&eb, 1, HR_RDI, HR_RDX, HR_RBX); eb_u8(&eb, 0x8B); em_mem_sib(&eb, HR_RDI, HR_RBX, HR_RDX, 0, AOT_OFF_WRITE_TLB + 8);
+            /* read_tlb check for r9 -> rsi = src_delta */
+            em_mov64_rr(&eb, HR_RCX, HR_R9);
+            em_mov32_rr(&eb, HR_RDX, HR_R9);
+            em_shift_ri(&eb, 1, 5, HR_RCX, 12);
+            em_shift_ri(&eb, 0, 5, HR_RDX, 8);
+            em_rex(&eb, 1, HR_RCX, 0, HR_RBX); eb_u8(&eb, 0x0B); em_mem_disp(&eb, HR_RCX, HR_RBX, AOT_OFF_GEN_SHIFT);
+            em_alu_ri(&eb, 0, 4, HR_RDX, (int32_t)(AOT_TLB_MASK << 4));
+            em_rex(&eb, 1, HR_RCX, HR_RDX, HR_RBX); eb_u8(&eb, 0x39); em_mem_sib(&eb, HR_RCX, HR_RBX, HR_RDX, 0, 0);
+            uint32_t j_smiss = em_jcc_rel32(&eb, 5);
+            em_rex(&eb, 1, HR_RSI, HR_RDX, HR_RBX); eb_u8(&eb, 0x8B); em_mem_sib(&eb, HR_RSI, HR_RBX, HR_RDX, 0, 8);
+            /* chunk_elems = min(r11, (4096 - max(r8 & 4095, r9 & 4095)) >> k) */
+            em_mov32_rr(&eb, HR_RAX, HR_R8);
+            em_mov32_rr(&eb, HR_RDX, HR_R9);
+            em_alu_ri(&eb, 0, 4, HR_RAX, 4095);
+            em_alu_ri(&eb, 0, 4, HR_RDX, 4095);
+            em_alu_rr(&eb, 4, 7, HR_RAX, HR_RDX);
+            em_cmovcc_rr(&eb, 4, 2, HR_RAX, HR_RDX); /* eax = max(dst_off, src_off) */
+            em_mov_ri32(&eb, HR_RCX, 4096u);
+            em_alu_rr(&eb, 4, 5, HR_RCX, HR_RAX);
+            uint32_t j_strad = 0u;
+            if (k > 0) {
+                em_shift_ri(&eb, 0, 5, HR_RCX, (uint8_t)k);
+                em_test_rr(&eb, 4, HR_RCX, HR_RCX);
+                j_strad = em_jcc_rel32(&eb, 4);
+            }
+            em_alu_rr(&eb, 8, 7, HR_R11, HR_RCX);
+            em_cmovcc_rr(&eb, 8, 2, HR_RCX, HR_R11);
+            em_alu_rr(&eb, 8, 5, HR_R11, HR_RCX);
+            em_alu_rr(&eb, 8, 0, HR_RDI, HR_R8);
+            em_alu_rr(&eb, 8, 0, HR_RSI, HR_R9);
+            em_mov64_rr(&eb, HR_RAX, HR_RCX);
+            if (k > 0) em_shift_ri(&eb, 1, 4, HR_RAX, (uint8_t)k);
+            em_alu_rr(&eb, 8, 0, HR_R8, HR_RAX);
+            em_alu_rr(&eb, 8, 0, HR_R9, HR_RAX);
+            eb_u8(&eb, 0xF3);
+            if (k == 0) { eb_u8(&eb, 0xA4); }
+            else if (k == 1) { eb_u8(&eb, 0x66); eb_u8(&eb, 0xA5); }
+            else if (k == 2) { eb_u8(&eb, 0xA5); }
+            else { eb_u8(&eb, 0x48); eb_u8(&eb, 0xA5); }
+            em_test_rr(&eb, 8, HR_R11, HR_R11);
+            uint32_t j_back = em_jcc_rel32(&eb, 5);
+            eb_patch32(&eb, j_back, (int32_t)loop_pos - (int32_t)(j_back + 4u));
+            eb_patch32(&eb, j_dmiss, (int32_t)eb.pos - (int32_t)(j_dmiss + 4u));
+            eb_patch32(&eb, j_smiss, (int32_t)eb.pos - (int32_t)(j_smiss + 4u));
+            if (k > 0) eb_patch32(&eb, j_strad, (int32_t)eb.pos - (int32_t)(j_strad + 4u));
+            em_mov64_rr(&eb, HR_RDI, HR_R8);
+            em_mov64_rr(&eb, HR_RSI, HR_R9);
+            em_mov64_rr(&eb, HR_RCX, HR_R11); /* rcx = rem_todo (0 iff budget slice completed cleanly) */
+            eb_u8(&eb, 0x58);                 /* pop rax (orig_todo) */
+            em_alu_rr(&eb, 8, 5, HR_RAX, HR_R11); /* rax = done */
+            eb_u8(&eb, 0x5A);                 /* pop rdx (tail) */
+            em_alu_rr(&eb, 8, 0, HR_R11, HR_RDX); /* r11 = rem_todo + tail */
+            eb_u8(&eb, 0xC3);
+        }
     }
 
     /* Seal slab 0 permanently as PAGE_EXECUTE_READ! */
@@ -5045,13 +5202,6 @@ static int dyn_target_kills_fl(const uint8_t *page, uint32_t off) {
     return 0;
 }
 
-static __forceinline void em_cmovcc_rr(EmitBuf *e, int w, int cc, int dst, int src) {
-    if (w == 2) eb_u8(e, 0x66);
-    em_rex(e, w == 8, dst, 0, src);
-    eb_u8(e, 0x0F); eb_u8(e, (uint8_t)(0x40 + (cc & 15)));
-    eb_u8(e, (uint8_t)(0xC0 | ((dst & 7) << 3) | (src & 7)));
-}
-
 /* Emit a fused CMP/TEST directly onto host hardware flags (for SETcc / CMOVcc). Returns 1 on ok, 0 on OOM/cold cap. */
 static int dyn_emit_fused_cmp_test(EmitBuf *e, DynColdFixup *colds, int *ncold, const DynInsn *pr, uint16_t pr_steps) {
     int pw = pr->w;
@@ -5809,12 +5959,22 @@ static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv
                         for (int k = 0; k < n_bb; k++) if (bb_off[k] == di->end) { dup = 1; break; }
                         if (!dup && n_bb < DYN_MAX_BBS) bb_off[n_bb++] = di->end;
                     }
-                } else if ((di->op == DOP_CALL_REL || di->op == DOP_CALL_IND) && di->end < 4096u && n_bb < DYN_MAX_BBS &&
-                           dyn_tab_lookup(dv, frame | (uint32_t)di->end, fg) == NULL) {
+                } else if ((di->op == DOP_CALL_REL || di->op == DOP_CALL_IND) && n_bb < DYN_MAX_BBS) {
                     /* Queue post-CALL continuation BB so whole functions compile in 1 trace & RSB gets compile-time ret_code! */
-                    int dup = 0;
-                    for (int k = 0; k < n_bb; k++) if (bb_off[k] == di->end) { dup = 1; break; }
-                    if (!dup && n_bb < DYN_MAX_BBS) bb_off[n_bb++] = di->end;
+                    if (di->end < 4096u && dyn_tab_lookup(dv, frame | (uint32_t)di->end, fg) == NULL) {
+                        int dup = 0;
+                        for (int k = 0; k < n_bb; k++) if (bb_off[k] == di->end) { dup = 1; break; }
+                        if (!dup && n_bb < DYN_MAX_BBS) bb_off[n_bb++] = di->end;
+                    }
+                    /* Also fold direct intra-page CALL_REL targets into the same trace (fewer compiles & VirtualProtect calls, zero slab bloat). */
+                    if (di->op == DOP_CALL_REL && n_bb < DYN_MAX_BBS) {
+                        int64_t ctgt = (int64_t)di->end + di->imm;
+                        if (ctgt >= 0 && ctgt < 4096 && dyn_tab_lookup(dv, frame | (uint32_t)ctgt, fg) == NULL) {
+                            int dup = 0;
+                            for (int k = 0; k < n_bb; k++) if (bb_off[k] == (uint16_t)ctgt) { dup = 1; break; }
+                            if (!dup && n_bb < DYN_MAX_BBS) bb_off[n_bb++] = (uint16_t)ctgt;
+                        }
+                    }
                 }
                 break;
             }
@@ -7337,42 +7497,39 @@ retry_emit:
                 }
                 case DOP_REP_MOVS:
                 case DOP_REP_STOS: {
-                    /* Compute remaining budget for this REP op in HR_R9 */
-                    em_mov64_rr(&eb, HR_R9, HR_REM);
-                    if (idx) em_alu_ri(&eb, 1, 5, HR_R9, (int32_t)idx);
-                    em_alu_ri(&eb, 1, 7, HR_R9, 1);
-                    uint32_t jge = em_jcc_rel8(&eb, 13);
-                    em_mov_ri32(&eb, HR_R9, 1);
-                    eb_patch_rel8_here(&eb, jge);
-                    em_flush_pinned(&eb);
-                    em_mov64_rr(&eb, HR_RCX, HR_RBP);
-                    em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
+                    /* Strictly checked fast path: zero-count skip + DF=0 + budget-bounded Slab-0 page-chunked
+                     * write_tlb/read_tlb ERMS stub (handles arbitrarily large RCX across slices with zero C calls!);
+                     * DF=1, TLB miss, code-page write (SMC), or page-straddling element fall back cleanly to
+                     * out-of-line DYN_H_AUX (Phase 4 kind 22). */
+                    if (ncold + 3 >= DYN_MAX_COLD) goto fail_emit;
+                    em_test_rr(&eb, 8, HR_R11, HR_R11);
+                    uint32_t j_zero = em_jcc_rel8(&eb, 4); /* jz rep_done */
+                    eb_u8(&eb, 0xF7); em_mem_disp(&eb, 0, HR_RBP, AOT_OFF_ST_RFLAGS); eb_u32(&eb, RFL_DF);
+                    uint32_t j_df = em_jcc_rel32(&eb, 5); /* jnz cold_rep_0 */
+                    em_mov64_rr(&eb, HR_RAX, HR_REM);
+                    if (idx) em_alu_ri(&eb, 1, 5, HR_RAX, (int32_t)idx);
+                    em_test_rr(&eb, 8, HR_RAX, HR_RAX);
+                    uint32_t j_bud1 = em_jcc_rel32(&eb, 14); /* jle cold_rep_0 */
+                    int wk = (w == 1) ? 0 : (w == 2) ? 1 : (w == 4) ? 2 : 3;
+                    em_call_slab0(&eb, (di->op == DOP_REP_MOVS) ? ds->rep_movs_fast[wk] : ds->rep_stos_fast[wk]);
+                    em_test_rr(&eb, 8, HR_R11, HR_R11);
+                    uint32_t j_part = em_jcc_rel32(&eb, 5);  /* jnz cold_rep_not_done */
+                    /* All orig_cnt >= 1 iterations finished cleanly: charge (done - 1) extra steps */
+                    em_alu_ri(&eb, 1, 5, HR_RAX, 1);
+                    em_alu_rr(&eb, 8, 5, HR_REM, HR_RAX);
+                    eb_patch_rel8_here(&eb, j_zero);
                     uint8_t aop = (di->op == DOP_REP_MOVS) ? DYN_AUX_REP_MOVS : DYN_AUX_REP_STOS;
-                    em_mov_ri64(&eb, HR_R8, (uint64_t)aop | ((uint64_t)w << 16));
-                    em_call_helper(&eb, DYN_H_AUX);
-                    em_reload_pinned(&eb);
-                    em_ld64(&eb, HR_RCX, HR_RBX, AOT_OFF_SLOW_VAL); /* done */
-                    em_test_rr(&eb, 4, HR_RAX, HR_RAX);
-                    uint32_t j_done = em_jcc_rel8(&eb, 4); /* jz ok */
-                    /* Non-CONT exit: ctx->rem -= (idx + done); rip = (rc==SMC && r1==0) ? next_va : ins_va */
-                    if (idx) em_sub_rem(&eb, (int32_t)idx);
-                    em_alu_rr(&eb, 8, 5, HR_REM, HR_RCX); /* rem -= done */
-                    em_load_cur_va(&eb, HR_R8, (int64_t)di->off);
-                    em_alu_ri(&eb, 0, 7, HR_RAX, AOT_EXIT_SMC);
-                    uint32_t j_nsmc = em_jcc_rel8(&eb, 5);
-                    em_test_rr(&eb, 8, HR_R11, HR_R11); /* guest RCX pinned in HR_R11 */
-                    uint32_t j_nz = em_jcc_rel8(&eb, 5);
-                    em_load_cur_va(&eb, HR_R8, (int64_t)di->end);
-                    eb_patch_rel8_here(&eb, j_nsmc);
-                    eb_patch_rel8_here(&eb, j_nz);
-                    em_jmp_slab0(&eb, ds->exit_stub);
-                    eb_patch_rel8_here(&eb, j_done);
-                    /* if done > 1: ctx->rem -= (done - 1) */
-                    em_alu_ri(&eb, 1, 7, HR_RCX, 1);
-                    uint32_t j_le1 = em_jcc_rel8(&eb, 6);
-                    em_alu_ri(&eb, 1, 5, HR_RCX, 1);
-                    em_alu_rr(&eb, 8, 5, HR_REM, HR_RCX);
-                    eb_patch_rel8_here(&eb, j_le1);
+                    DynColdFixup *rf = &colds[ncold++];
+                    __builtin_memset(rf, 0, sizeof(*rf));
+                    rf->kind = 22; rf->w = (uint8_t)w; rf->flags = aop;
+                    rf->steps_pre = idx; rf->jcc_off = j_part; rf->resume_off = eb.pos;
+                    rf->ins_va = (uint64_t)di->off; rf->next_va = (uint64_t)di->end;
+                    uint32_t j0s[2] = { j_df, j_bud1 };
+                    for (int ji = 0; ji < 2; ji++) {
+                        DynColdFixup *jf = &colds[ncold++];
+                        __builtin_memset(jf, 0, sizeof(*jf));
+                        jf->kind = 10; jf->jcc_off = j0s[ji];
+                    }
                     break;
                 }
                 case DOP_SSE_MOV: {
@@ -9710,6 +9867,52 @@ retry_emit:
             em_jmp_slab0(&eb, ds->exit_stub);
             eb_patch_rel8_here(&eb, jsmc);
             dyn_emit_trace_exit(&eb, dv, (int64_t)cf->next_va, (uint16_t)(cf->steps_pre + 1u), AOT_EXIT_SMC, off_exit_fault, off_exit_smc, off_exit_budget);
+        } else if (cf->kind == 22) {
+            /* Cold REP MOVS / REP STOS handler:
+             * Entry from j_part: rax = done, rcx = rem_todo (0 iff budget slice completed cleanly, >0 iff TLB miss/SMC/straddle).
+             * Entry from j_df / j_bud1 jumps directly to last_cross_stub (DYN_H_AUX). */
+            em_alu_rr(&eb, 8, 5, HR_REM, HR_RAX);
+            em_test_rr(&eb, 8, HR_RCX, HR_RCX);
+            uint32_t j_aux = em_jcc_rel8(&eb, 5); /* jnz cold_rep_aux */
+            if (cf->steps_pre) em_sub_rem(&eb, (int32_t)cf->steps_pre);
+            em_load_cur_va(&eb, HR_R8, (int64_t)cf->ins_va);
+            em_jmp_slab0(&eb, ds->budget_exit_stub);
+            eb_patch_rel8_here(&eb, j_aux);
+            last_cross_stub = eb.pos;
+            em_mov64_rr(&eb, HR_R9, HR_REM);
+            if (cf->steps_pre) em_alu_ri(&eb, 1, 5, HR_R9, (int32_t)cf->steps_pre);
+            em_alu_ri(&eb, 1, 7, HR_R9, 1);
+            uint32_t jge = em_jcc_rel8(&eb, 13);
+            em_mov_ri32(&eb, HR_R9, 1);
+            eb_patch_rel8_here(&eb, jge);
+            em_flush_pinned(&eb);
+            em_mov64_rr(&eb, HR_RCX, HR_RBP);
+            em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
+            em_mov_ri64(&eb, HR_R8, (uint64_t)cf->flags | ((uint64_t)cf->w << 16));
+            em_call_helper(&eb, DYN_H_AUX);
+            em_reload_pinned(&eb);
+            em_ld64(&eb, HR_RCX, HR_RBX, AOT_OFF_SLOW_VAL);
+            em_test_rr(&eb, 4, HR_RAX, HR_RAX);
+            uint32_t j_done = em_jcc_rel8(&eb, 4); /* jz ok */
+            if (cf->steps_pre) em_sub_rem(&eb, (int32_t)cf->steps_pre);
+            em_alu_rr(&eb, 8, 5, HR_REM, HR_RCX);
+            em_load_cur_va(&eb, HR_R8, (int64_t)cf->ins_va);
+            em_alu_ri(&eb, 0, 7, HR_RAX, AOT_EXIT_SMC);
+            uint32_t j_nsmc = em_jcc_rel8(&eb, 5);
+            em_test_rr(&eb, 8, HR_R11, HR_R11);
+            uint32_t j_nz = em_jcc_rel8(&eb, 5);
+            em_load_cur_va(&eb, HR_R8, (int64_t)cf->next_va);
+            eb_patch_rel8_here(&eb, j_nsmc);
+            eb_patch_rel8_here(&eb, j_nz);
+            em_jmp_slab0(&eb, ds->exit_stub);
+            eb_patch_rel8_here(&eb, j_done);
+            em_alu_ri(&eb, 1, 7, HR_RCX, 1);
+            uint32_t j_le1 = em_jcc_rel8(&eb, 6);
+            em_alu_ri(&eb, 1, 5, HR_RCX, 1);
+            em_alu_rr(&eb, 8, 5, HR_REM, HR_RCX);
+            eb_patch_rel8_here(&eb, j_le1);
+            uint32_t jres = em_jmp_rel32(&eb);
+            eb_patch32(&eb, jres, (int32_t)(cf->resume_off - (jres + 4u)));
         }
     }
 
@@ -9932,6 +10135,10 @@ __declspec(dllexport) int chrix_aot_jitcache_compile_trace(const uint8_t *page40
         for (uint32_t i = 0u; i < 6u; i++) {
             g_dyn_shared.cold_rd_tramp[i] = (void *)(uintptr_t)(JSTUB_RD_BASE + i);
             g_dyn_shared.cold_wr_tramp[i] = (void *)(uintptr_t)(JSTUB_WR_BASE + i);
+        }
+        for (uint32_t i = 0u; i < 4u; i++) {
+            g_dyn_shared.rep_movs_fast[i] = (void *)(uintptr_t)(JSTUB_REP_MOVS_BASE + i);
+            g_dyn_shared.rep_stos_fast[i] = (void *)(uintptr_t)(JSTUB_REP_STOS_BASE + i);
         }
         g_aot_tpl_inited = 1u;
     }
