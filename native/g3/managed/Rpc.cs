@@ -61,6 +61,7 @@ internal sealed class ResourceClient:IDisposable
         p.done.Set();
     }
     void FailAll(Exception ex){
+        if(ex is not ObjectDisposedException&&failure==null)Console.Error.WriteLine($"[rpc] client stream failed: {ex.GetType().Name} {ex.Message}");
         Pending[] all;lock(pendingLock){failure=ex;all=new Pending[pending.Count];pending.Values.CopyTo(all,0);pending.Clear();}
         foreach(var p in all){p.Status=13;p.done.Set();}
     }
@@ -183,6 +184,8 @@ internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Gu
             else throw new InvalidDataException("invalid block batch kind");
         }
         if(pos!=len)throw new InvalidDataException("block batch trailing bytes");
+        long replyBytes=4+count*8L;for(int i=0;i<count;i++)if(kind[i] is 2 or 3)replyBytes+=elen[i];
+        if(replyBytes>Max)throw new InvalidDataException("block batch reply too large");
         var outBuf=new byte[4+count*8];int outPos=4;
         BinaryPrimitives.WriteUInt16LittleEndian(outBuf,(ushort)count);BinaryPrimitives.WriteUInt16LittleEndian(outBuf.AsSpan(2),0);
         for(int i=0;i<count;i++){

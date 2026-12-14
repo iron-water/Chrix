@@ -81,13 +81,16 @@ internal sealed class BlockDevice(IBlock store):Virtio(2,1,(1u<<1)|(1u<<2)|(1u<<
         // Split into sub-batches that fit the 2 MiB transport frame (write payloads dominate).
         int start=0;
         while(start<batch.Count){
-            int end=start,entries=0,payloadLen=4;
+            // Both directions share the 2 MiB frame limit: the request carries write data, the reply
+            // carries read data (4 + 8/entry + bytes). An oversized reply would poison the whole stream.
+            int end=start,entries=0,payloadLen=4,replyLen=4;
             while(end<batch.Count){
                 var r=batch[end];
                 int add=r.Status!=0||r.Type==8?0:(r.Type==1?16+r.DataLen:r.Type is 0 or 4?16:0);
                 bool counted=r.Status==0&&r.Type is 0 or 1 or 4;
-                if(counted&&entries>0&&(payloadLen+add>MaxBatchPayload||entries>=32))break;
-                payloadLen+=add;if(counted)entries++;
+                int radd=counted?8+(r.Type==0?r.DataLen:0):0;
+                if(counted&&entries>0&&(payloadLen+add>MaxBatchPayload||replyLen+radd>MaxBatchPayload||entries>=32))break;
+                payloadLen+=add;replyLen+=radd;if(counted)entries++;
                 end++;
             }
             if(end==start)break;
