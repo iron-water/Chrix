@@ -3485,6 +3485,8 @@ enum {
     DOP_INCDEC_M,
     DOP_NOT_R,
     DOP_NEG_R,
+    DOP_NOT_M,
+    DOP_NEG_M,
     DOP_SHIFT_RI,     /* sub: 0,1,4,5,7 */
     DOP_SHIFT_CL,
     DOP_SHLD_SHRD,    /* sub: bit0=right, bit1=cl */
@@ -3581,7 +3583,7 @@ static __forceinline int dyn_reads_fl(const DynInsn *d) {
 }
 static __forceinline int dyn_defines_all_fl(const DynInsn *d) {
     if (d->op >= DOP_ALU_RR && d->op <= DOP_TEST_MI) return !(d->sub == 2 || d->sub == 3);
-    if (d->op == DOP_NEG_R || d->op == DOP_SSE_UCOMI || d->op == DOP_SSE_PCMPSTR) return 1;
+    if (d->op == DOP_NEG_R || d->op == DOP_NEG_M || d->op == DOP_SSE_UCOMI || d->op == DOP_SSE_PCMPSTR) return 1;
     return 0;
 }
 static __forceinline int dyn_may_exit(const DynInsn *d) {
@@ -4629,10 +4631,13 @@ static void dyn_decode_one_buf(const uint8_t *page, uint32_t buf_lim, uint32_t s
             }
             FINISH(DOP_TEST_MI);
         }
-        if (!im && (sub3 == 2u || sub3 == 3u)) {
-            di->dst = di->src;
-            if (tw == 1u && HI8(di->dst)) di->flags |= DF_DHI8;
-            FINISH(sub3 == 2u ? DOP_NOT_R : DOP_NEG_R);
+        if (sub3 == 2u || sub3 == 3u) {
+            if (!im) {
+                di->dst = di->src;
+                if (tw == 1u && HI8(di->dst)) di->flags |= DF_DHI8;
+                FINISH(sub3 == 2u ? DOP_NOT_R : DOP_NEG_R);
+            }
+            FINISH(sub3 == 2u ? DOP_NOT_M : DOP_NEG_M);
         }
         if (sub3 >= 4u && sub3 <= 7u) {
             if (!im && tw == 1u && HI8(di->src)) di->flags |= DF_SHI8;
@@ -5527,13 +5532,20 @@ static int dyn_analyze_vec_loop(const DynInsn *body, uint16_t n, int v3_on, DynV
             case DOP_POP: case DOP_POP_MEM: case DOP_LEAVE:
             case DOP_ALU_RR: case DOP_ALU_RI: case DOP_ALU_RM: case DOP_ALU_MR: case DOP_ALU_MI:
             case DOP_TEST_RR: case DOP_TEST_RI: case DOP_TEST_MR: case DOP_TEST_MI:
-            case DOP_INCDEC_R: case DOP_INCDEC_M: case DOP_NOT_R: case DOP_NEG_R:
+            case DOP_INCDEC_R: case DOP_INCDEC_M: case DOP_NOT_R: case DOP_NEG_R: case DOP_NOT_M: case DOP_NEG_M:
             case DOP_IMUL_R: case DOP_IMUL_I: case DOP_CMOV: case DOP_SETCC:
             case DOP_BSWAP: case DOP_MOVBE: case DOP_SIGNEXT: case DOP_XCHG_R:
             case DOP_BT_R: case DOP_CRC32:
             case DOP_LOCK_RMW: case DOP_CMPXCHG: case DOP_XADD: case DOP_XCHG_M:
                 break;
-            case DOP_SHIFT_RI: case DOP_SHIFT_CL:
+            case DOP_SHIFT_RI: {
+                uint8_t sc = (uint8_t)(di->imm & (di->w == 8 ? 63 : 31));
+                int rot_ok = (di->sub <= 1) && (di->w >= 4 || sc == 0u || (sc % (di->w * 8u)) != 0u);
+                int sh_ok  = (di->sub == 4 || di->sub == 5 || di->sub == 7);
+                if ((di->flags & DF_DHI8) || !(rot_ok || sh_ok)) return 0;
+                break;
+            }
+            case DOP_SHIFT_CL:
                 if ((di->flags & DF_DHI8) || !(di->sub == 0 || di->sub == 1 || di->sub == 4 || di->sub == 5 || di->sub == 7) ||
                     !(di->w == 8 || di->w == 4 || (di->sub >= 4 && (di->w == 2 || di->w == 1)))) return 0;
                 break;
@@ -7135,7 +7147,7 @@ static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv
                         d->flags |= DF_DEADFL;
                     else if (d->op == DOP_INCDEC_R || d->op == DOP_NEG_R || d->op == DOP_IMUL_R || d->op == DOP_IMUL_I)
                         d->flags |= DF_DEADFL;
-                    else if (d->op == DOP_SHIFT_RI && d->w >= 4 && (d->sub == 0 || d->sub == 1 || d->sub == 4 || d->sub == 5 || d->sub == 7))
+                    else if (d->op == DOP_SHIFT_RI && (d->flags & DF_DHI8) == 0 && (d->sub == 0 || d->sub == 1 || d->sub == 4 || d->sub == 5 || d->sub == 7))
                         d->flags |= DF_DEADFL;
                     else if (d->op == DOP_SHIFT_CL && d->w >= 4 && (d->sub == 4 || d->sub == 5 || d->sub == 7))
                         d->flags |= DF_DEADFL;
@@ -7884,9 +7896,40 @@ retry_emit:
                     if (dh < 0) em_put_gr(&eb, di->dst, HR_RDX, w, dhi);
                     break;
                 }
+                case DOP_NOT_M:
+                case DOP_NEG_M: {
+                    dyn_emit_ea(&eb, di, HR_R8);
+                    em_st64(&eb, HR_RSP, 0x28, HR_R8);
+                    if (w == 1) em_mov64_rr(&eb, HR_RCX, HR_R8);
+                    else em_lea64(&eb, HR_RCX, HR_R8, w - 1);
+                    em_mov32_rr(&eb, HR_RDX, HR_R8);
+                    em_shift_ri(&eb, 1, 5, HR_RCX, 12);
+                    em_shift_ri(&eb, 0, 5, HR_RDX, 8);
+                    em_rex(&eb, 1, HR_RCX, 0, HR_RBX); eb_u8(&eb, 0x0B); em_mem_disp(&eb, HR_RCX, HR_RBX, AOT_OFF_GEN_SHIFT);
+                    em_alu_ri(&eb, 0, 4, HR_RDX, (int32_t)(AOT_TLB_MASK << 4));
+                    em_rex(&eb, 1, HR_RCX, HR_RDX, HR_RBX); eb_u8(&eb, 0x39); em_mem_sib(&eb, HR_RCX, HR_RBX, HR_RDX, 0, AOT_OFF_WRITE_TLB);
+                    uint32_t j_p = em_jcc_rel32(&eb, 5);
+                    if (ncold >= DYN_MAX_COLD) goto fail_emit;
+                    DynColdFixup *pf = &colds[ncold++];
+                    __builtin_memset(pf, 0, sizeof(*pf));
+                    pf->kind = 6; pf->w = (uint8_t)w; pf->steps_pre = idx;
+                    pf->jcc_off = j_p; pf->resume_off = eb.pos; pf->ins_va = ins_va;
+                    em_ld64(&eb, HR_R8, HR_RSP, 0x28);
+                    if (!dyn_emit_read(&eb, colds, &ncold, w, ins_va, idx)) goto fail_emit;
+                    em_mov64_rr(&eb, HR_R9, HR_RAX);
+                    if (w == 2) eb_u8(&eb, 0x66);
+                    em_rex(&eb, w == 8, 0, 0, HR_R9);
+                    eb_u8(&eb, w == 1 ? 0xF6 : 0xF7);
+                    eb_u8(&eb, (uint8_t)((di->op == DOP_NOT_M ? 0xD0 : 0xD8) | (HR_R9 & 7)));
+                    if (di->op == DOP_NEG_M) em_save_flags_arith(&eb);
+                    em_ld64(&eb, HR_R8, HR_RSP, 0x28);
+                    if (!dyn_emit_write(&eb, colds, &ncold, w, ins_va, next_va, idx, 0, next_va)) goto fail_emit;
+                    break;
+                }
                 case DOP_SHIFT_RI:
-                    if (!dhi && (di->sub == 0 || di->sub == 1 || di->sub == 4 || di->sub == 5 || di->sub == 7) &&
-                        (w == 8 || w == 4 || (di->sub >= 4 && (w == 2 || w == 1)))) {
+                    if (!dhi && ((di->sub == 4 || di->sub == 5 || di->sub == 7) ||
+                        ((di->sub == 0 || di->sub == 1) &&
+                         (w == 8 || w == 4 || ((uint32_t)di->imm & 31u) == 0u || (((uint32_t)di->imm & 31u) % (uint32_t)(w * 8)) != 0u)))) {
                         uint8_t cnt = (uint8_t)(di->imm & (w == 8 ? 63 : 31));
                         int dh = dyn_pin_hr(di->dst);
                         int reg = (dh >= 0) ? dh : HR_RDX;
