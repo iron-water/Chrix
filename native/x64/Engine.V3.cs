@@ -766,6 +766,12 @@ internal sealed partial class Cpu
             else{if(store)VexWrite128(rm,xmm[rg],aligned);else SetXmmVex(rg,VexRead128(rm,aligned));}
             return;
         }
+        // VLDDQU (F2 0F F0 /r): memory-only unaligned 128/256-bit load
+        if(pp==3&&op==0xf0){
+            if(rm.Reg>=0)throw new Unsupported();
+            if(is256)SetYmm(rg,VexRead256(rm));else SetXmmVex(rg,VexRead128(rm));
+            return;
+        }
         // VMOVSS / VMOVSD
         if(pp is 2 or 3&&op is 0x10 or 0x11){
             bool isD=pp==3,store=op==0x11;
@@ -1132,6 +1138,63 @@ internal sealed partial class Cpu
     void ExecVex0F38(int pp,bool isW,bool is256,int vvvv,byte op){
         if(pp!=1)throw new Unsupported();
         byte spec=Next();var rm=Mod(spec);int rg=Ext(spec);
+        // VMASKMOVPS/PD (2C/2D load, 2E/2F store; W=0) & VPMASKMOVD/Q (8C load, 8E store; W=0->32b, W=1->64b)
+        if(op is 0x2c or 0x2d or 0x2e or 0x2f or 0x8c or 0x8e){
+            if(rm.Reg>=0||(op<=0x2f&&isW))throw new Unsupported();
+            bool isStore=op is 0x2e or 0x2f or 0x8e;
+            bool is64=op is 0x2d or 0x2f||(op is 0x8c or 0x8e&&isW);
+            ulong ea=segment+Addr(rm);
+            if(is64){
+                int n=is256?4:2;
+                var mask=is256?GetYmm(vvvv).AsUInt64():Vector256.Create(xmm[vvvv],Vector128<byte>.Zero).AsUInt64();
+                if(!isStore){
+                    Span<ulong> res=stackalloc ulong[4];
+                    for(int i=0;i<n;i++){
+                        if((mask.GetElement(i)&(1UL<<63))!=0){
+                            res[i]=M.TryRead8(ea+(ulong)(i*8));
+                            ThrowIfMmuFault(M);
+                        }
+                    }
+                    if(is256)SetYmm(rg,Vector256.Create(res[0],res[1],res[2],res[3]).AsByte());
+                    else SetXmmVex(rg,Vector128.Create(res[0],res[1]).AsByte());
+                }else{
+                    var src=is256?GetYmm(rg).AsUInt64():Vector256.Create(xmm[rg],Vector128<byte>.Zero).AsUInt64();
+                    for(int i=0;i<n;i++){
+                        if((mask.GetElement(i)&(1UL<<63))!=0){
+                            ulong la=ea+(ulong)(i*8);
+                            M.Translate(la,Access.Write);
+                            if((la&4095UL)+8UL>4096UL)M.Translate((la|4095UL)+1UL,Access.Write);
+                        }
+                    }
+                    for(int i=0;i<n;i++)if((mask.GetElement(i)&(1UL<<63))!=0)M.Write(ea+(ulong)(i*8),8,src.GetElement(i));
+                }
+            }else{
+                int n=is256?8:4;
+                var mask=is256?GetYmm(vvvv).AsUInt32():Vector256.Create(xmm[vvvv],Vector128<byte>.Zero).AsUInt32();
+                if(!isStore){
+                    Span<uint> res=stackalloc uint[8];
+                    for(int i=0;i<n;i++){
+                        if((mask.GetElement(i)&0x80000000U)!=0){
+                            res[i]=(uint)M.TryRead4(ea+(ulong)(i*4));
+                            ThrowIfMmuFault(M);
+                        }
+                    }
+                    if(is256)SetYmm(rg,Vector256.Create(res[0],res[1],res[2],res[3],res[4],res[5],res[6],res[7]).AsByte());
+                    else SetXmmVex(rg,Vector128.Create(res[0],res[1],res[2],res[3]).AsByte());
+                }else{
+                    var src=is256?GetYmm(rg).AsUInt32():Vector256.Create(xmm[rg],Vector128<byte>.Zero).AsUInt32();
+                    for(int i=0;i<n;i++){
+                        if((mask.GetElement(i)&0x80000000U)!=0){
+                            ulong la=ea+(ulong)(i*4);
+                            M.Translate(la,Access.Write);
+                            if((la&4095UL)+4UL>4096UL)M.Translate((la|4095UL)+1UL,Access.Write);
+                        }
+                    }
+                    for(int i=0;i<n;i++)if((mask.GetElement(i)&0x80000000U)!=0)M.Write(ea+(ulong)(i*4),4,src.GetElement(i));
+                }
+            }
+            return;
+        }
         // VPTEST (17), VTESTPS (0E), VTESTPD (0F)
         if(op is 0x17 or 0x0e or 0x0f){
             bool zf,cf;

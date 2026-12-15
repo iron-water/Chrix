@@ -483,7 +483,11 @@ internal sealed partial class Cpu(Physical ram)
         else if(op<0x40&&(op&7)<=5){int form=op&7,k=op>>3;if((form&1)==0)width=1;
             if(form>=4){int n=Math.Min(width,4);Alu(k,new(0,0),Sign(Imm(n),n));}
             else{byte spec=Next();var rm=Mod(spec);var reg=new Operand(Ext(spec),0);if(form<2)Alu(k,rm,Get(reg));else Alu(k,reg,Get(rm));}}
-        else if(shortWord&&op is not (0x0f or 0x89 or 0x8b or 0x81 or 0x83 or 0xc7 or 0x98 or 0x99 or 0xc1 or 0xd1 or 0xd3 or 0xff) && op is not (>=0xb8 and <=0xbf))throw new Unsupported();
+        else if(shortWord&&op is not (0x0f or 0x89 or 0x8b or 0x8c or 0x81 or 0x83 or 0xc7 or 0x98 or 0x99 or 0xc1 or 0xd1 or 0xd3 or 0xff) && op is not (>=0xb8 and <=0xbf))throw new Unsupported();
+        else if(op==0x8c){byte spec=Next();int sreg=(spec>>3)&7;if(sreg>5)throw new Unsupported();var rm=Mod(spec);ulong sv=sreg switch{1=>0x33UL,2=>0x2bUL,_=>0UL};if(rm.Reg<0)width=2;Set(rm,sv);}
+        else if(op==0xcf&&(rex&8)!=0){ulong sp=r[4],newIp=M.Read(sp,8),newCs=M.Read(sp+8,8),newFl=M.Read(sp+16,8),newSp=M.Read(sp+24,8),newSs=M.Read(sp+32,8);
+            if((newCs&0xffff)!=0x33||(newSs&0xffff)!=0x2b||newIp>=(1UL<<47))throw new VectorAlignment(newIp,Access.Read);
+            const uint user=0x240cd5;flags=(flags&~user)|((uint)newFl&user);r[4]=newSp;cur=newIp;}
         else if(op==0x98)Set(new(0,0),Sign(r[0],width/2));
         else if(op==0x99)Set(new(2,0),(r[0]&(1UL<<(width*8-1)))!=0?ulong.MaxValue:0);
         else if(op==0xc9){ulong sp=r[5],bp=M.Read(sp,8);r[4]=sp+8;r[5]=bp;}

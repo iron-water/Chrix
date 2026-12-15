@@ -452,13 +452,108 @@ internal static class V3Cases
         Need(RunBytes(ram,cpu,0xc4,0xe2,0x6d,0x90,0x0c,0xa0)==Kind.Illegal,"SimulateNoAvx2 rejects VGATHER*");
     }
 
+    static void TestF02Instructions(){
+        // Regression tests for F0.2 (.NET 11 CoreCLR + RyuJIT): 0x8C (MOV r/m, Sreg),
+        // 48 CF (user-mode IRETQ), VLDDQU (F2 0F F0), VMASKMOVPS/PD & VPMASKMOVD/Q
+        // (including masked-off unmapped-page fault suppression & atomic write probe).
+        var (ram,cpu)=NewMachine();
+        int dp=17*4096; // VA 0x10000
+        int lastPg=28*4096; // VA 0x1b000 (0x1c000 is unmapped guard page)
+
+        // 1. 0x8C: MOV r/m16, Sreg (CoreCLR CONTEXT_CaptureContext: mov %cs, 0x38(%rdi); mov %ss, 0x42(%rdi))
+        S64(cpu,128,0x10000); // RDI = 0x10000
+        BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(dp+0x38),0xdeadbeefcafebabeUL);
+        BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(dp+0x40),0x1122334455667788UL);
+        Need(RunBytes(ram,cpu,0x8c,0x4f,0x38)==Kind.Budget,"MOV [rdi+0x38], CS");
+        Need(BinaryPrimitives.ReadUInt64LittleEndian(ram.AsSpan(dp+0x38))==0xdeadbeefcafe0033UL,"MOV m16, CS writes 2 bytes only");
+        Need(RunBytes(ram,cpu,0x8c,0x57,0x42)==Kind.Budget,"MOV [rdi+0x42], SS");
+        Need(BinaryPrimitives.ReadUInt64LittleEndian(ram.AsSpan(dp+0x40))==0x11223344002b7788UL,"MOV m16, SS writes 2 bytes only");
+        S64(cpu,0,0xabcdef0123456789UL);
+        Need(RunBytes(ram,cpu,0x8c,0xc8)==Kind.Budget&&G64(cpu,0)==0x33UL,"MOV eax, CS zero-extends");
+        S64(cpu,0,0xabcdef0123456789UL);
+        Need(RunBytes(ram,cpu,0x66,0x8c,0xd0)==Kind.Budget&&G64(cpu,0)==0xabcdef012345002bUL,"MOV ax, SS preserves upper 48 bits");
+        S64(cpu,0,0x1234UL);
+        Need(RunBytes(ram,cpu,0x8c,0xd8)==Kind.Budget&&G64(cpu,0)==0UL,"MOV eax, DS returns 0");
+        Need(RunBytes(ram,cpu,0x8c,0xf0)==Kind.Illegal,"MOV eax, invalid Sreg 6 -> Illegal");
+
+        // 2. 48 CF: user-mode IRETQ (CoreCLR RtlRestoreContext)
+        S64(cpu,248,0x1a000); // RSP = 0x1a000 (phys frame 27)
+        int spOff=27*4096;
+        BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(spOff+0),0x4120UL);   // RIP
+        BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(spOff+8),0xffff0033UL); // CS (high garbage ignored like CoreCLR mov %ax)
+        BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(spOff+16),0x00000245UL); // RFLAGS (CF|PF|ZF|IF)
+        BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(spOff+24),0x1a800UL); // new RSP
+        BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(spOff+32),0xaaaa002bUL); // SS
+        S64(cpu,128,0x55aa55aaUL); // RDI must be preserved
+        Need(RunBytes(ram,cpu,0x48,0xcf)==Kind.Budget,"IRETQ valid CS=0x33 SS=0x2B");
+        Need(G64(cpu,256)==0x4120UL&&G64(cpu,248)==0x1a800UL&&(G64(cpu,264)&0x240cd5UL)==0x45UL&&G64(cpu,128)==0x55aa55aaUL,"IRETQ restores RIP/RSP/RFLAGS cleanly");
+        // NULL SS selector (0) traps with #GP at CPL 3 (matches real x86-64 hardware)
+        S64(cpu,248,0x1a000);
+        BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(spOff+32),0xbbbb0000UL);
+        Need(RunBytes(ram,cpu,0x48,0xcf)==Kind.Misaligned&&G64(cpu,248)==0x1a000UL,"IRETQ rejects NULL SS at CPL 3");
+        // Ring-0 CS must trap with #GP (Kind.Misaligned) without mutating RSP
+        S64(cpu,248,0x1a000);
+        BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(spOff+32),0xaaaa002bUL);
+        BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(spOff+8),0x0008UL);
+        Need(RunBytes(ram,cpu,0x48,0xcf)==Kind.Misaligned&&G64(cpu,248)==0x1a000UL,"IRETQ rejects ring-0 CS");
+
+        // 3. VLDDQU (F2 0F F0 /r): 128-bit & 256-bit unaligned loads (exact CoreCLR bytes c4 c1 7f f0 00)
+        for(int i=0;i<4;i++)BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(dp+0x100+i*8),0x0102030405060700UL+(ulong)i);
+        S64(cpu,136,0x10100); // R8 = 0x10100
+        SYmm(cpu,0,0,0,0xdeadUL,0xbeefUL);
+        Need(RunBytes(ram,cpu,0xc4,0xc1,0x7f,0xf0,0x00)==Kind.Budget,"VLDDQU ymm0, [r8]");
+        Need(GYmm(cpu,0)==(0x0102030405060700UL,0x0102030405060701UL,0x0102030405060702UL,0x0102030405060703UL),"VLDDQU 256 exact");
+        Need(RunBytes(ram,cpu,0xc4,0xc1,0x7b,0xf0,0x00)==Kind.Budget,"VLDDQU xmm0, [r8]");
+        Need(GYmm(cpu,0)==(0x0102030405060700UL,0x0102030405060701UL,0UL,0UL),"VLDDQU 128 zeroes upper 128 bits");
+        Need(RunBytes(ram,cpu,0xc5,0xfb,0xf0,0xc0)==Kind.Illegal,"VLDDQU reg operand -> Illegal");
+
+        // 4. VPMASKMOVQ/D (66 0F 38 8C/8E) & VMASKMOVPS/PD (66 0F 38 2C..2F): masked-off guard page suppression & atomic store fault
+        BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(lastPg+0xff0),0x1111222233334444UL);
+        BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(lastPg+0xff8),0x5555666677778888UL);
+        S64(cpu,128,0x1bff0); // 16 bytes before unmapped 0x1c000!
+        // Mask ymm5: lanes 0,1 active (MSB=1); lanes 2,3 masked off (MSB=0, in unmapped 0x1c000!)
+        SYmm(cpu,5,0x8000000000000000UL,0xffffffffffffffffUL,0x7fffffffffffffffUL,0UL);
+        // vpmaskmovq ymm5, ymm5, [rdi] -> c4 e2 d5 8c 2f (W=1, ~vvvv=~5=0xA -> 0xD5, L=1, pp=1; mod=00, reg=5, rm=7)
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0xd5,0x8c,0x2f)==Kind.Budget,"VPMASKMOVQ load suppresses fault on masked-off guard page");
+        Need(GYmm(cpu,5)==(0x1111222233334444UL,0x5555666677778888UL,0UL,0UL),"VPMASKMOVQ 256 load lanes & zeroing");
+        // Now enable lane 2 (inside unmapped 0x1c000): must fault and leave ymm6 intact
+        SYmm(cpu,5,0x8000000000000000UL,0UL,0x8000000000000000UL,0UL);
+        SYmm(cpu,6,0xaaUL,0xbbUL,0xccUL,0xddUL);
+        // vpmaskmovq ymm6, ymm5, [rdi] -> c4 e2 d5 8c 37
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0xd5,0x8c,0x37)==Kind.Fault&&cpu.Address==0x1c000UL,"VPMASKMOVQ active unmapped lane faults at 0x1c000");
+        Need(GYmm(cpu,6)==(0xaaUL,0xbbUL,0xccUL,0xddUL),"VPMASKMOVQ fault leaves dst untouched");
+        // VPMASKMOVQ store spanning guard page: masked-off lanes 2,3 must succeed and write ONLY lane 0
+        SYmm(cpu,5,0x8000000000000000UL,0UL,0UL,0UL);
+        SYmm(cpu,6,0x9999aaaabbbbccccUL,0xddddUL,0xeeeeUL,0xffffUL);
+        // vpmaskmovq [rdi], ymm5, ymm6 -> c4 e2 d5 8e 37
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0xd5,0x8e,0x37)==Kind.Budget,"VPMASKMOVQ store suppresses fault on masked-off guard page");
+        Need(BinaryPrimitives.ReadUInt64LittleEndian(ram.AsSpan(lastPg+0xff0))==0x9999aaaabbbbccccUL&&
+             BinaryPrimitives.ReadUInt64LittleEndian(ram.AsSpan(lastPg+0xff8))==0x5555666677778888UL,"VPMASKMOVQ store writes only active lane");
+        // Atomic store fault: lane 0 & lane 2 active -> must fault on 0x1c000 BEFORE modifying lane 0!
+        SYmm(cpu,5,0x8000000000000000UL,0UL,0x8000000000000000UL,0UL);
+        SYmm(cpu,6,0x123456789abcdef0UL,0UL,0UL,0UL);
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0xd5,0x8e,0x37)==Kind.Fault,"VPMASKMOVQ store faults on active unmapped lane");
+        Need(BinaryPrimitives.ReadUInt64LittleEndian(ram.AsSpan(lastPg+0xff0))==0x9999aaaabbbbccccUL,"VPMASKMOVQ store fault is atomic (lane 0 untouched)");
+        // VMASKMOVPS 128-bit load & store (0x2C / 0x2E, W=0) + W=1 rejection
+        S64(cpu,128,0x10200);
+        for(int i=0;i<4;i++)BinaryPrimitives.WriteUInt32LittleEndian(ram.AsSpan(dp+0x200+i*4),(uint)(0x3f800000+i));
+        SYmm(cpu,3,0x0000000080000000UL,0x800000007fffffffUL,0UL,0UL); // lanes 0 & 3 active
+        SYmm(cpu,4,0UL,0UL,0xdeadUL,0xbeefUL);
+        // vmaskmovps xmm4, xmm3, [rdi] -> c4 e2 61 2c 27
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0x61,0x2c,0x27)==Kind.Budget,"VMASKMOVPS 128 load");
+        Need(GYmm(cpu,4)==(0x000000003f800000UL,0x3f80000300000000UL,0UL,0UL),"VMASKMOVPS 128 lanes + upper zero");
+        // W=1 on VMASKMOVPS must be #UD
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0xe1,0x2c,0x27)==Kind.Illegal,"VMASKMOVPS rejects W=1");
+    }
+
     internal static void Run(){
         TestShaNi(false);
         TestShaNi(true);
         TestCpuidAndDowngrade();
         TestV3Instructions();
         TestP42Instructions();
-        Console.WriteLine("PASS SHA-NI (all 7 opcodes, SHA-1 + SHA-256 RFC/FIPS vectors in interp+IL) and x86-64-v3 (XFP4/XSAVE CPUID+downgrade, XGETBV, MOVBE, LZCNT/TZCNT, BMI1, BMI2, F16C, FMA3, VGATHER*, VPERM*/VPBLEND*/VTEST*/VAES*, JRCXZ/JECXZ, AVX/AVX2 256-bit, VZEROUPPER, alignment/split-page precision)");
+        TestF02Instructions();
+        Console.WriteLine("PASS SHA-NI (all 7 opcodes, SHA-1 + SHA-256 RFC/FIPS vectors in interp+IL) and x86-64-v3 (XFP4/XSAVE CPUID+downgrade, XGETBV, MOVBE, LZCNT/TZCNT, BMI1, BMI2, F16C, FMA3, VGATHER*, VPERM*/VPBLEND*/VTEST*/VAES*, JRCXZ/JECXZ, AVX/AVX2 256-bit, VZEROUPPER, alignment/split-page precision, F0.2 0x8C/IRETQ/VLDDQU/VPMASKMOV/VMASKMOV)");
     }
 
     internal static void RunElf(string elfPath,bool enableIl){

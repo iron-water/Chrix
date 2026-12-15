@@ -55,9 +55,10 @@ calls.update({22:'chrix_pipe',293:'chrix_pipe2'})
 # pathname/fd-only entries use Linux directly; open flags and stat layouts do not.
 calls.update({2:'chrix_open',4:'chrix_stat',6:'chrix_lstat',33:'dup2',63:'newuname',82:'rename',83:'mkdir',84:'rmdir',87:'unlink',89:'readlink',95:'umask',217:'getdents64',258:'mkdirat',263:'unlinkat',267:'readlinkat',292:'dup3'})
 calls.update({72:'chrix_fcntl',90:'chmod',264:'renameat',268:'fchmodat',332:'statx'}) # fixed-width statx UAPI; same flags/layout on LP64
-# Enable the kernel's native fork and vfork implementations only for this G5
-# target. vfork must block the parent until exec/exit; it is not a synonym for fork.
-sub('arch/wasm/include/asm/unistd.h',('#define __ARCH_WANT_SYS_CLONE\n','#define __ARCH_WANT_SYS_CLONE\n#define __ARCH_WANT_SYS_FORK\n#define __ARCH_WANT_SYS_VFORK\n'))
+# Enable the kernel's native fork, vfork, and x86-64 SYS_time (201) implementations
+# only for this G5 target. vfork must block the parent until exec/exit; without
+# __ARCH_WANT_SYS_TIME, glibc time(NULL) hits -ENOSYS and breaks OpenSSL X.509 checks.
+sub('arch/wasm/include/asm/unistd.h',('#define __ARCH_WANT_SYS_CLONE\n','#define __ARCH_WANT_SYS_CLONE\n#define __ARCH_WANT_SYS_FORK\n#define __ARCH_WANT_SYS_VFORK\n#define __ARCH_WANT_SYS_TIME\n'))
 calls.update({57:'fork',58:'vfork'})
 # Linux LP64 package transactions: lock the guest database and preserve file
 # metadata in the guest VFS. Never pretend acquisition succeeded or unpack on
@@ -85,7 +86,7 @@ calls.update({16:'ioctl',25:'mremap',26:'msync',27:'mincore',28:'madvise',36:'ge
  162:'sync',200:'tkill',201:'time',203:'sched_setaffinity',204:'sched_getaffinity',221:'fadvise64',234:'tgkill',
  247:'waitid',272:'unshare',274:'get_robust_list',283:'timerfd_create',286:'timerfd_settime',287:'timerfd_gettime',
  288:'accept4',289:'signalfd4',290:'eventfd2',291:'epoll_create1',302:'prlimit64',306:'syncfs',319:'memfd_create',
- 324:'membarrier',326:'copy_file_range',334:'rseq',435:'clone3',436:'close_range',437:'openat2',452:'fchmodat2'})
+ 324:'membarrier',326:'copy_file_range',334:'rseq',435:'clone3',436:'close_range',437:'chrix_openat2',452:'fchmodat2'})
 # x86 epoll_event is packed (12 bytes, not the 16-byte asm-generic LP64 ABI).
 # Keep event buffers and implementation inside eventpoll.c; never rewrite user pointers.
 ep='fs/eventpoll.c';es=orig(ep)
@@ -112,6 +113,45 @@ calls.update({40:'sendfile',85:'creat',103:'syslog',133:'mknod',135:'personality
  445:'landlock_add_rule',457:'statmount',458:'listmount'})
 # Keep the normal Linux file lookup, LSM checks and fd table operations. Only
 # admit commands whose argument/result ABI we actually translate; not struct flock.
+# Translate x86-64 O_DIRECT/O_LARGEFILE/O_DIRECTORY/O_NOFOLLOW bits in openat2(2)
+# (glibc 2.43+ / GNU tar 1.35) before Linux validates and runs do_sys_openat2.
+f='fs/open.c';anchor='SYSCALL_DEFINE4(openat2, int, dfd, const char __user *, filename,';s=orig(f)
+if s.count(anchor)!=1:raise ValueError('unexpected Linux openat2 implementation')
+put(f,s.replace(anchor,'''SYSCALL_DEFINE4(chrix_openat2, int, dfd, const char __user *, filename,
+		struct open_how __user *, how, size_t, usize)
+{
+	int err;
+	struct open_how tmp;
+	u64 xflags;
+
+	BUILD_BUG_ON(sizeof(struct open_how) < OPEN_HOW_SIZE_VER0);
+	BUILD_BUG_ON(sizeof(struct open_how) != OPEN_HOW_SIZE_LATEST);
+	static_assert(sizeof(struct open_how) == 24 && offsetof(struct open_how, mode) == 8 && offsetof(struct open_how, resolve) == 16);
+
+	if (unlikely(usize < OPEN_HOW_SIZE_VER0))
+		return -EINVAL;
+	if (unlikely(usize > PAGE_SIZE))
+		return -E2BIG;
+
+	err = copy_struct_from_user(&tmp, sizeof(tmp), how, usize);
+	if (err)
+		return err;
+
+	xflags = tmp.flags;
+	tmp.flags = (xflags & ~(u64)(040000 | 0100000 | 0200000 | 0400000)) |
+		    ((xflags & 040000)  ? (u64)O_DIRECT    : 0) |
+		    ((xflags & 0100000) ? (u64)O_LARGEFILE : 0) |
+		    ((xflags & 0200000) ? (u64)O_DIRECTORY : 0) |
+		    ((xflags & 0400000) ? (u64)O_NOFOLLOW  : 0);
+
+	audit_openat2_how(&tmp);
+
+	if (!(tmp.flags & O_PATH) && force_o_largefile())
+		tmp.flags |= O_LARGEFILE;
+
+	return do_sys_openat2(dfd, filename, &tmp);
+}
+'''+anchor))
 f='fs/fcntl.c';s=orig(f);anchor='SYSCALL_DEFINE3(fcntl, unsigned int, fd, unsigned int, cmd, unsigned long, arg)';end='\n#if BITS_PER_LONG == 32'
 if s.count(anchor)!=1 or end not in s[s.index(anchor):]:raise ValueError('unexpected fcntl implementation')
 i=s.index(anchor);j=s.index(end,i);impl=s[i:j].replace(anchor,'static long chrix_native_fcntl(unsigned int fd, unsigned int cmd, unsigned long arg)',1)
