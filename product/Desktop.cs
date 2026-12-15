@@ -8,11 +8,35 @@ internal static class Desktop
 {
     // The descriptor is data only: it never installs settings, never starts an app and never
     // publishes a port. `ssh enable` / `mount` own those (single-use, explicitly requested) actions.
+    static string? FindIcon(string exe)
+    {
+        foreach (var seed in new[] { Path.GetDirectoryName(exe), Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory) })
+        {
+            var dir = seed;
+            for (int depth = 0; !string.IsNullOrEmpty(dir) && depth < 6; depth++, dir = Path.GetDirectoryName(dir))
+            {
+                foreach (var rel in depth == 0 ? new[] { "chrix-icon.png", "chrix-icon.ico" } : new[] { Path.Combine("tools", "chrix-icon.png"), Path.Combine("tools", "chrix-icon.ico") })
+                {
+                    var p = Path.Combine(dir, rel);
+                    if (File.Exists(p)) return p;
+                }
+            }
+        }
+        return null;
+    }
+
     internal static object Describe(string name)
     {
         var x = Workspace.Get(name);
         var exe = Environment.ProcessPath ?? throw new IOException("missing executable path");
-        var profile = new { guid = Guid.ParseExact(x.Id, "N").ToString("B"), name = "Chrix · " + name, commandline = "\"" + exe + "\" start " + name, hidden = false };
+        var profile = new Dictionary<string, object>
+        {
+            ["guid"] = Guid.ParseExact(x.Id, "N").ToString("B"),
+            ["name"] = "Chrix · " + name,
+            ["commandline"] = "\"" + exe + "\" start " + name,
+            ["hidden"] = false
+        };
+        if (FindIcon(exe) is { } icon) profile["icon"] = icon;
         var mount = CloudFiles.CurrentMount(name);
         string? folder = mount?.SyncRoot ?? x.Share;
         // A stanza is advertised only for a user-declared loopback mapping of guest port 22; the CLI

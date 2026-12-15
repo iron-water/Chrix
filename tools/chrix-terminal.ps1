@@ -29,6 +29,7 @@ param(
     [string]$ProfileName = "Chrix",
     [string]$ProfileGuid = "{9d6c2c48-26a4-4f8b-9f1a-3b5c7d9e0f12}",
     [string]$SettingsPath = "",
+    [string]$Icon = "",
     [string]$FontFace = "JetBrainsMono NFM",
     [int]$FontSize = 14
 )
@@ -113,6 +114,23 @@ if ($InstallProfile) {
     $argEnv = if ($EnvName -ne "chrix") { " -EnvName $EnvName" } else { "" }
     $cmdLine = "`"$pwshExe`" -NoLogo -NoProfile -ExecutionPolicy Bypass -File `"$scriptFull`"$argEnv"
 
+    $iconCandidates = @()
+    if ($Icon) { $iconCandidates += $Icon }
+    $iconCandidates += @(
+        (Join-Path $PSScriptRoot "chrix-icon.png"),
+        (Join-Path $RepoRoot "tools\chrix-icon.png"),
+        (Join-Path $PSScriptRoot "chrix-icon.ico")
+    )
+    $iconResolved = $null
+    foreach ($cand in $iconCandidates) {
+        if (-not $cand) { continue }
+        $fullCand = if ([System.IO.Path]::IsPathRooted($cand)) { $cand } else { Join-Path $RepoRoot $cand }
+        if (Test-Path -LiteralPath $fullCand -PathType Leaf) {
+            $iconResolved = (Resolve-Path -LiteralPath $fullCand).Path
+            break
+        }
+    }
+
     $newEntry = [ordered]@{
         guid              = $ProfileGuid
         name              = $ProfileName
@@ -124,6 +142,9 @@ if ($InstallProfile) {
             face = $FontFace
             size = $FontSize
         }
+    }
+    if ($iconResolved) {
+        $newEntry.icon = $iconResolved
     }
 
     $list = @($json.profiles.list)
@@ -152,6 +173,7 @@ if ($InstallProfile) {
         backup    = "$cfgPath.bak"
         profile   = $ProfileName
         guid      = $ProfileGuid
+        icon      = $iconResolved
         command   = $cmdLine
     } | ConvertTo-Json -Depth 4
     exit 0
