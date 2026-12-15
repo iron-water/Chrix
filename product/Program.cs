@@ -114,10 +114,10 @@ internal static class Program
         if(a[0]=="ssh"&&a.Length>=3)return SshTools.Cli(a);
         if(a[0]=="storage"&&a.Length>=3){
             if(a[1]=="status"&&a.Length==3)return Emit(Storage.Status(a[2]));
-            if(a[1]=="grow"&&a.Length>=4){string? size=null;bool finish=false;
-                for(int i=3;i<a.Length;i++)switch(a[i]){case "--size" when i+1<a.Length:size=a[++i];break;case "--finish":finish=true;break;default:throw new ArgumentException("unknown storage grow option: "+a[i]);}
-                return Emit(Storage.Grow(a[2],size??"",finish));}
-            throw new ArgumentException("storage status NAME | storage grow NAME --size 2G [--finish]");
+            if(a[1]=="grow"&&a.Length>=4){string? size=null;bool finish=false,adminOptIn=false;
+                for(int i=3;i<a.Length;i++)switch(a[i]){case "--size" when i+1<a.Length:size=a[++i];break;case "--finish":finish=true;break;case "--admin-opt-in":adminOptIn=true;break;default:throw new ArgumentException("unknown storage grow option: "+a[i]);}
+                return Emit(Storage.Grow(a[2],size??"",finish,adminOptIn));}
+            throw new ArgumentException("storage status NAME | storage grow NAME --size 2G [--finish] [--admin-opt-in]");
         }
         if(a[0]=="vscode"&&a.Length>=3)return VsCodePrep.Cli(a);
         if(a[0]=="open"&&a.Length==3)return Desktop.Open(a[1],a[2]);

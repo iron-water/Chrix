@@ -1,13 +1,26 @@
 ﻿<#
 .SYNOPSIS
-    Launch an interactive Chrix Linux shell in Windows Terminal, or install a Chrix profile into Windows Terminal.
+    Launch an interactive Chrix Linux shell (or Fufucode FUI session) in Windows Terminal,
+    or install/update a Windows Terminal profile.
 
 .DESCRIPTION
-    Auto-detects the built Chrix runtime (.work/p32-rt or product Release/AppData) and amd64 Ubuntu assets.
-    - Default mode: ensures the named amd64 environment exists, starts it in background JIT mode if stopped
-      (enabling large pages / above-normal priority / shm net-fast when permitted), and attaches `chrix shell`.
-    - -InstallProfile mode: adds or updates the "Chrix" profile in Windows Terminal settings.json (backing up
-      settings.json.bak first).
+    Thin startup convention built strictly on existing Chrix mechanisms (9P share, explicit IPv4
+    Forwards, --net-fast, --disk-cache, Control vsock exec/put, and raw-VT `chrix shell` PTY).
+    - Default mode: ensures the named amd64 environment exists (applying explicit share/forward/
+      offline grants when stopped), starts it in background JIT mode with F0.1-F0.3 validated
+      defaults (4 vCPU, 1024 MiB RAM, --net-fast, --disk-cache durable, --detach-key none,
+      automatic --admin-opt-in when elevated, large pages / above-normal priority when permitted),
+      injects explicit session environment / proxy / workspace metadata into RAM-only tmpfs
+      (`/run/chrix-session/next.sh`, mode 0600, unlinked on first source), and attaches `chrix shell`.
+    - -InstallProfile mode: adds or updates the profile in Windows Terminal settings.json while
+      preserving existing profiles and user-customized properties (backing up settings.json.bak first).
+
+    Security invariants:
+    - Never implicitly shares any host directory, and rejects full filesystem/drive roots (e.g. C:\).
+    - Never opens wildcard listeners (0.0.0.0 / *), and restricts -Forward to loopback (127.0.0.0/8)
+      unless -AllowNonLoopbackForward is explicitly passed with a concrete IPv4 address.
+    - Never dumps the host environment; only explicit -PassEnv names, -Env pairs, explicit proxy
+      settings, and non-secret Windows Terminal identity (WT_SESSION/TERM_PROGRAM) are forwarded.
 #>
 [CmdletBinding()]
 param(
@@ -20,12 +33,29 @@ param(
     [int]$Cpus = 4,
     [ValidateRange(48, 1536)]
     [int]$Ram = 1024,
+    [Alias("Workspace")]
     [string]$ShareRw = "",
     [string]$ShareRo = "",
+    [string[]]$Forward = @(),
+    [switch]$AllowNonLoopbackForward,
+    [ValidateSet("durable", "unsafe")]
+    [string]$DiskCache = "durable",
+    [string]$DiskSize = "",
+    [string]$DetachKey = "none",
+    [string[]]$Env = @(),
+    [string[]]$PassEnv = @(),
+    [string]$Proxy = "",
+    [switch]$UseHostProxy,
+    [string]$NoProxy = "",
+    [string]$Workdir = "",
+    [string]$Command = "",
+    [switch]$StayInShell,
     [switch]$Offline,
     [switch]$Systemd,
     [switch]$KeepAlive,
     [switch]$AdminOptIn,
+    [switch]$NoPauseOnError,
+    [switch]$PrintPlan,
     [switch]$InstallProfile,
     [string]$ProfileName = "Chrix",
     [string]$ProfileGuid = "{9d6c2c48-26a4-4f8b-9f1a-3b5c7d9e0f12}",
@@ -37,6 +67,286 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+$DefaultProfileGuid = "{9d6c2c48-26a4-4f8b-9f1a-3b5c7d9e0f12}"
+
+function Test-ValidEnvVarName {
+    param([string]$Name)
+    return ($Name -cmatch '^[A-Za-z_][A-Za-z0-9_]*$')
+}
+
+function ConvertTo-PosixSingleQuoted {
+    param([string]$Value)
+    if ($null -eq $Value) { return "''" }
+    if ($Value.IndexOf([char]0) -ge 0) {
+        throw "Environment or path value cannot contain NUL bytes."
+    }
+    return "'" + $Value.Replace("'", "'\''") + "'"
+}
+
+function ConvertTo-Win32ArgQuoted {
+    param([string]$Value)
+    if ($null -eq $Value) { return '""' }
+    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
+}
+
+function Get-GuestMountPathForHostShare {
+    param([string]$HostSharePath)
+    if ([string]::IsNullOrWhiteSpace($HostSharePath)) { return "" }
+    $full = [System.IO.Path]::GetFullPath($HostSharePath)
+    $volRoot = [System.IO.Path]::GetPathRoot($full)
+    $slot = if ($volRoot -and $volRoot.Length -eq 3 -and $volRoot[0] -match '^[A-Za-z]$') {
+        $volRoot[0].ToString().ToLowerInvariant()
+    } else {
+        "host"
+    }
+    return "/mnt/$slot"
+}
+
+function Resolve-ControlledShare {
+    param([string]$RwPath, [string]$RoPath)
+    if ($RwPath -and $RoPath) {
+        throw "Specify either -ShareRw (-Workspace) or -ShareRo, not both."
+    }
+    $raw = if ($RwPath) { $RwPath } elseif ($RoPath) { $RoPath } else { "" }
+    if (-not $raw) {
+        return [pscustomobject]@{ Path = $null; Write = $false; GuestPath = "" }
+    }
+    if (-not (Test-Path -LiteralPath $raw -PathType Container)) {
+        throw "Share directory does not exist: $raw"
+    }
+    $full = [System.IO.Path]::GetFullPath($raw)
+    $root = [System.IO.Path]::GetPathRoot($full)
+    if ([string]::IsNullOrWhiteSpace($root) -or $full.TrimEnd('\', '/').Equals($root.TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to share full filesystem root '$full'. Pass a specific workspace subdirectory instead."
+    }
+    return [pscustomobject]@{
+        Path      = $full
+        Write     = [bool]$RwPath
+        GuestPath = (Get-GuestMountPathForHostShare -HostSharePath $full)
+    }
+}
+
+function Resolve-ControlledForwards {
+    param([string[]]$Specs, [bool]$AllowNonLoopback, [bool]$IsOffline)
+    $list = @()
+    foreach ($item in $Specs) {
+        if ([string]::IsNullOrWhiteSpace($item)) { continue }
+        foreach ($tok in $item.Split(',', [System.StringSplitOptions]::RemoveEmptyEntries)) {
+            $t = $tok.Trim()
+            if ($t) { $list += $t }
+        }
+    }
+    if ($IsOffline -and $list.Count -gt 0) {
+        throw "Cannot combine -Offline with -Forward."
+    }
+    $normalized = @()
+    $hasPrivileged = $false
+    foreach ($spec in $list) {
+        $m = [regex]::Match($spec, '^(udp:)?([0-9.]+):([0-9]{1,5})=([0-9]{1,5})$')
+        if (-not $m.Success) {
+            throw "Invalid -Forward '$spec'. Expected explicit [udp:]hostIP:hostPort=guestPort (e.g. 127.0.0.1:8080=8080); wildcards are disallowed."
+        }
+        $proto = $m.Groups[1].Value
+        $ipStr = $m.Groups[2].Value
+        [System.Net.IPAddress]$ipObj = $null
+        if (-not [System.Net.IPAddress]::TryParse($ipStr, [ref]$ipObj) -or
+            $ipObj.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork -or
+            $ipObj.ToString() -ne $ipStr) {
+            throw "Invalid IPv4 host address in -Forward '$spec'."
+        }
+        if ($ipObj.Equals([System.Net.IPAddress]::Any) -or $ipObj.Equals([System.Net.IPAddress]::Broadcast)) {
+            throw "Wildcard/broadcast listen address '$ipStr' in -Forward '$spec' is disallowed. Bind an explicit IPv4 address such as 127.0.0.1."
+        }
+        [uint16]$hp = 0
+        [uint16]$gp = 0
+        if (-not [uint16]::TryParse($m.Groups[3].Value, [ref]$hp) -or $hp -eq 0 -or
+            -not [uint16]::TryParse($m.Groups[4].Value, [ref]$gp) -or $gp -eq 0) {
+            throw "Port numbers in -Forward '$spec' must be in 1..65535."
+        }
+        $isLoopback = [System.Net.IPAddress]::IsLoopback($ipObj)
+        if (-not $isLoopback -and -not $AllowNonLoopback) {
+            throw "Non-loopback forward '$spec' is blocked by default. Use 127.0.0.1:${hp}=${gp}, or pass -AllowNonLoopbackForward explicitly for a concrete interface IP."
+        }
+        if ($hp -lt 1024) { $hasPrivileged = $true }
+        $normalized += "${proto}${ipStr}:${hp}=${gp}"
+    }
+    return [pscustomobject]@{
+        Specs              = @($normalized | Select-Object -Unique)
+        HasPrivilegedPorts = $hasPrivileged
+    }
+}
+
+function Resolve-DetachKeySpec {
+    param([string]$Spec)
+    if ([string]::IsNullOrWhiteSpace($Spec)) { return "none" }
+    $s = $Spec.Trim()
+    if ($s -match '^(none|off)$') { return "none" }
+    if ($s -eq 'ctrl-]' -or $s -eq '^]') { return "ctrl-]" }
+    if ($s -match '^0[xX]([0-9a-fA-F]{1,2})$') {
+        $v = [Convert]::ToInt32($Matches[1], 16)
+        if ($v -ge 1 -and $v -le 0x1f) { return ("0x{0:x2}" -f $v) }
+    }
+    throw "Invalid -DetachKey '$Spec'. Use none, ctrl-], or 0x01..0x1f."
+}
+
+function ConvertTo-GuestProxyUrl {
+    param([string]$RawUrl)
+    $s = $RawUrl.Trim()
+    if (-not $s) { return "" }
+    if ($s -match '[\r\n\t\x00\s]') {
+        throw "Proxy URL cannot contain whitespace or control characters."
+    }
+    if ($s -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://') {
+        $s = "http://$s"
+    }
+    [System.Uri]$uri = $null
+    if (-not [System.Uri]::TryCreate($s, [System.UriKind]::Absolute, [ref]$uri)) {
+        throw "Invalid proxy URL: $RawUrl"
+    }
+    $scheme = $uri.Scheme.ToLowerInvariant()
+    if ($scheme -notin @("http", "https", "socks5", "socks5h")) {
+        throw "Unsupported proxy scheme '$scheme'. Expected http, https, socks5, or socks5h."
+    }
+    if (-not $uri.Host) {
+        throw "Proxy URL is missing a host: $RawUrl"
+    }
+    $builder = [System.UriBuilder]::new($uri)
+    $hostLower = $uri.Host.Trim('[', ']').ToLowerInvariant()
+    if ($hostLower -in @("127.0.0.1", "localhost", "::1")) {
+        $builder.Host = "host.chrix.internal"
+    }
+    $resolved = $builder.Uri.AbsoluteUri
+    if ($uri.AbsolutePath -eq "/" -and -not $s.EndsWith("/")) {
+        $resolved = $resolved.TrimEnd("/")
+    }
+    return $resolved
+}
+
+function Get-RedactedUrlForDisplay {
+    param([string]$Url)
+    if (-not $Url) { return "" }
+    [System.Uri]$u = $null
+    if ([System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$u) -and $u.UserInfo) {
+        $b = [System.UriBuilder]::new($u)
+        $b.UserName = "***"
+        $b.Password = ""
+        return $b.Uri.AbsoluteUri.TrimEnd("/")
+    }
+    return $Url
+}
+
+function Get-HostConfiguredProxy {
+    foreach ($name in @("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")) {
+        $v = [Environment]::GetEnvironmentVariable($name)
+        if (-not [string]::IsNullOrWhiteSpace($v)) {
+            return $v.Trim()
+        }
+    }
+    try {
+        $reg = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction SilentlyContinue
+        if ($reg -and [int]$reg.ProxyEnable -eq 1 -and -not [string]::IsNullOrWhiteSpace($reg.ProxyServer)) {
+            $ps = $reg.ProxyServer.Trim()
+            if ($ps -match '=') {
+                $map = @{}
+                foreach ($seg in $ps.Split(';', [System.StringSplitOptions]::RemoveEmptyEntries)) {
+                    $kv = $seg.Split('=', 2)
+                    if ($kv.Length -eq 2) { $map[$kv[0].Trim().ToLowerInvariant()] = $kv[1].Trim() }
+                }
+                if ($map.ContainsKey("https")) { return $map["https"] }
+                if ($map.ContainsKey("http")) { return $map["http"] }
+                if ($map.ContainsKey("socks")) { return "socks5h://$($map['socks'])" }
+            } else {
+                return $ps
+            }
+        }
+    } catch { }
+    return ""
+}
+
+function Resolve-ProxyConfiguration {
+    param([string]$ExplicitProxy, [bool]$FromHostProxy, [string]$ExplicitNoProxy, [bool]$IsOffline)
+    if ($IsOffline -and ($ExplicitProxy -or $FromHostProxy)) {
+        throw "Cannot combine -Offline with -Proxy or -UseHostProxy."
+    }
+    $rawProxy = ""
+    $source = "none"
+    if ($ExplicitProxy) {
+        $rawProxy = $ExplicitProxy
+        $source = "explicit"
+    } elseif ($FromHostProxy) {
+        $rawProxy = Get-HostConfiguredProxy
+        if ($rawProxy) { $source = "host" }
+    }
+    $guestProxy = if ($rawProxy) { ConvertTo-GuestProxyUrl -RawUrl $rawProxy } else { "" }
+
+    $noProxyItems = New-Object System.Collections.Generic.List[string]
+    $seenNoProxy = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+    $addNoProxy = {
+        param([string]$csv)
+        if ([string]::IsNullOrWhiteSpace($csv)) { return }
+        foreach ($tok in $csv.Split(',', [System.StringSplitOptions]::RemoveEmptyEntries)) {
+            $t = $tok.Trim()
+            if ($t -and $seenNoProxy.Add($t)) { $noProxyItems.Add($t) }
+        }
+    }
+    if ($guestProxy -or $ExplicitNoProxy) {
+        & $addNoProxy "localhost,127.0.0.1,host.chrix.internal"
+        if ($FromHostProxy) {
+            & $addNoProxy ([Environment]::GetEnvironmentVariable("NO_PROXY"))
+            & $addNoProxy ([Environment]::GetEnvironmentVariable("no_proxy"))
+        }
+        & $addNoProxy $ExplicitNoProxy
+    }
+    return [pscustomobject]@{
+        Source     = $source
+        GuestProxy = $guestProxy
+        NoProxy    = ($noProxyItems -join ",")
+    }
+}
+
+function Parse-ExplicitEnvPairs {
+    param([string[]]$Pairs)
+    $out = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+    foreach ($rawEntry in $Pairs) {
+        if ($null -eq $rawEntry) { continue }
+        foreach ($entry in [regex]::Split($rawEntry, ';;(?=[A-Za-z_][A-Za-z0-9_]*=)')) {
+            if ($entry.Length -eq 0) { continue }
+            $idx = $entry.IndexOf('=')
+            if ($idx -lt 1) {
+                throw "Invalid -Env entry '$entry'. Expected KEY=VALUE."
+            }
+            $k = $entry.Substring(0, $idx)
+            $v = $entry.Substring($idx + 1)
+            if (-not (Test-ValidEnvVarName -Name $k)) {
+                throw "Invalid environment variable name '$k' in -Env."
+            }
+            if ($v.IndexOf([char]0) -ge 0) {
+                throw "Environment value for '$k' cannot contain NUL bytes."
+            }
+            $out[$k] = $v
+        }
+    }
+    return $out
+}
+
+function Validate-PassEnvNames {
+    param([string[]]$Names)
+    $clean = @()
+    foreach ($n in $Names) {
+        if ([string]::IsNullOrWhiteSpace($n)) { continue }
+        foreach ($tok in $n.Split(',', [System.StringSplitOptions]::RemoveEmptyEntries)) {
+            $t = $tok.Trim()
+            if (-not $t) { continue }
+            if (-not (Test-ValidEnvVarName -Name $t)) {
+                throw "Invalid environment variable name '$t' in -PassEnv."
+            }
+            $clean += $t
+        }
+    }
+    return @($clean | Select-Object -Unique)
+}
 
 function Resolve-ChrixRuntime {
     param([string]$Explicit)
@@ -60,7 +370,7 @@ function Resolve-ChrixRuntime {
             return (Resolve-Path -LiteralPath $c).Path
         }
     }
-    throw "Chrix runtime not found. Build first with: .\tools\chrix-build.ps1 -Out .work\p32-rt"
+    throw "Chrix runtime not found. Build first with: .\tools\chrix-build.ps1 -WithNetwork -Out .work\p32-rt"
 }
 
 function Resolve-ChrixAssets {
@@ -70,6 +380,7 @@ function Resolve-ChrixAssets {
     if ($env:CHRIX_ASSETS) { $candidates += $env:CHRIX_ASSETS }
     $candidates += @(
         (Join-Path $RtRoot "assets\amd64\manifest.json"),
+        (Join-Path $RepoRoot ".work\f01-assets\manifest.json"),
         (Join-Path $RepoRoot ".work\w13-aot\amd64-assets-git\manifest.json"),
         (Join-Path $RepoRoot ".work\w13-aot\bundle-v7\assets\amd64\manifest.json"),
         (Join-Path $RepoRoot "assets\amd64\manifest.json")
@@ -98,7 +409,39 @@ function Find-TerminalSettings {
     throw "Windows Terminal settings.json not found under $env:LOCALAPPDATA."
 }
 
+function Set-JsonProperty {
+    param([psobject]$Obj, [string]$Name, $Value)
+    if ($Obj.PSObject.Properties.Match($Name).Count -gt 0) {
+        $Obj.$Name = $Value
+    } else {
+        $Obj | Add-Member -NotePropertyName $Name -NotePropertyValue $Value
+    }
+}
+
+# Validate all controlled F0.4 arguments upfront (applies to -InstallProfile, -PrintPlan, and live launch).
+$shareSpec = Resolve-ControlledShare -RwPath $ShareRw -RoPath $ShareRo
+$forwardSpec = Resolve-ControlledForwards -Specs $Forward -AllowNonLoopback ([bool]$AllowNonLoopbackForward) -IsOffline ([bool]$Offline)
+$detachKeyResolved = Resolve-DetachKeySpec -Spec $DetachKey
+$explicitEnvMap = Parse-ExplicitEnvPairs -Pairs $Env
+$passEnvList = Validate-PassEnvNames -Names $PassEnv
+$proxySpec = Resolve-ProxyConfiguration -ExplicitProxy $Proxy -FromHostProxy ([bool]$UseHostProxy) -ExplicitNoProxy $NoProxy -IsOffline ([bool]$Offline)
+
+if ($Workdir) {
+    if (-not $Workdir.StartsWith("/") -or $Workdir -match '[\r\n\x00]') {
+        throw "Invalid -Workdir '$Workdir'. Must be an absolute Linux path starting with '/'."
+    }
+}
+if ($Command -and $Command.IndexOf([char]0) -ge 0) {
+    throw "Invalid -Command: cannot contain NUL bytes."
+}
+
 if ($InstallProfile) {
+    foreach ($k in $explicitEnvMap.Keys) {
+        if ($k -match '(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)') {
+            throw "Refusing to persist secret-looking -Env '$k' into Windows Terminal settings.json. Pass -PassEnv $k instead so the value is read from your host environment at launch time."
+        }
+    }
+
     $cfgPath = Find-TerminalSettings -Explicit $SettingsPath
     $raw = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8
     $json = $raw | ConvertFrom-Json -Depth 32
@@ -112,8 +455,45 @@ if ($InstallProfile) {
     $pwshExe = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
     if (-not $pwshExe) { $pwshExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" }
     $scriptFull = (Resolve-Path -LiteralPath $PSCommandPath).Path
-    $argEnv = if ($EnvName -ne "chrix") { " -EnvName $EnvName" } else { "" }
-    $cmdLine = "`"$pwshExe`" -NoLogo -NoProfile -ExecutionPolicy Bypass -File `"$scriptFull`"$argEnv"
+
+    $cmdParts = @(
+        "`"$pwshExe`"", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$scriptFull`""
+    )
+    if ($EnvName -ne "chrix") { $cmdParts += @("-EnvName", $EnvName) }
+    if ($Runtime) { $cmdParts += @("-Runtime", (ConvertTo-Win32ArgQuoted $Runtime)) }
+    if ($Assets) { $cmdParts += @("-Assets", (ConvertTo-Win32ArgQuoted $Assets)) }
+    if ($Mode -ne "jit") { $cmdParts += @("-Mode", $Mode) }
+    if ($PSBoundParameters.ContainsKey("Cpus") -or $Cpus -ne 4) { $cmdParts += @("-Cpus", "$Cpus") }
+    if ($PSBoundParameters.ContainsKey("Ram") -or $Ram -ne 1024) { $cmdParts += @("-Ram", "$Ram") }
+    if ($DiskCache -ne "durable") { $cmdParts += @("-DiskCache", $DiskCache) }
+    if ($DiskSize) { $cmdParts += @("-DiskSize", $DiskSize) }
+    if ($detachKeyResolved -ne "none") { $cmdParts += @("-DetachKey", $detachKeyResolved) }
+    if ($shareSpec.Path) {
+        $shareFlag = if ($shareSpec.Write) { "-ShareRw" } else { "-ShareRo" }
+        $cmdParts += @($shareFlag, (ConvertTo-Win32ArgQuoted $shareSpec.Path))
+    }
+    if ($forwardSpec.Specs.Count -gt 0) {
+        $cmdParts += @("-Forward", (ConvertTo-Win32ArgQuoted ($forwardSpec.Specs -join ",")))
+    }
+    if ($AllowNonLoopbackForward) { $cmdParts += "-AllowNonLoopbackForward" }
+    if ($passEnvList.Count -gt 0) {
+        $cmdParts += @("-PassEnv", (ConvertTo-Win32ArgQuoted ($passEnvList -join ",")))
+    }
+    if ($explicitEnvMap.Count -gt 0) {
+        $envJoined = (@($explicitEnvMap.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" })) -join ";;"
+        $cmdParts += @("-Env", (ConvertTo-Win32ArgQuoted $envJoined))
+    }
+    if ($Proxy) { $cmdParts += @("-Proxy", (ConvertTo-Win32ArgQuoted $Proxy)) }
+    if ($UseHostProxy) { $cmdParts += "-UseHostProxy" }
+    if ($NoProxy) { $cmdParts += @("-NoProxy", (ConvertTo-Win32ArgQuoted $NoProxy)) }
+    if ($Workdir) { $cmdParts += @("-Workdir", (ConvertTo-Win32ArgQuoted $Workdir)) }
+    if ($Command) { $cmdParts += @("-Command", (ConvertTo-Win32ArgQuoted $Command)) }
+    if ($StayInShell) { $cmdParts += "-StayInShell" }
+    if ($Offline) { $cmdParts += "-Offline" }
+    if ($Systemd) { $cmdParts += "-Systemd" }
+    if ($KeepAlive) { $cmdParts += "-KeepAlive" }
+    if ($AdminOptIn) { $cmdParts += "-AdminOptIn" }
+    $cmdLine = $cmdParts -join " "
 
     $iconCandidates = @()
     if ($Icon) { $iconCandidates += $Icon }
@@ -132,32 +512,69 @@ if ($InstallProfile) {
         }
     }
 
-    $newEntry = [ordered]@{
-        guid              = $ProfileGuid
-        name              = $ProfileName
-        commandline       = $cmdLine
-        startingDirectory = $RepoRoot
-        hidden            = $false
-        cursorShape       = "bar"
-        font              = [ordered]@{
-            face = $FontFace
-            size = $FontSize
-        }
-    }
-    if ($iconResolved) {
-        $newEntry.icon = $iconResolved
-    }
-
     $list = @($json.profiles.list)
-    $updated = $false
+    $matchIndex = -1
     for ($i = 0; $i -lt $list.Count; $i++) {
-        if ($list[$i].guid -eq $ProfileGuid -or $list[$i].name -eq $ProfileName) {
-            $list[$i] = [pscustomobject]$newEntry
-            $updated = $true
+        if ($list[$i].guid -eq $ProfileGuid) {
+            $matchIndex = $i
             break
         }
     }
-    if (-not $updated) {
+    if ($matchIndex -lt 0 -and $ProfileGuid -eq $DefaultProfileGuid) {
+        for ($i = 0; $i -lt $list.Count; $i++) {
+            if ($list[$i].name -eq $ProfileName) {
+                $matchIndex = $i
+                break
+            }
+        }
+    }
+
+    $updated = ($matchIndex -ge 0)
+    $startDir = if ($shareSpec.Path) { $shareSpec.Path } else { $RepoRoot }
+
+    if ($updated) {
+        # Merge in place to preserve existing user customizations (tabColor, opacity, bellStyle, etc.).
+        $existing = $list[$matchIndex]
+        Set-JsonProperty -Obj $existing -Name "guid" -Value $ProfileGuid
+        Set-JsonProperty -Obj $existing -Name "name" -Value $ProfileName
+        Set-JsonProperty -Obj $existing -Name "commandline" -Value $cmdLine
+        if ($shareSpec.Path -or -not ($existing.PSObject.Properties.Match("startingDirectory").Count -gt 0)) {
+            Set-JsonProperty -Obj $existing -Name "startingDirectory" -Value $startDir
+        }
+        Set-JsonProperty -Obj $existing -Name "hidden" -Value $false
+        if ($iconResolved -and ($PSBoundParameters.ContainsKey("Icon") -or -not ($existing.PSObject.Properties.Match("icon").Count -gt 0))) {
+            Set-JsonProperty -Obj $existing -Name "icon" -Value $iconResolved
+        }
+        if (-not ($existing.PSObject.Properties.Match("cursorShape").Count -gt 0)) {
+            Set-JsonProperty -Obj $existing -Name "cursorShape" -Value "bar"
+        }
+        if ($PSBoundParameters.ContainsKey("FontFace") -or $PSBoundParameters.ContainsKey("FontSize") -or -not ($existing.PSObject.Properties.Match("font").Count -gt 0)) {
+            $fontObj = if ($existing.PSObject.Properties.Match("font").Count -gt 0 -and $existing.font) { $existing.font } else { [pscustomobject]@{} }
+            if ($PSBoundParameters.ContainsKey("FontFace") -or -not ($fontObj.PSObject.Properties.Match("face").Count -gt 0)) {
+                Set-JsonProperty -Obj $fontObj -Name "face" -Value $FontFace
+            }
+            if ($PSBoundParameters.ContainsKey("FontSize") -or -not ($fontObj.PSObject.Properties.Match("size").Count -gt 0)) {
+                Set-JsonProperty -Obj $fontObj -Name "size" -Value $FontSize
+            }
+            Set-JsonProperty -Obj $existing -Name "font" -Value $fontObj
+        }
+        $list[$matchIndex] = $existing
+    } else {
+        $newEntry = [ordered]@{
+            guid              = $ProfileGuid
+            name              = $ProfileName
+            commandline       = $cmdLine
+            startingDirectory = $startDir
+            hidden            = $false
+            cursorShape       = "bar"
+            font              = [ordered]@{
+                face = $FontFace
+                size = $FontSize
+            }
+        }
+        if ($iconResolved) {
+            $newEntry.icon = $iconResolved
+        }
         $list += [pscustomobject]$newEntry
     }
     $json.profiles.list = $list
@@ -185,25 +602,195 @@ $chrixExe = Join-Path $rtRoot "chrix.exe"
 $env:CHRIX_RUNTIME = Join-Path $rtRoot "worker"
 $env:CHRIX_ASSETS = Resolve-ChrixAssets -Explicit $Assets -RtRoot $rtRoot
 
+$hostInfo = (& $chrixExe host-info | ConvertFrom-Json)
+if ($LASTEXITCODE -ne 0) { throw "chrix host-info failed (exit $LASTEXITCODE)" }
+$useAdminOptIn = [bool]($AdminOptIn -or $hostInfo.IsElevated)
+
+if ($forwardSpec.HasPrivilegedPorts -and (-not $hostInfo.IsElevated -or -not $useAdminOptIn)) {
+    throw "Forwarding privileged host ports (<1024) requires an elevated Windows Terminal session with --admin-opt-in."
+}
+
 $envsRaw = & $chrixExe list
 if ($LASTEXITCODE -ne 0) { throw "chrix list failed (exit $LASTEXITCODE)" }
 $envs = @($envsRaw | ConvertFrom-Json)
 $target = $envs | Where-Object { $_.Name -eq $EnvName } | Select-Object -First 1
 
+$savedMeta = $null
+$envJsonPath = Join-Path $hostInfo.HomePath "$EnvName\environment.json"
+if ($target -and (Test-Path -LiteralPath $envJsonPath -PathType Leaf)) {
+    try {
+        $savedMeta = Get-Content -LiteralPath $envJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    } catch { $savedMeta = $null }
+}
+
+$shareBound = $PSBoundParameters.ContainsKey("ShareRw") -or $PSBoundParameters.ContainsKey("ShareRo")
+$forwardBound = $PSBoundParameters.ContainsKey("Forward")
+$offlineBound = $PSBoundParameters.ContainsKey("Offline")
+
+$effectiveShare = if ($shareBound) { $shareSpec.Path } elseif ($savedMeta) { $savedMeta.Share } else { $null }
+$effectiveShareWrite = if ($shareBound) { $shareSpec.Write } elseif ($savedMeta) { [bool]$savedMeta.ShareWrite } else { $false }
+$effectiveOffline = if ($offlineBound) { [bool]$Offline } elseif ($savedMeta) { -not [bool]$savedMeta.Network } else { [bool]$Offline }
+$effectiveForwards = if ($forwardBound) {
+    @($forwardSpec.Specs)
+} elseif ($effectiveOffline) {
+    @()
+} elseif ($savedMeta -and $savedMeta.Forwards) {
+    @($savedMeta.Forwards)
+} else {
+    @()
+}
+
+if ($effectiveOffline -and ($Proxy -or $UseHostProxy)) {
+    throw "Environment '$EnvName' is offline; cannot configure -Proxy/-UseHostProxy."
+}
+if (-not $shareBound -and $effectiveShare) {
+    $shareSpec = [pscustomobject]@{
+        Path      = $effectiveShare
+        Write     = $effectiveShareWrite
+        GuestPath = (Get-GuestMountPathForHostShare -HostSharePath $effectiveShare)
+    }
+}
+
+$startArgsPreview = @("start", $EnvName, $Mode, "--cpus", "$Cpus", "--ram", "$Ram", "--disk-cache", $DiskCache)
+if ($Systemd) { $startArgsPreview += @("--init", "systemd") }
+if ($useAdminOptIn) { $startArgsPreview += "--admin-opt-in" }
+if ($hostInfo.HasLargePagePrivilege) { $startArgsPreview += "--large-pages" }
+if ($hostInfo.HasIncreaseBasePriorityPrivilege -or $hostInfo.IsElevated) { $startArgsPreview += @("--priority", "above-normal") }
+if (-not $effectiveOffline) { $startArgsPreview += "--net-fast" }
+
+$shellArgs = @("shell", $EnvName)
+if ($detachKeyResolved -ne "none") {
+    $shellArgs += @("--detach-key", $detachKeyResolved)
+}
+
+$effectiveWorkdir = if ($Workdir) {
+    $Workdir
+} elseif ($shareBound -and $shareSpec.GuestPath) {
+    $shareSpec.GuestPath
+} else {
+    ""
+}
+
+# Build the session environment map (explicit allowlist + proxy + non-secret terminal/workspace metadata).
+# Linux env var names are case-sensitive (e.g. HTTP_PROXY and http_proxy are distinct).
+$sessionEnv = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+if (-not [string]::IsNullOrWhiteSpace($env:WT_SESSION)) {
+    $sessionEnv["WT_SESSION"] = $env:WT_SESSION
+    $sessionEnv["TERM_PROGRAM"] = if (-not [string]::IsNullOrWhiteSpace($env:TERM_PROGRAM)) { $env:TERM_PROGRAM } else { "Windows_Terminal" }
+}
+if ($shareSpec.GuestPath) {
+    $sessionEnv["CHRIX_WORKSPACE"] = $shareSpec.GuestPath
+    $sessionEnv["CHRIX_SHARE_MODE"] = if ($effectiveShareWrite) { "rw" } else { "ro" }
+}
+if ($proxySpec.GuestProxy) {
+    $sessionEnv["HTTP_PROXY"] = $proxySpec.GuestProxy
+    $sessionEnv["HTTPS_PROXY"] = $proxySpec.GuestProxy
+    $sessionEnv["http_proxy"] = $proxySpec.GuestProxy
+    $sessionEnv["https_proxy"] = $proxySpec.GuestProxy
+    $sessionEnv["ALL_PROXY"] = $proxySpec.GuestProxy
+    $sessionEnv["all_proxy"] = $proxySpec.GuestProxy
+}
+if ($proxySpec.NoProxy) {
+    $sessionEnv["NO_PROXY"] = $proxySpec.NoProxy
+    $sessionEnv["no_proxy"] = $proxySpec.NoProxy
+}
+foreach ($name in $passEnvList) {
+    $val = [Environment]::GetEnvironmentVariable($name)
+    if (-not [string]::IsNullOrEmpty($val)) {
+        $sessionEnv[$name] = $val
+    }
+}
+foreach ($kv in $explicitEnvMap.GetEnumerator()) {
+    $sessionEnv[$kv.Key] = $kv.Value
+}
+
+if ($PrintPlan) {
+    [pscustomobject]@{
+        envName          = $EnvName
+        exists           = [bool]$target
+        state            = if ($target) { $target.state } else { "absent" }
+        home             = $hostInfo.HomePath
+        runtime          = $rtRoot
+        assets           = $env:CHRIX_ASSETS
+        isElevated       = [bool]$hostInfo.IsElevated
+        adminOptIn       = $useAdminOptIn
+        cpus             = $Cpus
+        ramMiB           = $Ram
+        mode             = $Mode
+        diskCache        = $DiskCache
+        diskSize         = $DiskSize
+        detachKey        = $detachKeyResolved
+        offline          = $effectiveOffline
+        share            = $effectiveShare
+        shareWrite       = $effectiveShareWrite
+        guestWorkspace   = $shareSpec.GuestPath
+        forwards         = @($effectiveForwards)
+        proxy            = (Get-RedactedUrlForDisplay -Url $proxySpec.GuestProxy)
+        noProxy          = $proxySpec.NoProxy
+        workdir          = $effectiveWorkdir
+        command          = $Command
+        sessionEnvKeys   = @($sessionEnv.Keys)
+        startArgs        = $startArgsPreview
+        shellArgs        = $shellArgs
+    } | ConvertTo-Json -Depth 5
+    exit 0
+}
+
 if (-not $target) {
     Write-Host "[chrix] creating amd64 Ubuntu environment '$EnvName'..." -ForegroundColor Cyan
     $cArgs = @("create", $EnvName, "trusted", "--arch", "amd64", "--cpus", "$Cpus", "--ram", "$Ram")
-    if ($Offline) { $cArgs += "--offline" }
-    if ($ShareRw) { $cArgs += @("--share-rw", $ShareRw) }
-    elseif ($ShareRo) { $cArgs += @("--share-ro", $ShareRo) }
+    if ($effectiveOffline) { $cArgs += "--offline" }
+    if ($effectiveShare) {
+        $cArgs += if ($effectiveShareWrite) { @("--share-rw", $effectiveShare) } else { @("--share-ro", $effectiveShare) }
+    }
+    foreach ($fw in $effectiveForwards) { $cArgs += @("--forward", $fw) }
+    if ($DiskSize) { $cArgs += @("--disk-size", $DiskSize) }
     & $chrixExe @cArgs | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "chrix create '$EnvName' failed (exit $LASTEXITCODE)" }
+    if ($DiskSize) {
+        Write-Host "[chrix] expanding ext4 overlay to $DiskSize..." -ForegroundColor DarkGray
+        $gArgs = @("storage", "grow", $EnvName, "--finish")
+        if ($useAdminOptIn) { $gArgs += "--admin-opt-in" }
+        & $chrixExe @gArgs | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "chrix storage grow '$EnvName' --finish failed (exit $LASTEXITCODE)" }
+    }
     $state = "stopped"
 } else {
     $state = $target.state
+    $grantsChanged = $false
+    if ($savedMeta) {
+        $savedShare = if ($savedMeta.Share) { [System.IO.Path]::GetFullPath($savedMeta.Share) } else { $null }
+        $wantShare = if ($effectiveShare) { [System.IO.Path]::GetFullPath($effectiveShare) } else { $null }
+        $savedForwardsStr = (@($savedMeta.Forwards) -join ",")
+        $wantForwardsStr = (@($effectiveForwards) -join ",")
+        if ($savedShare -ne $wantShare -or
+            ([bool]$savedMeta.ShareWrite) -ne $effectiveShareWrite -or
+            (-not [bool]$savedMeta.Network) -ne $effectiveOffline -or
+            $savedForwardsStr -ne $wantForwardsStr -or
+            ($PSBoundParameters.ContainsKey("Cpus") -and [int]$savedMeta.DefaultCpus -ne $Cpus) -or
+            ($PSBoundParameters.ContainsKey("Ram") -and [int]$savedMeta.DefaultRam -ne $Ram)) {
+            $grantsChanged = $true
+        }
+    } elseif ($shareBound -or $forwardBound -or $offlineBound) {
+        $grantsChanged = $true
+    }
+
+    if ($grantsChanged) {
+        if ($state -eq "stopped") {
+            $cfgArgs = @("configure", $EnvName, "trusted", "--cpus", "$Cpus", "--ram", "$Ram")
+            if ($effectiveOffline) { $cfgArgs += "--offline" }
+            if ($effectiveShare) {
+                $cfgArgs += if ($effectiveShareWrite) { @("--share-rw", $effectiveShare) } else { @("--share-ro", $effectiveShare) }
+            }
+            foreach ($fw in $effectiveForwards) { $cfgArgs += @("--forward", $fw) }
+            & $chrixExe @cfgArgs | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "chrix configure '$EnvName' failed (exit $LASTEXITCODE)" }
+        } else {
+            Write-Warning "[chrix] environment '$EnvName' is already running; share/forward/offline changes require stopping it first (`chrix stop $EnvName`)."
+        }
+    }
 }
 
-$hostInfo = (& $chrixExe host-info | ConvertFrom-Json)
 $weStarted = $false
 $vmProc = $null
 $errLog = $null
@@ -223,15 +810,9 @@ if ($state -eq "stopped") {
     $outLog = Join-Path $logDir "vm-$EnvName-$tag.out.log"
     $errLog = Join-Path $logDir "vm-$EnvName-$tag.err.log"
 
-    $sArgs = @("start", $EnvName, $Mode, "--cpus", "$Cpus", "--ram", "$Ram")
-    if ($Systemd) { $sArgs += @("--init", "systemd") }
-    if ($AdminOptIn -or $hostInfo.IsElevated) { $sArgs += "--admin-opt-in" }
-    if ($hostInfo.HasLargePagePrivilege) { $sArgs += "--large-pages" }
-    if ($hostInfo.HasIncreaseBasePriorityPrivilege -or $hostInfo.IsElevated) { $sArgs += @("--priority", "above-normal") }
-    if (-not $Offline) { $sArgs += "--net-fast" }
-
-    Write-Host "[chrix] booting '$EnvName' ($Mode, ${Cpus}c, ${Ram}MiB)..." -ForegroundColor DarkGray
-    $vmProc = Start-Process -FilePath $chrixExe -ArgumentList $sArgs `
+    $netLabel = if ($effectiveOffline) { "offline" } else { "net-fast" }
+    Write-Host "[chrix] booting '$EnvName' ($Mode, ${Cpus}c, ${Ram}MiB, $netLabel, disk-cache=$DiskCache)..." -ForegroundColor DarkGray
+    $vmProc = Start-Process -FilePath $chrixExe -ArgumentList $startArgsPreview `
         -RedirectStandardInput $nulIn `
         -RedirectStandardOutput $outLog `
         -RedirectStandardError $errLog `
@@ -239,7 +820,7 @@ if ($state -eq "stopped") {
     $weStarted = $true
 
     $ready = $false
-    $deadline = [DateTime]::UtcNow.AddSeconds(25)
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
     while ([DateTime]::UtcNow -lt $deadline) {
         if ($vmProc.HasExited) { break }
         & $chrixExe exec $EnvName "true" --timeout 3 *> $null
@@ -247,25 +828,104 @@ if ($state -eq "stopped") {
         Start-Sleep -Milliseconds 120
     }
     if (-not $ready) {
+        if (-not $vmProc.HasExited) {
+            try { $vmProc.Kill($true) } catch { }
+        }
         Write-Host "[chrix] VM failed to become ready (exit=$($vmProc.ExitCode)). Tail of $($errLog):" -ForegroundColor Red
         if ($errLog -and (Test-Path -LiteralPath $errLog)) {
             Get-Content -LiteralPath $errLog -Tail 25
         }
-        Read-Host "Press Enter to close"
+        if (-not $NoPauseOnError -and -not [Console]::IsInputRedirected) {
+            Read-Host "Press Enter to close"
+        }
         exit 1
+    }
+}
+
+if ($proxySpec.GuestProxy) {
+    Write-Host "[chrix] proxy -> $(Get-RedactedUrlForDisplay -Url $proxySpec.GuestProxy) (NO_PROXY=$($proxySpec.NoProxy))" -ForegroundColor DarkGray
+} elseif ($UseHostProxy) {
+    Write-Host "[chrix] -UseHostProxy: no host proxy configured; leaving guest proxy unset." -ForegroundColor DarkGray
+}
+
+# Stage RAM-only session bootstrap in /run/chrix-session/next.sh via existing `chrix put` + `chrix exec`.
+# Never passes secret values on Windows or Linux command lines, never writes them to overlay.ext4,
+# and unlinks next.sh on the very first line when bash -i sources it.
+$sessionScriptId = [Guid]::NewGuid().ToString("N")
+$stagedGuestPath = "/run/chrix-session/s-$sessionScriptId.sh"
+$stagedSession = $false
+
+$lines = New-Object System.Collections.Generic.List[string]
+$lines.Add("rm -f /run/chrix-session/next.sh")
+$lines.Add('if [ -x /opt/dotnet/dotnet ]; then')
+$lines.Add('    export DOTNET_ROOT=/opt/dotnet')
+$lines.Add('    case ":$PATH:" in *":/opt/dotnet:"*) ;; *) export PATH="/opt/dotnet:$PATH" ;; esac')
+$lines.Add('fi')
+$lines.Add('if [ -d "$HOME/.local/bin" ]; then')
+$lines.Add('    case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac')
+$lines.Add('fi')
+foreach ($kv in $sessionEnv.GetEnumerator()) {
+    $lines.Add("export $($kv.Key)=$(ConvertTo-PosixSingleQuoted -Value $kv.Value)")
+}
+if ($effectiveWorkdir) {
+    $wdQuoted = ConvertTo-PosixSingleQuoted -Value $effectiveWorkdir
+    $lines.Add("if [ -d $wdQuoted ]; then cd $wdQuoted; else printf '[chrix] warning: workdir %s not found\n' $wdQuoted >&2; fi")
+}
+if ($Command) {
+    $cmdQuoted = ConvertTo-PosixSingleQuoted -Value $Command
+    if ($StayInShell) {
+        $lines.Add("eval $cmdQuoted")
+    } else {
+        $lines.Add("eval $cmdQuoted; __chrix_rc=`$?; exit `$__chrix_rc")
+    }
+}
+$scriptPayload = ($lines -join "`n") + "`n"
+
+$prepCmd = @'
+if id -u mio >/dev/null 2>&1; then
+  mkdir -p /run/chrix-session && chmod 0700 /run/chrix-session && chown mio:mio /run/chrix-session
+  touch /home/mio/.bashrc && chown mio:mio /home/mio/.bashrc
+  grep -qF '# >>> chrix-terminal-session >>>' /home/mio/.bashrc || cat <<'CHRIX_EOF' >> /home/mio/.bashrc
+# >>> chrix-terminal-session >>>
+if [ -f /run/chrix-session/next.sh ] && [ -O /run/chrix-session/next.sh ]; then
+    . /run/chrix-session/next.sh
+fi
+# <<< chrix-terminal-session <<<
+CHRIX_EOF
+fi
+'@
+& $chrixExe exec $EnvName $prepCmd --timeout 10 *> $null
+if ($LASTEXITCODE -eq 0) {
+    $tmpLocal = Join-Path ([System.IO.Path]::GetTempPath()) "chrix-sess-$sessionScriptId.sh"
+    try {
+        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+        [System.IO.File]::WriteAllText($tmpLocal, $scriptPayload, $utf8NoBom)
+        & $chrixExe put $EnvName $tmpLocal $stagedGuestPath *> $null
+        if ($LASTEXITCODE -eq 0) {
+            & $chrixExe exec $EnvName "chown mio:mio $stagedGuestPath && chmod 0600 $stagedGuestPath && mv -f $stagedGuestPath /run/chrix-session/next.sh" --timeout 10 *> $null
+            if ($LASTEXITCODE -eq 0) { $stagedSession = $true }
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tmpLocal) { Remove-Item -LiteralPath $tmpLocal -Force -ErrorAction SilentlyContinue }
     }
 }
 
 $shellExit = 0
 try {
-    $host.UI.RawUI.WindowTitle = "Chrix · $EnvName"
-    & $chrixExe shell $EnvName
+    try { $host.UI.RawUI.WindowTitle = "Chrix · $EnvName" } catch { }
+    & $chrixExe @shellArgs
     $shellExit = $LASTEXITCODE
 }
 finally {
+    if ($stagedSession -and (-not $weStarted -or $KeepAlive)) {
+        & $chrixExe exec $EnvName "rm -f $stagedGuestPath /run/chrix-session/next.sh" --timeout 3 *> $null
+    }
     if ($weStarted -and -not $KeepAlive -and $vmProc -and -not $vmProc.HasExited) {
         $otherShells = @(Get-CimInstance Win32_Process -Filter "Name='chrix.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -match "\bshell\s+$([regex]::Escape($EnvName))\b" })
+            Where-Object {
+                $_.CommandLine -match "\bshell\s+$([regex]::Escape($EnvName))\b" -and
+                (-not $_.ExecutablePath -or $_.ExecutablePath.Equals($chrixExe, [System.StringComparison]::OrdinalIgnoreCase))
+            })
         if ($otherShells.Count -eq 0) {
             & $chrixExe stop $EnvName *> $null
             $vmProc.WaitForExit(10000) | Out-Null

@@ -568,8 +568,12 @@ internal sealed class NinePShare:IDisposable
                     inf=pin!.Info;isLink=pin.IsSymlink;dir=pin.IsDir;symTarget=pin.SymTarget;key=PinKey(pin);
                 }
                 ulong size=isLink?(ulong)utf.GetByteCount(symTarget!):dir?0UL:(((ulong)inf.High<<32)|inf.Low);
-                uint mode=isLink?0xA1FFu:(uint)((dir?0x4000:0x8000)|(dir?0x1ed:writable?0x1a4:0x124));
-                w.Write(0x7ffUL);Qid(w,dir,key);w.Write(mode);w.Write(0u);w.Write(0u);w.Write(1UL);w.Write(0UL);w.Write(size);w.Write(4096UL);w.Write((size+511)/512);
+                uint mode=isLink?0xA1FFu:(uint)((dir?0x4000:0x8000)|(dir?(writable?0x1ed:0x16d):writable?0x1a4:0x124));
+                // Interactive `chrix shell` runs as default user `mio` (1000:1000). Reporting 1000:1000 lets
+                // `mio` read/write `--share-rw` workspaces and run `git` without dubious-ownership errors,
+                // while root keeps CAP_DAC_OVERRIDE and `--share-ro` stays strictly read-only (0555/0444 + EROFS).
+                const uint shareUid=1000u,shareGid=1000u;
+                w.Write(0x7ffUL);Qid(w,dir,key);w.Write(mode);w.Write(shareUid);w.Write(shareGid);w.Write(1UL);w.Write(0UL);w.Write(size);w.Write(4096UL);w.Write((size+511)/512);
                 ulong at=FileTimeToUnixSec(inf.Accessed),mt=FileTimeToUnixSec(inf.Written),ct=FileTimeToUnixSec(inf.Created);
                 w.Write(at);w.Write(0UL);w.Write(mt);w.Write(0UL);w.Write(mt);w.Write(0UL);w.Write(ct);w.Write(0UL);w.Write(0UL);w.Write(0UL);return null;});}
             case 26:{uint fid=r.ReadUInt32(),valid=r.ReadUInt32();r.ReadUInt32();r.ReadUInt32();r.ReadUInt32(); // mode, uid, gid

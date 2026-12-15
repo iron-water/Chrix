@@ -89,7 +89,7 @@ internal static class Storage
 
     // Extends the sparse backing file only. The ext4 superblock keeps its old size until the guest
     // runs e2fsck + resize2fs, so an interrupted grow is inert rather than a corrupt disk.
-    internal static object Grow(string name, string size, bool finish)
+    internal static object Grow(string name, string size, bool finish, bool adminOptIn = false)
     {
         long? target = size.Length == 0 ? PendingTarget(name) : ParseSize(size);
         if (target == null) throw new ArgumentException("--size SIZE is required when no resize is pending");
@@ -103,7 +103,7 @@ internal static class Storage
             SetLength(disk, target.Value);
             Write(name, new StorageRecord(RecordVersion, name, target.Value, DateTime.UtcNow.ToString("O"), true));
         }
-        object? finishResult = finish ? FinishPending(name, x, target.Value) : null;
+        object? finishResult = finish ? FinishPending(name, x, target.Value, adminOptIn) : null;
         return new
         {
             environment = name,
@@ -196,7 +196,7 @@ internal static class Storage
      * off immediately. After exit, the host independently verifies the updated ext4 superblock directly
      * in `overlay.ext4` before clearing `storage.json`.
      */
-    internal static object FinishPending(string name, Instance instance, long target)
+    internal static object FinishPending(string name, Instance instance, long target, bool adminOptIn = false)
     {
         var exe = Environment.ProcessPath ?? throw new IOException("missing executable path");
         var psi = new ProcessStartInfo(exe)
@@ -209,6 +209,7 @@ internal static class Storage
             WorkingDirectory = AppContext.BaseDirectory,
         };
         foreach (string argument in new[] { "start", name, "jit", "--resize-storage", "--ram", "256" }) psi.ArgumentList.Add(argument);
+        if (adminOptIn) psi.ArgumentList.Add("--admin-opt-in");
         psi.Environment["CHRIX_HOME"] = Workspace.Home;
         using var child = Process.Start(psi) ?? throw new IOException("failed to start the pre-mount resize guest");
         child.StandardInput.Close();
