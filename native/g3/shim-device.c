@@ -16,12 +16,60 @@ static HANDLE sec_start_ev[CHRIX_MAX_CPUS];
 static void * volatile sec_idle[CHRIX_MAX_CPUS];
 static void * volatile sec_entry[CHRIX_MAX_CPUS];
 static volatile unsigned int * volatile wait_addrs[CHRIX_MAX_CPUS];
+static volatile unsigned int * volatile idle_irq_addrs[CHRIX_MAX_CPUS];
+static HANDLE vcpu_wake_ev[CHRIX_MAX_CPUS];
+static HANDLE g_net_wake_ev=NULL;
+static volatile LONG g_net_wake_seq=0;
+static __declspec(thread) HANDLE tls_hr_timer=NULL;
+static __declspec(thread) int tls_hr_timer_init=0;
+#ifndef CREATE_WAITABLE_TIMER_MANUAL_RESET
+#define CREATE_WAITABLE_TIMER_MANUAL_RESET 0x00000001
+#endif
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
 static volatile LONG g_halted;
 static volatile LONG g_halt_code;
 static SRWLOCK console_lock=SRWLOCK_INIT;
 static HANDLE g_ram_section=NULL;
 static int g_large_pages_active=0;
 static size_t g_large_page_bytes=0;
+
+__declspec(dllexport) int g3_set_net_wake(void *ev_handle){
+    if(!ev_handle||ev_handle==INVALID_HANDLE_VALUE)return 0;
+    DWORD flags=0;
+    if(!GetHandleInformation((HANDLE)ev_handle,&flags))return 0;
+    g_net_wake_ev=(HANDLE)ev_handle;
+    return 1;
+}
+__declspec(dllexport) uint32_t g3_net_wake_seq(void){
+    return (uint32_t)InterlockedCompareExchange(&g_net_wake_seq,0,0);
+}
+__declspec(dllexport) uint32_t g3_net_wake_poll(void){
+    HANDLE ev=g_net_wake_ev;
+    if(ev&&WaitForSingleObject(ev,0)==WAIT_OBJECT_0){
+        InterlockedIncrement(&g_net_wake_seq);
+    }
+    return (uint32_t)InterlockedCompareExchange(&g_net_wake_seq,0,0);
+}
+static HANDLE chrix_get_vcpu_ev(unsigned cid){
+    if(cid>=CHRIX_MAX_CPUS)return NULL;
+    HANDLE ev=vcpu_wake_ev[cid];
+    if(ev)return ev;
+    HANDLE created=CreateEventW(NULL,FALSE,FALSE,NULL);
+    if(!created)return NULL;
+    HANDLE prev=(HANDLE)InterlockedCompareExchangePointer((PVOID*)&vcpu_wake_ev[cid],created,NULL);
+    if(prev){CloseHandle(created);return prev;}
+    return created;
+}
+static HANDLE chrix_get_hr_timer(void){
+    if(!tls_hr_timer_init){
+        tls_hr_timer_init=1;
+        tls_hr_timer=CreateWaitableTimerExW(NULL,NULL,CREATE_WAITABLE_TIMER_MANUAL_RESET|CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,SYNCHRONIZE|TIMER_MODIFY_STATE);
+        if(!tls_hr_timer)tls_hr_timer=CreateWaitableTimerW(NULL,TRUE,NULL);
+    }
+    return tls_hr_timer;
+}
 
 __declspec(dllexport) int g3_set_ram_section(void *section_handle){
     if(!section_handle||section_handle==INVALID_HANDLE_VALUE)return 0;
@@ -137,6 +185,8 @@ static void host_halt_smp(int code){
         if(i>0&&sec_start_ev[i])SetEvent(sec_start_ev[i]);
         volatile unsigned int *wa=wait_addrs[i];
         if(wa)WakeByAddressAll((PVOID)wa);
+        HANDLE we=vcpu_wake_ev[i];
+        if(we)SetEvent(we);
     }
     reason=(int)g_halt_code;
     SwitchToFiber(caller);
@@ -170,10 +220,92 @@ static void chrix_ws_dump(void){
     }
     fflush(stderr);
 }
+/* Event-driven high-resolution wait on a vCPU's irq_word: pairs with host_atomic_notify() via
+ * Dekker barriers (zero lost wakeups) and wakes vCPU 0 immediately on Broker RX doorbell events
+ * without global timeBeginPeriod(1) or extra Worker threads. Returns 0 on wakeup/mismatch, 1 on timeout. */
+static int chrix_wait_irq_word(volatile unsigned int *addr,unsigned int expected,long long timeout_ns,int allow_net_wake){
+    if(*addr!=expected)return 0;
+    if(timeout_ns==0)return 1;
+    unsigned cid=vcpu_tls.cpu_id;
+    HANDLE ev=chrix_get_vcpu_ev(cid);
+    if(!ev){
+        DWORD ms=INFINITE;
+        if(timeout_ns>0){
+            unsigned long long u=(unsigned long long)timeout_ns;
+            unsigned long long m=(u+999999ULL)/1000000ULL;
+            ms=(m>0x7fffffffULL)?0x7fffffffUL:(DWORD)(m==0?1ULL:m);
+        }
+        return WaitOnAddress((volatile VOID*)addr,&expected,4,ms)?0:1;
+    }
+    idle_irq_addrs[cid]=addr;
+    MemoryBarrier();
+    if(*addr!=expected||InterlockedCompareExchange(&g_halted,0,0)){
+        idle_irq_addrs[cid]=NULL;
+        return 0;
+    }
+    HANDLE hs[3];
+    DWORD nh=0;
+    int timer_idx=-1,net_idx=-1;
+    DWORD fallback_ms=INFINITE;
+    hs[nh++]=ev;
+    if(timeout_ns>0){
+        HANDLE tm=chrix_get_hr_timer();
+        if(tm){
+            LARGE_INTEGER due;
+            long long t100=timeout_ns/100LL;
+            if(t100<1LL)t100=1LL;
+            due.QuadPart=-t100;
+            if(SetWaitableTimer(tm,&due,0,NULL,NULL,FALSE)){
+                timer_idx=(int)nh;
+                hs[nh++]=tm;
+            }
+        }
+        if(timer_idx<0){
+            unsigned long long u=(unsigned long long)timeout_ns;
+            unsigned long long m=(u+999999ULL)/1000000ULL;
+            fallback_ms=(m>0x7fffffffULL)?0x7fffffffUL:(DWORD)(m==0?1ULL:m);
+        }
+    }
+    HANDLE net_ev=(allow_net_wake&&cid==0U)?g_net_wake_ev:NULL;
+    if(net_ev){
+        net_idx=(int)nh;
+        hs[nh++]=net_ev;
+    }
+    DWORD wr=WaitForMultipleObjects(nh,hs,FALSE,timer_idx>=0?INFINITE:fallback_ms);
+    idle_irq_addrs[cid]=NULL;
+    if(timer_idx>=0&&wr!=WAIT_OBJECT_0+(DWORD)timer_idx){
+        CancelWaitableTimer(hs[timer_idx]);
+    }
+    if(wr==WAIT_FAILED){
+        if(net_idx>=0)g_net_wake_ev=NULL;
+        DWORD ms=INFINITE;
+        if(timeout_ns>0){
+            unsigned long long u=(unsigned long long)timeout_ns;
+            unsigned long long m=(u+999999ULL)/1000000ULL;
+            ms=(m>0x7fffffffULL)?0x7fffffffUL:(DWORD)(m==0?1ULL:m);
+        }
+        return WaitOnAddress((volatile VOID*)addr,&expected,4,ms)?0:1;
+    }
+    if(net_idx>=0&&wr==WAIT_OBJECT_0+(DWORD)net_idx){
+        InterlockedIncrement(&g_net_wake_seq);
+        return 0;
+    }
+    if(wr==WAIT_TIMEOUT||(timer_idx>=0&&wr==WAIT_OBJECT_0+(DWORD)timer_idx))return 1;
+    return 0;
+}
 static int host_atomic_wait32(volatile unsigned int *addr,unsigned int expected,long long timeout_ns){
     if(InterlockedCompareExchange(&g_halted,0,0)){
         if(vcpu_tls.cpu_id!=0)host_halt_smp((int)g_halt_code);
         return 0;
+    }
+    unsigned cid=vcpu_tls.cpu_id;
+    if(addr==vcpu_tls.irq_word&&cid<CHRIX_MAX_CPUS){
+        uint64_t w0=g_ws_on?ws_now():0;
+        if(g_ws_on&&*addr!=expected)ws_aw_fast[cid]++;
+        int rc=chrix_wait_irq_word(addr,expected,timeout_ns,cid==0U);
+        if(g_ws_on){uint64_t dt=ws_now()-w0;ws_aw_n[cid]++;ws_aw_t[cid]+=dt;ws_note_addr(cid,(uintptr_t)addr,dt);}
+        if(InterlockedCompareExchange(&g_halted,0,0)&&cid!=0)host_halt_smp((int)g_halt_code);
+        return rc;
     }
     DWORD ms=INFINITE;
     if(timeout_ns==0)ms=0;
@@ -182,7 +314,6 @@ static int host_atomic_wait32(volatile unsigned int *addr,unsigned int expected,
         unsigned long long m=(u+999999ULL)/1000000ULL;
         ms=(m>0x7fffffffULL)?0x7fffffffUL:(DWORD)(m==0?1ULL:m);
     }
-    unsigned cid=vcpu_tls.cpu_id;
     if(cid<CHRIX_MAX_CPUS)wait_addrs[cid]=addr;
     uint64_t w0=g_ws_on?ws_now():0;
     if(g_ws_on&&cid<CHRIX_MAX_CPUS&&*addr!=expected)ws_aw_fast[cid]++;
@@ -193,26 +324,42 @@ static int host_atomic_wait32(volatile unsigned int *addr,unsigned int expected,
     return ok?0:1;
 }
 static unsigned int host_atomic_notify(volatile unsigned int *addr,unsigned int count){
+    MemoryBarrier();
     if(count==1U)WakeByAddressSingle((PVOID)addr);
     else WakeByAddressAll((PVOID)addr);
+    for(unsigned i=0;i<CHRIX_MAX_CPUS;i++){
+        if(idle_irq_addrs[i]==addr){
+            HANDLE ev=vcpu_wake_ev[i];
+            if(ev)SetEvent(ev);
+            if(count==1U)break;
+        }
+    }
     return count;
 }
 static void host_idle_smp(long long ns){
     if(InterlockedCompareExchange(&g_halted,0,0)){host_halt_smp((int)g_halt_code);return;}
     if(vcpu_tls.irq_word&&ns!=0){
-        uint32_t zero=0;
-        DWORD ms=(ns<0)?5:(DWORD)(ns>=5000000?5:(ns+999999)/1000000);
-        if(ms==0)ms=1;
+        long long wait_ns=(ns<0||ns>5000000LL)?5000000LL:ns;
+        if(wait_ns<100000LL)wait_ns=100000LL;
         unsigned cid=vcpu_tls.cpu_id;
-        if(cid<CHRIX_MAX_CPUS)wait_addrs[cid]=vcpu_tls.irq_word;
         uint64_t w0=g_ws_on?ws_now():0;
-        WaitOnAddress((volatile VOID*)vcpu_tls.irq_word,&zero,4,ms);
+        (void)chrix_wait_irq_word(vcpu_tls.irq_word,0U,wait_ns,cid==0U);
         if(g_ws_on&&cid<CHRIX_MAX_CPUS){ws_idle_n[cid]++;ws_idle_t[cid]+=ws_now()-w0;}
-        if(cid<CHRIX_MAX_CPUS)wait_addrs[cid]=NULL;
         if(InterlockedCompareExchange(&g_halted,0,0))host_halt_smp((int)g_halt_code);
         return;
     }
-    Sleep(ns<0?5:ns==0?0:(DWORD)(ns>=5000000?5:(ns+999999)/1000000));
+    if(ns==0){Sleep(0);return;}
+    HANDLE tm=chrix_get_hr_timer();
+    if(tm){
+        long long wait_ns=(ns<0||ns>5000000LL)?5000000LL:ns;
+        if(wait_ns<100000LL)wait_ns=100000LL;
+        LARGE_INTEGER due;due.QuadPart=-(wait_ns/100LL);
+        if(SetWaitableTimer(tm,&due,0,NULL,NULL,FALSE)){
+            WaitForSingleObject(tm,INFINITE);
+            return;
+        }
+    }
+    Sleep(ns<0?5:(DWORD)(ns>=5000000?5:(ns+999999)/1000000));
 }
 static void host_write_smp(const void *p,unsigned n){
     AcquireSRWLockExclusive(&console_lock);

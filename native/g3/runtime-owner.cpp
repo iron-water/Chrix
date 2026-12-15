@@ -298,6 +298,8 @@ extern "C" __declspec(dllexport) int chrix_runtime_owner_ex2(const wchar_t *runt
             BOOL member=FALSE;check(end&&*end=='\n'&&parent.v&&IsProcessInJob(parent.v,job.v,&member)&&member,"broker not in owner job");
             printf("%ls\n",id_text(state.id).c_str());fflush(stdout);
             if(wants_retirement(parent.v)){
+                auto rdeadline=GetTickCount64()+500;
+                while(WaitForSingleObject(parent.v,0)==WAIT_TIMEOUT&&active_count(job.v)>1&&GetTickCount64()<rdeadline)Sleep(5);
                 check(WaitForSingleObject(parent.v,0)==WAIT_TIMEOUT&&active_count(job.v)==1,"broker still owns live children");
                 cleaned=state.retire();reply(cleaned?"retired":"refused");}
         }catch(const std::exception &e){fprintf(stderr,"[owner] %s\n",e.what());reply("refused");}

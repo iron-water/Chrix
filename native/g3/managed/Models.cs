@@ -227,10 +227,11 @@ internal sealed class DeviceBus(Virtio?[] devs)
         }
         var snap=Volatile.Read(ref rings);
         for(int i=0;i<devs.Length;i++)if(devs[i] is {} d){
-            if(Monitor.TryEnter(d.Gate)){
-                try{d.Pump(mem,snap);}catch(InvalidDataException ex){Console.Error.WriteLine($"[virtio] reject queue {i}: {ex.Message}");d.Fail();}
-                finally{Monitor.Exit(d.Gate);}
-            }
+            bool mustEnter=d is EthernetDevice eth&&eth.HasPendingWake;
+            if(mustEnter)Monitor.Enter(d.Gate);
+            else if(!Monitor.TryEnter(d.Gate)){if(Volatile.Read(ref d.Irq)!=0)irq|=1u<<(16+i);continue;}
+            try{d.Pump(mem,snap);}catch(InvalidDataException ex){Console.Error.WriteLine($"[virtio] reject queue {i}: {ex.Message}");d.Fail();}
+            finally{Monitor.Exit(d.Gate);}
             if(Volatile.Read(ref d.Irq)!=0)irq|=1u<<(16+i);
         }
         return(result,irq);

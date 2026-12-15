@@ -23,7 +23,9 @@ struct ChrixLaunchOpts {
     unsigned memPriority;      // 0 = default, 1..5 (MEMORY_PRIORITY_*)
     HANDLE initrdSection;
     unsigned initrdSize;
+    HANDLE netWakeEvent;       // optional Broker-owned RX doorbell Event (duplicated SYNCHRONIZE-only into Worker)
 };
+static_assert(sizeof(ChrixLaunchOpts)==64,"ChrixLaunchOpts ABI size");
 struct Session {
     PSID sid=nullptr;H job,child;HDESK desk=nullptr;
     unsigned long long appliedAffinity=0;
@@ -119,8 +121,9 @@ static void apply_worker_scheduling(HANDLE job,HANDLE child,bool elevated,unsign
 extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HANDLE guardian,uintptr_t ownerJob,const wchar_t *arguments,unsigned ram,unsigned machine,HANDLE in,HANDLE out,HANDLE req,HANDLE rsp,const ChrixLaunchOpts *opts){
     auto s=std::make_unique<Session>();try{
         if(!id||!arguments||wcslen(arguments)>1500||wcschr(arguments,L'\n')||ram<48||ram>1536||(machine!=62&&machine!=183))return nullptr;
-        const bool hasInitSec=opts&&opts->size==sizeof(ChrixLaunchOpts);
-        if(opts&&!hasInitSec&&opts->size!=sizeof(ChrixLaunchOpts)-16)return nullptr;
+        const bool hasNetWake=opts&&opts->size==sizeof(ChrixLaunchOpts);
+        const bool hasInitSec=opts&&(opts->size==sizeof(ChrixLaunchOpts)||opts->size==sizeof(ChrixLaunchOpts)-8);
+        if(opts&&!hasInitSec&&opts->size!=sizeof(ChrixLaunchOpts)-24)return nullptr;
         const bool allowElevated=opts&&(opts->flags&1u)!=0;
         const bool gcLargePages=opts&&(opts->flags&2u)!=0;
         const bool standbyMode=opts&&(opts->flags&16u)!=0;
@@ -159,14 +162,18 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
             std::error_code aec;
             if(fs::exists(app/L"chrix-aot.dll",aec))aotPath=app/L"chrix-aot.dll";
         }
-        HANDLE handles[8]={in,out,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr};DWORD handleCount=2;
+        HANDLE handles[9]={in,out,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr};DWORD handleCount=2;
         HANDLE ramSec=(!standbyMode&&opts&&opts->ramSection&&opts->ramSection!=INVALID_HANDLE_VALUE)?opts->ramSection:nullptr;
         HANDLE initSec=(!standbyMode&&hasInitSec&&opts->initrdSection&&opts->initrdSection!=INVALID_HANDLE_VALUE&&opts->initrdSize>0)?opts->initrdSection:nullptr;
-        if(!standbyMode){handles[2]=req;handles[3]=rsp;handleCount=4;if(ramSec)handles[handleCount++]=ramSec;if(initSec)handles[handleCount++]=initSec;}
+        H netWakeDup;
+        if(!standbyMode&&hasNetWake&&opts->netWakeEvent&&opts->netWakeEvent!=INVALID_HANDLE_VALUE){
+            check(!!DuplicateHandle(GetCurrentProcess(),opts->netWakeEvent,GetCurrentProcess(),&netWakeDup.v,SYNCHRONIZE,TRUE,0),"dup net wake");
+        }
+        if(!standbyMode){handles[2]=req;handles[3]=rsp;handleCount=4;if(ramSec)handles[handleCount++]=ramSec;if(initSec)handles[handleCount++]=initSec;if(netWakeDup.v)handles[handleCount++]=netWakeDup.v;}
         if(!standbyMode && machine==62u){
             chrix_jc::prepare(exe,aotPath,s->jc);
-            if(s->jc.roChildSec && handleCount<8) handles[handleCount++]=s->jc.roChildSec;
-            if(s->jc.missSec && handleCount<8) handles[handleCount++]=s->jc.missSec;
+            if(s->jc.roChildSec && handleCount<9) handles[handleCount++]=s->jc.roChildSec;
+            if(s->jc.missSec && handleCount<9) handles[handleCount++]=s->jc.missSec;
         }
         SIZE_T size=0;InitializeProcThreadAttributeList(nullptr,3,0,&size);Attr attr;attr.v=(LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(),0,size);check(attr.v&&InitializeProcThreadAttributeList(attr.v,3,0,&size),"startup attributes");si.lpAttributeList=attr.v;
         HANDLE jobs[]={outer.v,s->job.v};SECURITY_CAPABILITIES caps={};caps.AppContainerSid=s->sid;
@@ -176,6 +183,9 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
         std::wstring env;auto add=[&](const std::wstring &x){env+=x;env.push_back(0);};for(const wchar_t *key:{L"ALLUSERSPROFILE",L"APPDATA",L"DOTNET_EnableDiagnostics",L"LOCALAPPDATA",L"PATH",L"ProgramData",L"ProgramFiles",L"ProgramFiles(x86)",L"ProgramW6432",L"SystemDrive",L"SystemRoot",L"TEMP",L"TMP",L"USERPROFILE",L"windir"}){if(wcscmp(key,L"DOTNET_EnableDiagnostics")==0){add(L"DOTNET_EnableDiagnostics=0");continue;}wchar_t v[2048];DWORD n=GetEnvironmentVariableW(wcscmp(key,L"PATH")?key:L"SystemRoot",v,2048);if(n&&n<2048)add(std::wstring(key)+L"="+v+(wcscmp(key,L"PATH")?L"":L"\\System32"));}if(gcLargePages){add(L"DOTNET_GCLargePages=1");add(L"DOTNET_GCHeapHardLimit=0x10000000");}
         if(s->jc.roChildSec || s->jc.missSec){
             add(L"CHRIX_JIT_CACHE="+std::to_wstring((uintptr_t)s->jc.roChildSec)+L","+std::to_wstring(s->jc.roBytes)+L","+std::to_wstring((uintptr_t)s->jc.missSec)+L","+std::to_wstring(CHRIX_JITMISS_SEC_BYTES));
+        }
+        if(netWakeDup.v){
+            add(L"CHRIX_NET_WAKE="+std::to_wstring((uintptr_t)netWakeDup.v));
         }
         env.push_back(0);
         std::wstring cmd;
@@ -237,7 +247,7 @@ extern "C" __declspec(dllexport) int chrix_activate_standby(
     HANDLE brokerCin,HANDLE brokerCout,HANDLE brokerReq,HANDLE brokerRsp,HANDLE brokerInitrd,HANDLE brokerRamSec,
     const ChrixLaunchOpts *opts,
     uintptr_t *outChildCin,uintptr_t *outChildCout,uintptr_t *outChildReq,uintptr_t *outChildRsp,uintptr_t *outChildInitrd,uintptr_t *outChildRamSec,
-    uintptr_t *outBrokerWaitHandle,uintptr_t *outLocalBrokerWaitHandle){
+    uintptr_t *outBrokerWaitHandle,uintptr_t *outLocalBrokerWaitHandle,uintptr_t *outChildNetWake){
     auto s=(Session*)handle;
     if(!s||!s->child.v||!brokerPid||ram<48||ram>1536||!outChildCin||!outChildCout||!outChildReq||!outChildRsp||!outChildInitrd||!outChildRamSec||!outBrokerWaitHandle||!outLocalBrokerWaitHandle)return 0;
     try{
@@ -260,7 +270,7 @@ extern "C" __declspec(dllexport) int chrix_activate_standby(
         lim.ProcessMemoryLimit=((SIZE_T)ram+768)<<20;
         check(!!SetInformationJobObject(s->job.v,JobObjectExtendedLimitInformation,&lim,sizeof(lim)),"tighten standby job memory");
 
-        HANDLE cIn=nullptr,cOut=nullptr,cReq=nullptr,cRsp=nullptr,cInitrd=nullptr,cRam=nullptr,bWait=nullptr,lWait=nullptr;
+        HANDLE cIn=nullptr,cOut=nullptr,cReq=nullptr,cRsp=nullptr,cInitrd=nullptr,cRam=nullptr,cNetWake=nullptr,bWait=nullptr,lWait=nullptr;
         check(!!DuplicateHandle(brokerProc.v,brokerCin,s->child.v,&cIn,0,FALSE,DUPLICATE_SAME_ACCESS),"dup cin");
         check(!!DuplicateHandle(brokerProc.v,brokerCout,s->child.v,&cOut,0,FALSE,DUPLICATE_SAME_ACCESS),"dup cout");
         check(!!DuplicateHandle(brokerProc.v,brokerReq,s->child.v,&cReq,0,FALSE,DUPLICATE_SAME_ACCESS),"dup req");
@@ -268,10 +278,13 @@ extern "C" __declspec(dllexport) int chrix_activate_standby(
         check(!!DuplicateHandle(brokerProc.v,brokerInitrd,s->child.v,&cInitrd,GENERIC_READ,FALSE,0),"dup initrd");
         if(brokerRamSec&&brokerRamSec!=INVALID_HANDLE_VALUE)
             check(!!DuplicateHandle(brokerProc.v,brokerRamSec,s->child.v,&cRam,0,FALSE,DUPLICATE_SAME_ACCESS),"dup ram section");
+        const bool hasNetWake=opts&&opts->size==sizeof(ChrixLaunchOpts);
+        if(hasNetWake&&opts->netWakeEvent&&opts->netWakeEvent!=INVALID_HANDLE_VALUE)
+            check(!!DuplicateHandle(brokerProc.v,opts->netWakeEvent,s->child.v,&cNetWake,SYNCHRONIZE,FALSE,0),"dup net wake");
         check(!!DuplicateHandle(GetCurrentProcess(),s->child.v,brokerProc.v,&bWait,SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,0),"dup worker wait handle");
         check(!!DuplicateHandle(GetCurrentProcess(),brokerProc.v,GetCurrentProcess(),&lWait,SYNCHRONIZE,FALSE,0),"dup local broker wait");
 
-        if(opts&&(opts->size==sizeof(ChrixLaunchOpts)||opts->size==sizeof(ChrixLaunchOpts)-16))apply_worker_scheduling(s->job.v,s->child.v,poolElevated,ram,opts,s);
+        if(opts&&(opts->size==sizeof(ChrixLaunchOpts)||opts->size==sizeof(ChrixLaunchOpts)-8||opts->size==sizeof(ChrixLaunchOpts)-24))apply_worker_scheduling(s->job.v,s->child.v,poolElevated,ram,opts,s);
 
         *outChildCin=(uintptr_t)cIn;
         *outChildCout=(uintptr_t)cOut;
@@ -281,6 +294,7 @@ extern "C" __declspec(dllexport) int chrix_activate_standby(
         *outChildRamSec=(uintptr_t)cRam;
         *outBrokerWaitHandle=(uintptr_t)bWait;
         *outLocalBrokerWaitHandle=(uintptr_t)lWait;
+        if(outChildNetWake)*outChildNetWake=(uintptr_t)cNetWake;
         return 1;
     }catch(const std::exception &e){fprintf(stderr,"[pool] activate: %s\n",e.what());return 0;}
 }

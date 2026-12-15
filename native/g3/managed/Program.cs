@@ -23,6 +23,9 @@ internal static class Program
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_secondary_boot(uint cpuId);
     [DllImport(Shim,ExactSpelling=true)]static extern void g3_prefer_perf_cores();
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_set_ram_section(nint sectionHandle);
+    [DllImport(Shim,ExactSpelling=true)]static extern int g3_set_net_wake(nint evHandle);
+    [DllImport(Shim,ExactSpelling=true)]static extern uint g3_net_wake_seq();
+    [DllImport(Shim,ExactSpelling=true)]static extern uint g3_net_wake_poll();
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_large_pages_active();
     [DllImport("kernel32",ExactSpelling=true)]static extern uint GetCurrentThreadId();
     [DllImport("kernel32",ExactSpelling=true,SetLastError=true)]static extern bool SetStdHandle(int nStdHandle,nint hHandle);
@@ -50,7 +53,7 @@ internal static class Program
         }
         return Path.Combine(AppContext.BaseDirectory,"boot.cpio");
     }
-    static int RunActivated(string digest,string cmdline,uint mib,string mode,Guid session,uint machine,bool machineSelected,string rspHandle,string reqHandle,nint ramSec,Stream cinStream,Stream coutStream,nint initrdHandle,nint initSec=0,uint initSz=0){
+    static int RunActivated(string digest,string cmdline,uint mib,string mode,Guid session,uint machine,bool machineSelected,string rspHandle,string reqHandle,nint ramSec,Stream cinStream,Stream coutStream,nint initrdHandle,nint initSec=0,uint initSz=0,nint netWake=0){
         if(ramSec!=0)g3_set_ram_section(ramSec);
         if(!machineSelected&&machine!=62&&machine!=183)return 252;
         byte[]? b=null;
@@ -75,7 +78,8 @@ internal static class Program
         // Test one capability that is absent even in a trusted profile; the worker cannot supply a path or an arbitrary capability ID.
         if(!client.TryCallDenied(0xfffe))return 252;
         bool skipIn=g3_stdin_live()==0;
-        var devs=new Virtio?[]{new ConsoleDevice(cinStream,coutStream,skipInput:skipIn),lo==0?null:new BlockDevice(new RemoteBlock(client,0,lo)),hi==0?null:new BlockDevice(new RemoteBlock(client,1,hi)),new VsockDevice(bytes=>client.Call(7,payload:bytes),limits[19]==0?null:bytes=>client.Call(12,payload:bytes),limits[20]==0?null:bytes=>client.Call(13,payload:bytes)),limits[16]==0?null:new NinePDevice(bytes=>client.Call(6,payload:bytes)),limits[17]==0?null:new EthernetDevice(x=>client.Call(8,payload:x),()=>client.Call(9),()=>client.Call(14),null,s=>client.CallSpanBody(16,s))};
+        bool hasNetWake=limits[17]!=0&&netWake!=0&&g3_set_net_wake(netWake)==1;
+        var devs=new Virtio?[]{new ConsoleDevice(cinStream,coutStream,skipInput:skipIn),lo==0?null:new BlockDevice(new RemoteBlock(client,0,lo)),hi==0?null:new BlockDevice(new RemoteBlock(client,1,hi)),new VsockDevice(bytes=>client.Call(7,payload:bytes),limits[19]==0?null:bytes=>client.Call(12,payload:bytes),limits[20]==0?null:bytes=>client.Call(13,payload:bytes)),limits[16]==0?null:new NinePDevice(bytes=>client.Call(6,payload:bytes)),limits[17]==0?null:new EthernetDevice(x=>client.Call(8,payload:x),()=>client.Call(9),()=>client.Call(14),null,s=>client.CallSpanBody(16,s),hasNetWake?g3_net_wake_seq:null,hasNetWake?g3_net_wake_poll:null)};
         ((ConsoleDevice)devs[0]!).GetSize=()=>BinaryPrimitives.ReadUInt32LittleEndian(client.Call(10));return Boot(b,initSec,initSz,digest,cmdline,mib,mode,new DeviceBus(devs),devs,machine,limits[18]!=0?z=>client.Call(11,payload:z).AsSpan().SequenceEqual(new byte[]{1}):null,cpus);
     }
     static int FromBroker(string[] a){if(!Guid.TryParseExact(a[5],"N",out var session)||a[4] is not ("interp" or "jit")||!uint.TryParse(a[3],out uint mib)||mib<48||mib>1536||a[2].Length>450||!IsPrintableAscii(a[2]))return 2;
@@ -84,8 +88,9 @@ internal static class Program
         nint initSec=(a.Length==12&&nuint.TryParse(a[10],out nuint ih)&&ih!=0)?(nint)ih:0;
         uint initSz=(a.Length==12&&uint.TryParse(a[11],out uint isz))?isz:0u;
         uint noDj=Environment.GetEnvironmentVariable("CHRIX_NO_DYNJIT")=="1"?1u:0u;
+        nint netWake=nuint.TryParse(Environment.GetEnvironmentVariable("CHRIX_NET_WAKE"),out nuint nw)&&nw!=0?(nint)nw:0;
         g3_begin_startup_async(machine,machine==62?Chrix.X64.Cpu.FindDefaultAotPath():null,noDj);
-        return RunActivated(a[1],a[2],mib,a[4],session,machine,false,a[7],a[8],ramSec,new FileStream(new SafeFileHandle(GetStdHandle(-10),ownsHandle:false),FileAccess.Read,1),new FileStream(new SafeFileHandle(GetStdHandle(-11),ownsHandle:false),FileAccess.Write,1),0,initSec,initSz);
+        return RunActivated(a[1],a[2],mib,a[4],session,machine,false,a[7],a[8],ramSec,new FileStream(new SafeFileHandle(GetStdHandle(-10),ownsHandle:false),FileAccess.Read,1),new FileStream(new SafeFileHandle(GetStdHandle(-11),ownsHandle:false),FileAccess.Write,1),0,initSec,initSz,netWake);
     }
     static int FromStandby(string machineArg){
         if(!uint.TryParse(machineArg,out uint machine)||g2_version()!=1||g3_select_machine(machine)!=1)return 252;
@@ -117,6 +122,7 @@ internal static class Program
         string rspH=root.GetProperty("rsp").GetUInt64().ToString(System.Globalization.CultureInfo.InvariantCulture);
         string reqH=root.GetProperty("req").GetUInt64().ToString(System.Globalization.CultureInfo.InvariantCulture);
         nint ramSec=(nint)root.GetProperty("ramSection").GetUInt64();
+        nint netWake=root.TryGetProperty("netWake",out var nwEl)?(nint)nwEl.GetUInt64():0;
         if(!Guid.TryParseExact(epochStr,"N",out var session)||mode is not ("interp" or "jit")||mib<48||mib>1536||cmdline.Length>450||cmdline.Any(c=>c<' '||c>'~')||cinH==0||coutH==0||initrdH==0)return 2;
         // Bind duplicated broker console pipes to both Win32 STD handles (for native kernel shim) and managed ConsoleDevice.
         SetStdHandle(-10,(nint)cinH);
@@ -125,7 +131,7 @@ internal static class Program
         var cinFs=new FileStream(new SafeFileHandle((nint)cinH,ownsHandle:false),FileAccess.Read);
         var coutFs=new FileStream(new SafeFileHandle((nint)coutH,ownsHandle:false),FileAccess.Write);
         Console.SetError(new StreamWriter(coutFs,new System.Text.UTF8Encoding(false),4096,leaveOpen:true){AutoFlush=true});
-        return RunActivated(digest,cmdline,mib,mode,session,machine,true,rspH,reqH,ramSec,cinFs,coutFs,(nint)initrdH);
+        return RunActivated(digest,cmdline,mib,mode,session,machine,true,rspH,reqH,ramSec,cinFs,coutFs,(nint)initrdH,0,0,netWake);
     }
     internal static int Boot(byte[] bytes,string cmd,uint mib,string mode,DeviceBus bus,Virtio?[] ds,uint machine,Func<byte[],bool>? observe,uint cpus=1)
         =>Boot(bytes,0,0,"",cmd,mib,mode,bus,ds,machine,observe,cpus);

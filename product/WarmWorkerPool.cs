@@ -34,6 +34,9 @@ internal sealed class WarmWorkerPool : IDisposable
         internal uint CpuRateCapPct;
         internal uint IoPriority;
         internal uint MemPriority;
+        internal nint InitrdSection;
+        internal uint InitrdSize;
+        internal nint NetWakeEvent;
     }
 
     [DllImport("chrix-job", CharSet = CharSet.Unicode, ExactSpelling = true)]
@@ -45,7 +48,7 @@ internal sealed class WarmWorkerPool : IDisposable
         nint brokerCin, nint brokerCout, nint brokerReq, nint brokerRsp, nint brokerInitrd, nint brokerRamSec,
         in ChrixLaunchOpts opts,
         out nuint outChildCin, out nuint outChildCout, out nuint outChildReq, out nuint outChildRsp, out nuint outChildInitrd, out nuint outChildRamSec,
-        out nuint outBrokerWaitHandle, out nuint outLocalBrokerWaitHandle);
+        out nuint outBrokerWaitHandle, out nuint outLocalBrokerWaitHandle, out nuint outChildNetWake);
 
     [DllImport("chrix-job", ExactSpelling = true)]
     static extern int chrix_query_worker_metrics_ex(nint session, out ulong affinityOut, out uint priorityOut, out uint elevatedOut, out uint pidOut, out uint ioPrioOut, out uint wsBoostOut);
@@ -250,6 +253,7 @@ internal sealed class WarmWorkerPool : IDisposable
             nint brokerRsp = (nint)req.GetProperty("rsp").GetUInt64();
             nint brokerInitrd = (nint)req.GetProperty("initrd").GetUInt64();
             nint brokerRamSec = req.TryGetProperty("ramSection", out var rsEl) ? (nint)rsEl.GetUInt64() : 0;
+            nint brokerNetWake = req.TryGetProperty("netWake", out var nwEl) ? (nint)nwEl.GetUInt64() : 0;
 
             var opts = new ChrixLaunchOpts
             {
@@ -261,6 +265,7 @@ internal sealed class WarmWorkerPool : IDisposable
                 CpuRateCapPct = req.TryGetProperty("cpuRateCapPct", out var ccEl) ? ccEl.GetUInt32() : 0u,
                 IoPriority = req.TryGetProperty("ioPriority", out var ioEl) ? ioEl.GetUInt32() : 0u,
                 MemPriority = req.TryGetProperty("memPriority", out var mpEl) ? mpEl.GetUInt32() : 0u,
+                NetWakeEvent = brokerNetWake,
             };
 
             if (chrix_activate_standby(
@@ -268,7 +273,7 @@ internal sealed class WarmWorkerPool : IDisposable
                 brokerCin, brokerCout, brokerReq, brokerRsp, brokerInitrd, brokerRamSec,
                 in opts,
                 out nuint cIn, out nuint cOut, out nuint cReq, out nuint cRsp, out nuint cInitrd, out nuint cRam,
-                out nuint brokerWait, out nuint localBrokerWait) == 0)
+                out nuint brokerWait, out nuint localBrokerWait, out nuint cNetWake) == 0)
             {
                 slot.Dispose();
                 TriggerRefill();
@@ -287,7 +292,8 @@ internal sealed class WarmWorkerPool : IDisposable
                 req = (ulong)cReq,
                 rsp = (ulong)cRsp,
                 initrd = (ulong)cInitrd,
-                ramSection = (ulong)cRam
+                ramSection = (ulong)cRam,
+                netWake = (ulong)cNetWake
             });
             byte[] lineBytes = Encoding.UTF8.GetBytes(payload + "\n");
             slot.ActIn.Write(lineBytes);

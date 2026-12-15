@@ -57,6 +57,9 @@ internal static class Broker
         internal uint CpuRateCapPct;
         internal uint IoPriority;
         internal uint MemPriority;
+        internal nint InitrdSection;
+        internal uint InitrdSize;
+        internal nint NetWakeEvent;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -247,6 +250,8 @@ internal static class Broker
             using var share = p.Share == null ? null : new NinePShare(p.Share, p.ShareWrite);
 
             Guid epoch = Guid.NewGuid();
+            using var workerNetWake = p.Network ? new EventWaitHandle(false, EventResetMode.AutoReset) : null;
+            nint workerNetWakeHandle = workerNetWake != null ? workerNetWake.SafeWaitHandle.DangerousGetHandle() : 0;
             // Try claiming a pre-warmed single-use zero-capability AppContainer standby worker first
             // using NON-inheritable pipes (DuplicateHandle does not require inheritance). If unavailable,
             // fall through to cold launch where RuntimeOwner starts BEFORE inheritable pipes are created
@@ -268,7 +273,7 @@ internal static class Broker
                     warmRsp.ClientSafePipeHandle.DangerousGetHandle(),
                     init.SafeFileHandle.DangerousGetHandle(),
                     ramSection != null ? ramSection.DangerousGetHandle() : 0,
-                    sched.AffinityMask, sched.PriorityClass, sched.CpuRateCapPct, sched.IoPriority, sched.MemPriority, launchFlags, pipeName);
+                    sched.AffinityMask, sched.PriorityClass, sched.CpuRateCapPct, sched.IoPriority, sched.MemPriority, launchFlags, pipeName, workerNetWakeHandle);
                 if (warmClaim == null)
                 {
                     warmCin.Dispose(); warmCout.Dispose(); warmReq.Dispose(); warmRsp.Dispose();
@@ -307,7 +312,8 @@ internal static class Broker
                 }
                 using var adminFw = p.Network ? AdminNetworkScope.Activate(netSessionId, netExe, p.Forwards, p.AdminFirewall, p.AdminOptIn, winTunDll != null) : null;
                 bool fastNet = p.FastNetwork || winTunDll != null || (brokerElevated && p.AdminOptIn);
-                using var net = p.Network ? new NetworkBackend(netExe, p.Forwards, fastNet, winTunDll, adminFw?.WinTunAdapterName) : null;
+                Action? onNetRxReady = workerNetWake != null ? () => { try { workerNetWake.Set(); } catch (ObjectDisposedException) { } } : null;
+                using var net = p.Network ? new NetworkBackend(netExe, p.Forwards, fastNet, winTunDll, adminFw?.WinTunAdapterName, onNetRxReady) : null;
 
                 using var hostCmd = p.AllowHostCmds != null ? new HostCommandBroker() : null;
                 if (hostCmd != null) foreach (var spec in p.AllowHostCmds!) hostCmd.RegisterSpec(spec);
@@ -358,7 +364,8 @@ internal static class Broker
                         PriorityClass = sched.PriorityClass,
                         CpuRateCapPct = sched.CpuRateCapPct,
                         IoPriority = sched.IoPriority,
-                        MemPriority = sched.MemPriority
+                        MemPriority = sched.MemPriority,
+                        NetWakeEvent = workerNetWakeHandle
                     };
                     string args = $"{p.Digest} \"{p.Cmdline}\" {p.Ram} {p.Mode} {epoch:N} {machine}";
                     job = chrix_launch_owned_ex(owner!.Id, owner.Guardian, owner.RemoteJob, args, p.Ram, machine, cin.ClientSafePipeHandle.DangerousGetHandle(), cout.ClientSafePipeHandle.DangerousGetHandle(), req.ClientSafePipeHandle.DangerousGetHandle(), rsp.ClientSafePipeHandle.DangerousGetHandle(), in launchOpts);

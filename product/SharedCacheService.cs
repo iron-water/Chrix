@@ -593,7 +593,7 @@ internal static class SharedCacheService
         string digest, string cmdline, string mode, string epoch,
         nint cin, nint cout, nint req, nint rsp, nint initrd, nint ramSection,
         ulong affinityMask, uint priorityClass, uint cpuRateCapPct, uint ioPriority, uint memPriority, uint flags,
-        string? pipeNameOverride = null)
+        string? pipeNameOverride = null, nint netWake = 0)
     {
         if (string.Equals(Environment.GetEnvironmentVariable("CHRIX_NO_WARM_POOL"), "1", StringComparison.Ordinal))
             return null;
@@ -624,7 +624,8 @@ internal static class SharedCacheService
                 cpuRateCapPct,
                 ioPriority,
                 memPriority,
-                flags
+                flags,
+                netWake = (ulong)netWake
             }, pipe, 1500);
             if (rep.TryGetProperty("ok", out var ok) && ok.GetBoolean() && rep.TryGetProperty("claimed", out var cl) && cl.GetBoolean())
             {

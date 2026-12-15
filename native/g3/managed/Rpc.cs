@@ -131,6 +131,19 @@ internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Gu
                 finally{if(payload!=null)ArrayPool<byte>.Shared.Return(payload);}
                 continue;
             }
+            if(op==14&&network!=null&&off==0&&size==0&&len==0){
+                byte[] frame=ArrayPool<byte>.Shared.Rent(48+NetworkBackend.DefaultRxBatchBytes);
+                try{
+                    bool live=network.PollBatchInto(frame,48,out int written);
+                    Interlocked.Increment(ref Calls);
+                    if(!live){Interlocked.Increment(ref Denied);written=0;}
+                    h.CopyTo(frame,0);
+                    BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(28),(uint)written);
+                    BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(44),0u);
+                    lock(replyLock){output.Write(frame,0,48+written);}
+                }finally{ArrayPool<byte>.Shared.Return(frame);}
+                continue;
+            }
             byte[] data=len==0?[]:new byte[len];if(len!=0)input.ReadExactly(data);byte[] response=[];
             uint status=0;
             try{response=Dispatch(op,off,size,data);Interlocked.Increment(ref Calls);}catch(Exception ex)when(ex is IOException or UnauthorizedAccessException or ArgumentException){Interlocked.Increment(ref Denied);status=13;}

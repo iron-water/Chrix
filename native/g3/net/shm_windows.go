@@ -32,13 +32,15 @@ var (
 )
 
 type shmRingConn struct {
-	hMap    windows.Handle
-	base    uintptr
-	txEvent windows.Handle // signaled by Broker when TX data added (if txWaiting!=0) or CLOSED
-	rxEvent windows.Handle // signaled by Broker when RX space freed or CLOSED
+	hMap         windows.Handle
+	base         uintptr
+	txEvent      windows.Handle // signaled by Broker when TX data added (if txWaiting!=0) or CLOSED
+	rxEvent      windows.Handle // signaled by Broker when RX space freed or CLOSED
+	rxReadyEvent windows.Handle // signaled by helper when RX frames added (if ring was empty or rxWaiting!=0)
 
 	flags     *uint32
 	txWaiting *uint32
+	rxWaiting *uint32
 	txWrite   *uint32
 	txRead    *uint32
 	rxWrite   *uint32
@@ -96,10 +98,20 @@ func openShmRing(tag string) (*shmRingConn, error) {
 		return nil, fmt.Errorf("OpenEvent rx failed: %w", err)
 	}
 
+	var rxReadyEv windows.Handle
+	if rxReadyEvName, err2 := windows.UTF16PtrFromString("Local\\chrix-net-rxready-" + tag); err2 == nil {
+		if h, err3 := windows.OpenEvent(windows.EVENT_MODIFY_STATE|windows.SYNCHRONIZE, false, rxReadyEvName); err3 == nil {
+			rxReadyEv = h
+		}
+	}
+
 	magic := atomic.LoadUint32((*uint32)(unsafe.Pointer(addr + 0)))
 	ver := atomic.LoadUint32((*uint32)(unsafe.Pointer(addr + 4)))
 	capBytes := atomic.LoadUint32((*uint32)(unsafe.Pointer(addr + 8)))
 	if magic != shmMagic || ver != shmVersion || capBytes != shmRingSize {
+		if rxReadyEv != 0 {
+			windows.CloseHandle(rxReadyEv)
+		}
 		windows.CloseHandle(rxEv)
 		windows.CloseHandle(txEv)
 		windows.UnmapViewOfFile(addr)
@@ -108,19 +120,21 @@ func openShmRing(tag string) (*shmRingConn, error) {
 	}
 
 	return &shmRingConn{
-		hMap:      hMap,
-		base:      addr,
-		txEvent:   txEv,
-		rxEvent:   rxEv,
-		flags:     (*uint32)(unsafe.Pointer(addr + 12)),
-		txWaiting: (*uint32)(unsafe.Pointer(addr + 16)),
-		txWrite:   (*uint32)(unsafe.Pointer(addr + 64)),
-		txRead:    (*uint32)(unsafe.Pointer(addr + 128)),
-		rxWrite:   (*uint32)(unsafe.Pointer(addr + 192)),
-		rxRead:    (*uint32)(unsafe.Pointer(addr + 256)),
-		txBuf:     unsafe.Slice((*byte)(unsafe.Pointer(addr+shmHeaderSize)), shmRingSize),
-		rxBuf:     unsafe.Slice((*byte)(unsafe.Pointer(addr+shmHeaderSize+shmRingSize)), shmRingSize),
-		writeAcc:  make([]byte, 0, 4096),
+		hMap:         hMap,
+		base:         addr,
+		txEvent:      txEv,
+		rxEvent:      rxEv,
+		rxReadyEvent: rxReadyEv,
+		flags:        (*uint32)(unsafe.Pointer(addr + 12)),
+		txWaiting:    (*uint32)(unsafe.Pointer(addr + 16)),
+		rxWaiting:    (*uint32)(unsafe.Pointer(addr + 20)),
+		txWrite:      (*uint32)(unsafe.Pointer(addr + 64)),
+		txRead:       (*uint32)(unsafe.Pointer(addr + 128)),
+		rxWrite:      (*uint32)(unsafe.Pointer(addr + 192)),
+		rxRead:       (*uint32)(unsafe.Pointer(addr + 256)),
+		txBuf:        unsafe.Slice((*byte)(unsafe.Pointer(addr+shmHeaderSize)), shmRingSize),
+		rxBuf:        unsafe.Slice((*byte)(unsafe.Pointer(addr+shmHeaderSize+shmRingSize)), shmRingSize),
+		writeAcc:     make([]byte, 0, 4096),
 	}, nil
 }
 
@@ -155,7 +169,7 @@ func (c *shmRingConn) Read(p []byte) (int, error) {
 		if c.isClosed() {
 			return 0, io.EOF
 		}
-		_, _ = windows.WaitForSingleObject(c.txEvent, 10)
+		_, _ = windows.WaitForSingleObject(c.txEvent, 500)
 	}
 }
 
@@ -182,7 +196,16 @@ func (c *shmRingConn) writeCompleteFrame(frame []byte) error {
 			copy(c.rxBuf[0:need-first], frame[first:])
 		}
 		// Publish whole frame atomically so C# Poll() never sees a partial 4-byte length header.
+		// On amd64, atomic.StoreUint32 executes XCHGL (full fence), pairing with C#'s rxWaiting Dekker check.
+		// SwapUint32 clears rxWaiting synchronously on the producer before SetEvent so Broker's watcher
+		// thread can never race and overwrite a subsequent rxWaiting=1.
 		atomic.StoreUint32(c.rxWrite, w+need)
+		if c.rxReadyEvent != 0 {
+			wasWaiting := atomic.SwapUint32(c.rxWaiting, 0) != 0
+			if used == 0 || wasWaiting {
+				_ = windows.SetEvent(c.rxReadyEvent)
+			}
+		}
 		return nil
 	}
 }
@@ -241,6 +264,10 @@ func (c *shmRingConn) Close() error {
 	atomic.OrUint32(c.flags, shmFlagClosed)
 	_ = windows.SetEvent(c.txEvent)
 	_ = windows.SetEvent(c.rxEvent)
+	if c.rxReadyEvent != 0 {
+		_ = windows.SetEvent(c.rxReadyEvent)
+		_ = windows.CloseHandle(c.rxReadyEvent)
+	}
 	_ = windows.CloseHandle(c.txEvent)
 	_ = windows.CloseHandle(c.rxEvent)
 	_ = windows.UnmapViewOfFile(c.base)
