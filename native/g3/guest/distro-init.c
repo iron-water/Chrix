@@ -28,6 +28,7 @@ static pid_t launch(int role){
 static long long ms(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec*1000LL+t.tv_nsec/1000000;}
 int main(void){
     struct utsname u;if(getpid()!=1||uname(&u)||!(strstr(u.release,"-chrix-g3")||(!strcmp(u.machine,"x86_64")&&strstr(u.release,"-chrix-g5"))))return 126;
+    if(sethostname("NaiLoong",8)<0){}
     setenv("PATH","/opt/chrix-node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",0);setenv("HOME","/root",1);setenv("TERM","xterm-256color",1);
     sigset_t set;sigemptyset(&set);sigaddset(&set,SIGCHLD);sigaddset(&set,SIGTERM);sigaddset(&set,SIGINT);sigaddset(&set,38);sigprocmask(SIG_BLOCK,&set,NULL);
     int tty=0;char line[4096]={0};FILE *f=fopen("/proc/cmdline","r");if(f){if(fgets(line,sizeof(line),f))for(char *s=strtok(line," \n");s;s=strtok(NULL," \n"))if(!strcmp(s,"chrix.tty=1"))tty=1;fclose(f);}

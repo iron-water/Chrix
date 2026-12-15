@@ -1,4 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
+#include <grp.h>
+#include <pwd.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 enum { PTY_SLOTS=2, PTY_READ=32768, PTY_WRITE=4096 };
@@ -27,11 +29,23 @@ static int pty_open_session(const char *path,const unsigned char *b,size_t n,int
     if(getrandom(t->id,16,0)!=16)return EIO;int master=posix_openpt(O_RDWR|O_NOCTTY|O_CLOEXEC|O_NONBLOCK);if(master<0)return errno;
     char name[96];int e=pty_size(master,b,n);if(!e&&(grantpt(master)||unlockpt(master)))e=errno;if(!e)e=ptsname_r(master,name,sizeof(name));
     if(e){close(master);return e;}int slave=open(name,O_RDWR|O_NOCTTY|O_CLOEXEC);if(slave<0){e=errno;close(master);return e;}
+    int has_user=0;uid_t uid=0;gid_t gid=0;char uname[64]={0},uhome[256]={0};
+    struct passwd *pw=getpwnam("mio");
+    if(pw&&pw->pw_name&&pw->pw_dir&&strlen(pw->pw_name)<sizeof(uname)&&strlen(pw->pw_dir)<sizeof(uhome)){
+        has_user=1;uid=pw->pw_uid;gid=pw->pw_gid;strcpy(uname,pw->pw_name);strcpy(uhome,pw->pw_dir);
+    }
     pid_t pid=fork();if(pid<0){e=errno;close(master);close(slave);return e;}
     if(!pid){close(master);if(sock>2)close(sock);if(setsid()<0||ioctl(slave,TIOCSCTTY,0)<0)_exit(125);
         for(int i=0;i<3;i++)if(dup2(slave,i)<0)_exit(125);if(slave>2)close(slave);
         for(int s=1;s<NSIG;s++)if(s!=SIGKILL&&s!=SIGSTOP)signal(s,SIG_DFL);
-        if(setenv("TERM","xterm-256color",1)||setenv("HOME","/root",1)||chdir("/root"))_exit(125);
+        if(has_user){
+            if(fchown(0,uid,5)<0&&fchown(0,uid,gid)<0){}
+            if(fchmod(0,0620)<0){}
+            if(initgroups(uname,gid)||setgid(gid)||setuid(uid))_exit(125);
+            if(setenv("USER",uname,1)||setenv("LOGNAME",uname,1)||setenv("TERM","xterm-256color",1)||setenv("HOME",uhome,1)||chdir(uhome))_exit(125);
+        }else{
+            if(setenv("TERM","xterm-256color",1)||setenv("HOME","/root",1)||chdir("/root"))_exit(125);
+        }
         execl(shell,shell+5,"-i",(char *)0);_exit(errno==ENOENT?127:126);}
     close(slave);t->fd=master;t->child=pid;t->expiry=clockms()+60000;t->active=1;memcpy(result,t->id,16);memset(result+16,0,8);*used=24;return 0;
 }

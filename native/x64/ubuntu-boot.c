@@ -21,6 +21,113 @@
 #include <unistd.h>
 static void fail(const char *s){perror(s);sync();reboot(RB_POWER_OFF);_exit(125);}
 static void dir(const char *s){if(mkdir(s,0755)&&errno!=EEXIST)fail(s);}
+static void write_atomic(const char *dst,const char *buf,size_t len,int mode){
+    char temp[256];if(snprintf(temp,sizeof(temp),"%s.new",dst)>=(int)sizeof(temp))fail("path");
+    int out=open(temp,O_WRONLY|O_NOFOLLOW|O_CLOEXEC|O_CREAT|O_TRUNC,mode);if(out<0)fail(temp);
+    size_t off=0;while(off<len){ssize_t k=write(out,buf+off,len-off);if(k<=0)fail("write");off+=(size_t)k;}
+    if(fchmod(out,mode)||close(out)||rename(temp,dst))fail(dst);
+}
+static int read_small(const char *path,char *buf,size_t cap){
+    int fd=open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);if(fd<0)return -1;
+    size_t tot=0;while(tot+1<cap){ssize_t k=read(fd,buf+tot,cap-1-tot);if(k<0){if(errno==EINTR)continue;close(fd);return -1;}if(k==0)break;tot+=(size_t)k;}
+    close(fd);buf[tot]=0;return (int)tot;
+}
+static int text_has_line_prefix(const char *txt,const char *prefix){
+    size_t n=strlen(prefix);
+    for(const char *p=txt;*p;){
+        if(!strncmp(p,prefix,n))return 1;
+        const char *nl=strchr(p,'\n');if(!nl)break;p=nl+1;
+    }
+    return 0;
+}
+static int append_text_file(const char *path,const char *line,int create_mode){
+    int flags=O_WRONLY|O_APPEND|O_NOFOLLOW|O_CLOEXEC|(create_mode>=0?O_CREAT:0);
+    int fd=open(path,flags,create_mode>=0?create_mode:0644);if(fd<0)return -1;
+    size_t len=strlen(line),off=0;int rc=0;
+    while(off<len){ssize_t k=write(fd,line+off,len-off);if(k<=0){rc=-1;break;}off+=(size_t)k;}
+    if(close(fd))rc=-1;return rc;
+}
+static int valid_hostname_token(const char *s){
+    size_t n=strlen(s);if(n<1||n>63)return 0;
+    for(size_t i=0;i<n;i++){char c=s[i];if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'))return 0;}
+    return 1;
+}
+static void ensure_hostname_files(const char *host){
+    char buf[65536];
+    int hn=read_small("/newroot/etc/hostname",buf,256);
+    int rewrite=(hn<0);
+    if(!rewrite){
+        size_t len=strlen(buf);while(len>0&&(buf[len-1]=='\n'||buf[len-1]=='\r'||buf[len-1]==' '||buf[len-1]=='\t'))buf[--len]=0;
+        if(!buf[0]||!strcmp(buf,"ubuntu")||!strcmp(buf,"unkernel"))rewrite=1;
+    }
+    if(rewrite){char out[80];int n=snprintf(out,sizeof(out),"%s\n",host);if(n>0&&n<(int)sizeof(out))write_atomic("/newroot/etc/hostname",out,(size_t)n,0644);}
+    int hs=read_small("/newroot/etc/hosts",buf,sizeof(buf));
+    if(hs<0){
+        char init_hosts[160];int n=snprintf(init_hosts,sizeof(init_hosts),"127.0.0.1\tlocalhost\n127.0.1.1\t%s\n",host);
+        if(n>0&&n<(int)sizeof(init_hosts))write_atomic("/newroot/etc/hosts",init_hosts,(size_t)n,0644);
+    }else if(!strstr(buf,host)){
+        char add[96];int need_nl=(hs>0&&buf[hs-1]!='\n');
+        int n=snprintf(add,sizeof(add),"%s127.0.1.1\t%s\n",need_nl?"\n":"",host);
+        if(n>0&&n<(int)sizeof(add))(void)!append_text_file("/newroot/etc/hosts",add,-1);
+    }
+}
+static void ensure_sudo_group(void){
+    char buf[65536];int n=read_small("/newroot/etc/group",buf,sizeof(buf));if(n<0)return;
+    if(!text_has_line_prefix(buf,"mio:")){
+        int need_nl=(n>0&&buf[n-1]!='\n');
+        if(append_text_file("/newroot/etc/group",need_nl?"\nmio:x:1000:\n":"mio:x:1000:\n",-1)==0)
+            n=read_small("/newroot/etc/group",buf,sizeof(buf));
+    }
+    if(n<0||n>(int)sizeof(buf)-64)return;
+    char out[65536];size_t oi=0;int changed=0;
+    for(const char *p=buf;*p;){
+        const char *nl=strchr(p,'\n');size_t len=nl?(size_t)(nl-p):strlen(p);
+        if(!strncmp(p,"sudo:x:",7)){
+            char line[512];if(len<sizeof(line)-16){
+                memcpy(line,p,len);line[len]=0;
+                const char *c1=strchr(line,':'),*c2=c1?strchr(c1+1,':'):NULL,*c3=c2?strchr(c2+1,':'):NULL;
+                const char *members=c3?c3+1:"";
+                int has=0;for(const char *m=members;*m;){const char *cm=strchr(m,',');size_t ml=cm?(size_t)(cm-m):strlen(m);if(ml==3&&!strncmp(m,"mio",3)){has=1;break;}if(!cm)break;m=cm+1;}
+                if(!has&&oi+len+8<sizeof(out)){
+                    memcpy(out+oi,line,len);oi+=len;
+                    if(*members){out[oi++]=',';}
+                    memcpy(out+oi,"mio",3);oi+=3;out[oi++]='\n';changed=1;
+                    p=nl?nl+1:p+len;continue;
+                }
+            }
+        }
+        if(oi+len+2>=sizeof(out))return;
+        memcpy(out+oi,p,len);oi+=len;if(nl){out[oi++]='\n';p=nl+1;}else{out[oi++]='\n';break;}
+    }
+    if(changed)write_atomic("/newroot/etc/group",out,oi,0644);
+}
+static void copy(const char *src,const char *dst,int mode);
+static void ensure_mio_user(void){
+    char buf[65536];
+    if(read_small("/newroot/etc/passwd",buf,sizeof(buf))<0)return;
+    if(!text_has_line_prefix(buf,"mio:")){
+        int need_nl=(buf[0]&&buf[strlen(buf)-1]!='\n');
+        if(append_text_file("/newroot/etc/passwd",need_nl?"\nmio:x:1000:1000:mio:/home/mio:/bin/bash\n":"mio:x:1000:1000:mio:/home/mio:/bin/bash\n",-1)!=0)return;
+    }
+    char sh[65536];
+    if(read_small("/newroot/etc/shadow",sh,sizeof(sh))>=0&&!text_has_line_prefix(sh,"mio:")){
+        int need_nl=(sh[0]&&sh[strlen(sh)-1]!='\n');
+        (void)!append_text_file("/newroot/etc/shadow",need_nl?"\nmio:!:20781:0:99999:7:::\n":"mio:!:20781:0:99999:7:::\n",-1);
+    }
+    ensure_sudo_group();
+    dir("/newroot/etc/sudoers.d");
+    if(access("/newroot/etc/sudoers.d/mio",F_OK)!=0){
+        const char rule[]="mio ALL=(ALL) NOPASSWD: ALL\n";
+        write_atomic("/newroot/etc/sudoers.d/mio",rule,sizeof(rule)-1,0440);
+    }
+    dir("/newroot/home");dir("/newroot/home/mio");
+    if(chown("/newroot/home/mio",1000,1000)!=0)fail("chown /home/mio");
+    static const char *const skels[]={".bashrc",".profile",".bash_logout"};
+    for(size_t i=0;i<sizeof(skels)/sizeof(skels[0]);i++){
+        char src[96],dst[96];snprintf(src,sizeof(src),"/newroot/etc/skel/%s",skels[i]);snprintf(dst,sizeof(dst),"/newroot/home/mio/%s",skels[i]);
+        if(access(src,R_OK)==0&&access(dst,F_OK)!=0){copy(src,dst,0644);if(chown(dst,1000,1000)!=0)fail(dst);}
+    }
+}
 static void mountfs(const char *dev,const char *at,const char *type,unsigned long flags,const char *args){if(mount(dev,at,type,flags,args))fail(at);}
 static void copy(const char *src,const char *dst,int mode){int in=open(src,O_RDONLY|O_CLOEXEC);if(in<0)fail(src);char temp[256];if(snprintf(temp,sizeof(temp),"%s.new",dst)>=(int)sizeof(temp))fail("path");int out=open(temp,O_WRONLY|O_NOFOLLOW|O_CLOEXEC|O_CREAT|O_TRUNC,mode);if(out<0)fail(temp);char b[8192];ssize_t n;while((n=read(in,b,sizeof(b)))>0){ssize_t off=0;while(off<n){ssize_t k=write(out,b+off,(size_t)(n-off));if(k<=0)fail("write");off+=k;}}if(n<0||fchmod(out,mode)||close(out)||rename(temp,dst))fail(dst);close(in);}
 static void enable(const char *name){char unit[160],link[192],target[96];snprintf(unit,sizeof(unit),"/newroot/etc/systemd/system/%s.service",name);snprintf(link,sizeof(link),"/newroot/etc/systemd/system/multi-user.target.wants/%s.service",name);snprintf(target,sizeof(target),"../%s.service",name);char src[96];snprintf(src,sizeof(src),"/%s.service",name);copy(src,unit,0644);if(symlink(target,link)&&errno!=EEXIST)fail(link);}
@@ -136,6 +243,7 @@ int main(void){if(getpid()!=1)return 126;dir("/dev");mountfs("devtmpfs","/dev","
     dir("/proc");dir("/sys");dir("/lower");dir("/data");dir("/newroot");mountfs("proc","/proc","proc",MS_NOSUID|MS_NODEV|MS_NOEXEC,NULL);mountfs("sysfs","/sys","sysfs",MS_NOSUID|MS_NODEV|MS_NOEXEC,NULL);
     char cmd[512]={0},slot[8]={0};FILE *fp=fopen("/proc/cmdline","r");if(!fp||!fgets(cmd,sizeof(cmd),fp))fail("cmdline");fclose(fp);
     int sysinit=0,early=0,rw=0,net=0,force_safe=0,force_discard=0,storage_resize=0,job=access("/job",R_OK)==0;
+    char host[64]="NaiLoong";
     for(char *s=strtok(cmd," \n");s;s=strtok(NULL," \n")){
         if(!strcmp(s,"chrix.init=systemd"))sysinit=1;
         if(!strcmp(s,"chrix.early-agent=1"))early=1;
@@ -144,7 +252,9 @@ int main(void){if(getpid()!=1)return 126;dir("/dev");mountfs("devtmpfs","/dev","
         if(!strcmp(s,"chrix.overlay=discard"))force_discard=1;
         if(!strcmp(s,"chrix.storage=resize"))storage_resize=1;
         if(!strcmp(s,"chrix.storage=resize-poweroff"))storage_resize=2;
+        if(!strncmp(s,"chrix.hostname=",15)&&valid_hostname_token(s+15)){snprintf(host,sizeof(host),"%s",s+15);}
         if(!strncmp(s,"chrix.share=",12)){const char *m=s+12;if(strncmp(m,"ro:",3)&&strncmp(m,"rw:",3))fail("share mode");const char *v=m+3;if(slot[0]||(!(strlen(v)==1&&*v>='a'&&*v<='z')&&strcmp(v,"host")))fail("share slot");strcpy(slot,v);rw=m[1]=='w';}}
+    if(sethostname(host,strlen(host))!=0)fail("sethostname");
     const char *lower_type="squashfs";
     if(mount("/dev/vda","/lower","squashfs",MS_RDONLY,NULL)!=0){
         if(mount("/dev/vda","/lower","erofs",MS_RDONLY,NULL)!=0)fail("/lower");
@@ -173,6 +283,8 @@ int main(void){if(getpid()!=1)return 126;dir("/dev");mountfs("devtmpfs","/dev","
         fprintf(stderr,"CHRIX-SAFE-MODE: %s\n",safe_reason);
     }
     dir("/newroot/usr/local/lib");dir("/newroot/usr/local/lib/chrix");copy("/agent","/newroot/usr/local/lib/chrix/agent",0755);copy("/supervise","/newroot/usr/local/lib/chrix/init",0755);copy("/service","/newroot/usr/local/lib/chrix/service",0755);
+    ensure_hostname_files(host);
+    ensure_mio_user();
     if(access("/chrix-host",R_OK)==0){dir("/newroot/usr/local/bin");copy("/chrix-host","/newroot/usr/local/bin/chrix-host",0755);}
     if(access("/chrix-shm",R_OK)==0){dir("/newroot/usr/local/bin");copy("/chrix-shm","/newroot/usr/local/bin/chrix-shm",0755);}
     if(job)copy("/job","/newroot/usr/local/lib/chrix/job",0600);

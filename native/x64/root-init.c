@@ -4,7 +4,7 @@
 #if !defined(__linux__) || !defined(__x86_64__)
 #error This supervisor is a Linux x86-64 guest program.
 #endif
-enum {OPEN=2,CLOSE=3,WR=1,ACCESS=21,PID=39,CLONE=56,EXEC=59,EXIT=60,WAIT=61,MKDIR=83,MOUNT=165,REBOOT=169};
+enum {OPEN=2,CLOSE=3,WR=1,ACCESS=21,PID=39,CLONE=56,EXEC=59,EXIT=60,WAIT=61,MKDIR=83,MOUNT=165,REBOOT=169,SETHOSTNAME=170};
 static inline long sc(long nr,long a,long b,long c,long d,long e){
     register long r10 __asm__("r10")=d,r8 __asm__("r8")=e;
     __asm__ volatile("syscall":"+a"(nr):"D"(a),"S"(b),"d"(c),"r"(r10),"r"(r8):"rcx","r11","memory","cc");return nr;
@@ -15,6 +15,7 @@ int run(void) {
     static const char *const env[]={"PATH=/usr/sbin:/usr/bin:/sbin:/bin","HOME=/root","LC_ALL=C","TERM=vt100",0};
     static const char *const script[]={"/bin/sh","/chrix-run.sh",0},*const interactive[]={"/bin/sh","-i",0};
     if(call3(PID,0,0,0)!=1)return 126;
+    (void)call3(SETHOSTNAME,"NaiLoong",8,0);
     /* Some programs need real /dev/null, /proc/self/fd, or mount metadata even
      * on an offline RAM root. These are guest Linux filesystems, not host mounts. */
     const char *const points[]={"/dev","/proc","/sys","/dev/pts"};const char *const types[]={"devtmpfs","proc","sysfs","devpts"};

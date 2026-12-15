@@ -32,7 +32,7 @@ smp=${CHRIX_SMP:-1}
 xfp4=${CHRIX_X64_XFP4:-1}
 export KBUILD_BUILD_VERSION="$({ printf 'profile=%s smp=%s xfp4=%s\n' "$profile" "$smp" "$xfp4"; sha256sum g1/{Makefile,host.h,platform.c,prepare.py} g2/adapter.c g3/{build-linux.sh,mmio.c,mmio-access.h,relocations.py} "${extra[@]}"; }|sha256sum|cut -c1-12)"
 m=(make -C "$src" O="$out" ARCH=wasm LLVM=1 HOSTCC=gcc KWEMU="$PWD/libcpu-adapter.a" LOCALVERSION=-chrix-${STAGE:-g3})
-cp /work/g1/kout/.config "$out/.config"; "$src/scripts/config" --file "$out/.config" -d HVC_WASM -d BLK_DEV_KWBLK -e VIRTIO_MENU -e VIRTIO_MMIO -e VIRTIO_CONSOLE -e VIRTIO_BLK -e VIRTIO_NET -e VIRTIO_VSOCKETS -e NET_9P_VIRTIO
+cp /work/g1/kout/.config "$out/.config"; "$src/scripts/config" --file "$out/.config" --set-str DEFAULT_HOSTNAME NaiLoong -d HVC_WASM -d BLK_DEV_KWBLK -e VIRTIO_MENU -e VIRTIO_MMIO -e VIRTIO_CONSOLE -e VIRTIO_BLK -e VIRTIO_NET -e VIRTIO_VSOCKETS -e NET_9P_VIRTIO
 if [[ $machine == 62 ]];then "$src/scripts/config" --file "$out/.config" -d COREDUMP -d BINFMT_MISC;fi
 required=(VIRTIO_MMIO VIRTIO_CONSOLE VIRTIO_BLK VIRTIO_NET VIRTIO_VSOCKETS NET_9P_VIRTIO)
 if [[ $smp == 1 ]];then "$src/scripts/config" --file "$out/.config" -e SMP --set-val NR_CPUS 8; required+=(SMP); fi
@@ -41,7 +41,7 @@ case "$profile:$machine" in
     containers:183) for c in CGROUP_PIDS MEMCG CGROUP_SCHED FAIR_GROUP_SCHED CFS_BANDWIDTH;do "$src/scripts/config" --file "$out/.config" -e "$c";required+=("$c");done;;
     *) echo 'unsupported kernel profile' >&2;exit 2;;
 esac
-"${m[@]}" olddefconfig;for c in "${required[@]}";do grep -qx CONFIG_$c=y "$out/.config" || { echo "missing $c" >&2;exit 2; };done
+"${m[@]}" olddefconfig;for c in "${required[@]}";do grep -qx CONFIG_$c=y "$out/.config" || { echo "missing $c" >&2;exit 2; };done; grep -qx 'CONFIG_DEFAULT_HOSTNAME="NaiLoong"' "$out/.config" || { echo "missing DEFAULT_HOSTNAME=NaiLoong" >&2;exit 2; }
 "${m[@]}" -j"${JOBS:-12}" vmlinux
 (cd "$out"; ld.lld --no-relax -z noexecstack --build-id=sha1 --emit-relocs -T arch/wasm/kernel/vmlinux.lds -o ../g3-linked.elf --whole-archive vmlinux.a .vmlinux.export.o init/version-timestamp.o --no-whole-archive --start-group ../libcpu-adapter.a --end-group)
 elf=$PWD/g3-linked.elf; python3 g1/pe.py "$elf" chrix-kernel.dll;python3 g2/pack.py chrix-kernel.dll "$elf"
