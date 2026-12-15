@@ -372,6 +372,40 @@ static inline void commit(PreparedCache &jc) {
                         slots[idx].rec_off = static_cast<uint32_t>(recsOff64) + relRecOff;
                     }
                     std::memcpy(outBlob.data() + recsOff64, recStream.data(), recStream.size());
+                    /* Link all records sharing (page sha256, flags) into a circular ring via JitTplHdr::page_next_off
+                     * so Worker can materialize an entire 4 KiB page of cached traces under 1 VirtualProtect(RW->RX). */
+                    {
+                        struct PageKey {
+                            uint64_t h[4];
+                            uint16_t flags;
+                            bool operator==(const PageKey &o) const noexcept {
+                                return flags == o.flags && h[0] == o.h[0] && h[1] == o.h[1] && h[2] == o.h[2] && h[3] == o.h[3];
+                            }
+                        };
+                        struct PageKeyHash {
+                            size_t operator()(const PageKey &pk) const noexcept {
+                                return static_cast<size_t>(jitc_slot_hash(pk.h, 0u, pk.flags));
+                            }
+                        };
+                        std::unordered_map<PageKey, std::vector<std::pair<uint16_t, uint32_t>>, PageKeyHash> byPage;
+                        byPage.reserve(keysOrdered.size() / 4u + 16u);
+                        for (const Key &k : keysOrdered) {
+                            uint32_t absOff = static_cast<uint32_t>(recsOff64) + keyToRecOff[k];
+                            reinterpret_cast<JitTplHdr *>(outBlob.data() + absOff)->page_next_off = 0u;
+                            PageKey pk{{k.h[0], k.h[1], k.h[2], k.h[3]}, k.flags};
+                            byPage[pk].emplace_back(k.off, absOff);
+                        }
+                        for (auto &kv : byPage) {
+                            auto &vec = kv.second;
+                            if (vec.size() < 2u) continue;
+                            std::sort(vec.begin(), vec.end());
+                            for (size_t i = 0; i < vec.size(); ++i) {
+                                uint32_t curOff = vec[i].second;
+                                uint32_t nxtOff = vec[(i + 1u) % vec.size()].second;
+                                reinterpret_cast<JitTplHdr *>(outBlob.data() + curOff)->page_next_off = nxtOff;
+                            }
+                        }
+                    }
 
                     uint64_t nextSeq = curSeq + 1ULL;
                     std::wstring nextPath = (dirPath / (hex64(jc.buildTag) + L"-" + std::to_wstring(nextSeq) + L".bin")).wstring();

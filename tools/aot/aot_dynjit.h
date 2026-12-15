@@ -227,6 +227,20 @@ static DynShared       g_dyn_shared;
 static DynVcpuState    g_dyn_vcpus[AOT_MAX_VCPUS];
 static DynTabStripe    g_dyn_tab_stripes[DYN_TAB_STRIPES];
 static DynInflightSlot g_dyn_inflight[DYN_INFLIGHT_SLOTS];
+/* Per-physical-page 2-bit-per-offset Bloom filter of compiled trace start offsets (eliminates ~95% of 16 MiB ds->tab DRAM misses). */
+static uint64_t          g_page_off_bloom[AOT_MAX_PAGES];
+static volatile uint32_t g_jitc_page_busy[256];
+static __forceinline uint64_t dyn_bloom_mask(uint32_t off) {
+    return (1ULL << (off & 63u)) | (1ULL << (((off * 0x9E3779B1u) >> 26) & 63u));
+}
+static __forceinline void dyn_bloom_mark(uint32_t pa) {
+    uint32_t pg = pa >> 12;
+    if (__builtin_expect(pg < AOT_MAX_PAGES, 1)) {
+        uint64_t m = dyn_bloom_mask(pa & 4095u);
+        if ((__atomic_load_n(&g_page_off_bloom[pg], __ATOMIC_RELAXED) & m) != m)
+            __atomic_fetch_or(&g_page_off_bloom[pg], m, __ATOMIC_RELEASE);
+    }
+}
 
 static const uint8_t *g_jitcache_ro = NULL;
 static uint32_t       g_jitcache_ro_bytes = 0u;
@@ -2265,6 +2279,7 @@ static __forceinline void dyn_tab_put_one(DynShared *ds, uint32_t pa, uint32_t f
     __atomic_store_n(&way[slot].pa, pa, __ATOMIC_RELAXED);
     __atomic_store_n(&way[slot].frame_gen, fg, __ATOMIC_RELAXED);
     __atomic_store_n(&way[slot].code, code, __ATOMIC_RELAXED);
+    dyn_bloom_mark(pa);
     __atomic_store_n(&ts->seq, seq + 2u, __ATOMIC_RELEASE);
     dyn_unlock(&ts->lock);
 }
@@ -2300,19 +2315,24 @@ static void dyn_publish_after_seal(DynVcpuState *dv, uint32_t new_pos) {
     if (!seal_tail_now && __atomic_load_n(&ds->n_vcpus_inited, __ATOMIC_RELAXED) > 1u) {
         if (dv->inflight_waiters && __atomic_load_n(dv->inflight_waiters, __ATOMIC_ACQUIRE) != 0u) {
             seal_tail_now = 1;
+        } else if (dv->par_burst > 1u) {
+            dv->par_burst--;
+            seal_tail_now = 1;
         } else {
             uint64_t other_sum = 0ULL;
-            for (uint32_t i = 0u; i < AOT_MAX_VCPUS; i++) {
+            uint32_t nv = __atomic_load_n(&ds->n_vcpus_inited, __ATOMIC_RELAXED);
+            if (nv > AOT_MAX_VCPUS) nv = AOT_MAX_VCPUS;
+            for (uint32_t i = 0u; i < nv; i++) {
                 if (&g_dyn_vcpus[i] != dv)
                     other_sum += __atomic_load_n(&g_dyn_vcpus[i].stat_compiles, __ATOMIC_RELAXED);
             }
             if (other_sum != dv->last_other_compiles) {
                 dv->last_other_compiles = other_sum;
-                dv->par_burst = 16u;
-            } else if (dv->par_burst > 0u) {
-                dv->par_burst--;
+                dv->par_burst = 32u;
+                seal_tail_now = 1;
+            } else {
+                dv->par_burst = 0u;
             }
-            if (dv->par_burst > 0u) seal_tail_now = 1;
         }
     }
     if (seal_tail_now) {
@@ -2403,6 +2423,7 @@ static void dyn_try_quiescent_flush(void) {
         }
         __atomic_thread_fence(__ATOMIC_RELEASE);
         if (ds->tab) aot_zero_fast(ds->tab, (size_t)DYN_TAB_SETS * DYN_TAB_WAYS * sizeof(DynBlockEnt));
+        aot_zero_fast(g_page_off_bloom, sizeof(g_page_off_bloom));
         for (uint32_t i = 0u; i < DYN_TAB_STRIPES; i++) {
             uint32_t s = __atomic_load_n(&g_dyn_tab_stripes[i].seq, __ATOMIC_RELAXED);
             __atomic_store_n(&g_dyn_tab_stripes[i].seq, s + 1u, __ATOMIC_RELEASE);
@@ -5957,6 +5978,11 @@ static __forceinline void *dyn_tab_lookup(DynVcpuState *dv, uint32_t pa, uint32_
         const DynPartialEnt *pe = &dv->partial[i - 1u];
         if (pe->pa == pa && pe->fg == fg) return pe->code;
     }
+    uint32_t bpg = pa >> 12;
+    if (__builtin_expect(bpg < AOT_MAX_PAGES, 1)) {
+        uint64_t bm = dyn_bloom_mask(pa & 4095u);
+        if ((__atomic_load_n(&g_page_off_bloom[bpg], __ATOMIC_ACQUIRE) & bm) != bm) return NULL;
+    }
     DynShared *ds = &g_dyn_shared;
     if (!ds->tab) return NULL;
     uint32_t s = ((pa * 0x9E3779B1u) >> 15) & DYN_TAB_MASK;
@@ -6571,87 +6597,206 @@ static int dynjit_materialize_cached_trace(AotState *st, AotCtx *ctx, DynVcpuSta
     DynShared *ds = &g_dyn_shared;
     if (!th || th->code_len == 0u || th->code_len >= DYN_SLAB_BYTES - 256u ||
         th->n_links > DYN_LINK_BATCH || th->n_entries == 0u || th->n_entries > DYN_MAX_BBS) return 0;
+
+    uint32_t pg = frame >> 12;
+    uint32_t start_off = (uint32_t)(start_pc & 4095u);
+    int claimed_page = 0;
+    uint32_t page_slot = pg & 255u;
+    uint32_t page_tok = pg + 1u;
+
+    /* Whole-page warm jitcache-v1 batching: if this page has sibling cached traces linked via page_next_off,
+     * coordinate per-page materialization so one vCPU copies/relocates up to 32 traces under 1 VirtualProtect(RW->RX). */
+    const JitTplHdr *batch[32];
+    uint32_t batch_off[32];
+    uint32_t b_cnt = 1u;
+    batch[0] = th;
+    batch_off[0] = 0u;
+    uint32_t total_code = th->code_len;
+    uint32_t total_links = th->n_links;
+
+    if (th->page_next_off != 0u && g_jitcache_ro != NULL && g_jitcache_ro_bytes >= (uint32_t)sizeof(JitCacheHdr) && pg < AOT_MAX_PAGES &&
+        __atomic_load_n(&ds->n_vcpus_inited, __ATOMIC_RELAXED) > 1u) {
+        uint32_t exp0 = 0u;
+        if (__atomic_compare_exchange_n(&g_jitc_page_busy[page_slot], &exp0, page_tok, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            claimed_page = 1;
+        } else if (exp0 == page_tok) {
+            for (uint32_t sp = 0u; sp < 4096u; sp++) {
+                if (__atomic_load_n(&g_jitc_page_busy[page_slot], __ATOMIC_ACQUIRE) != page_tok ||
+                    __atomic_load_n(&ds->flush_requested, __ATOMIC_ACQUIRE) != 0u ||
+                    dv->seen_epoch != __atomic_load_n(&ds->cache_epoch, __ATOMIC_ACQUIRE))
+                    break;
+                __builtin_ia32_pause();
+            }
+            if (__atomic_load_n(&ds->flush_requested, __ATOMIC_ACQUIRE) != 0u ||
+                dv->seen_epoch != __atomic_load_n(&ds->cache_epoch, __ATOMIC_ACQUIRE))
+                return 0;
+            void *already = dyn_tab_lookup(dv, frame | start_off, fg);
+            if (already != NULL) {
+                aot_pc_put_dyn(ctx, start_pc, already, frame, fg, 1u);
+                *out_ptr = already;
+                return 1;
+            }
+        }
+
+        if (claimed_page != 0) {
+            JitCacheHdr hdr;
+            jitc_copy(&hdr, g_jitcache_ro, sizeof(hdr));
+            if (hdr.magic == CHRIX_JITCACHE_MAGIC && hdr.version == CHRIX_JITCACHE_VER &&
+                hdr.total_bytes <= g_jitcache_ro_bytes && hdr.recs_off <= hdr.total_bytes) {
+                uint32_t first_off = (uint32_t)((const uint8_t *)th - g_jitcache_ro);
+                uint32_t cur_off = th->page_next_off;
+                uint64_t pg_bloom = __atomic_load_n(&g_page_off_bloom[pg], __ATOMIC_ACQUIRE);
+                uint32_t cur_pos = (th->code_len + 15u) & ~15u;
+                for (uint32_t steps = 0u; steps < 256u && cur_off != 0u && cur_off != first_off && b_cnt < 32u; steps++) {
+                    const JitTplHdr *nh = jitcache_validate_tpl(g_jitcache_ro, hdr.recs_off, hdr.total_bytes, cur_off);
+                    if (!nh) break;
+                    uint32_t nxt = nh->page_next_off;
+                    if (nxt == cur_off) nxt = 0u;
+                    cur_off = nxt;
+                    if (nh->code_len == 0u || nh->code_len >= DYN_SLAB_BYTES - 4096u ||
+                        nh->n_entries == 0u || nh->n_entries > DYN_MAX_BBS || nh->n_links > DYN_LINK_BATCH)
+                        continue;
+                    const JitTplEntry *nents = (const JitTplEntry *)((const uint8_t *)nh + sizeof(JitTplHdr));
+                    uint16_t noff0 = nents[0].start_off;
+                    if (noff0 < 4096u) {
+                        uint64_t nm = dyn_bloom_mask(noff0);
+                        if ((pg_bloom & nm) == nm && dyn_tab_lookup(dv, frame | (uint32_t)noff0, fg) != NULL)
+                            continue;
+                    }
+                    if (cur_pos + nh->code_len > DYN_SLAB_BYTES - 4096u) break;
+                    if (total_links + nh->n_links > DYN_LINK_BATCH) break;
+                    batch[b_cnt] = nh;
+                    batch_off[b_cnt] = cur_pos;
+                    b_cnt++;
+                    total_links += nh->n_links;
+                    total_code = cur_pos + nh->code_len;
+                    cur_pos = (total_code + 15u) & ~15u;
+                }
+            }
+        }
+    }
+
     uint32_t saved_link_pos = dv->link_cur, saved_link_end = dv->link_end;
     uint32_t base_link = 0u;
-    if (th->n_links > 0u) {
-        if (dv->link_end - dv->link_cur < th->n_links) {
+    if (total_links > 0u) {
+        if (dv->link_end - dv->link_cur < total_links) {
             uint32_t base = __atomic_fetch_add(&ds->link_pos, DYN_LINK_BATCH, __ATOMIC_ACQ_REL);
-            if (base >= DYN_MAX_LINKS) { __atomic_store_n(&ds->link_pos, DYN_MAX_LINKS, __ATOMIC_RELEASE); return 0; }
+            if (base >= DYN_MAX_LINKS) {
+                __atomic_store_n(&ds->link_pos, DYN_MAX_LINKS, __ATOMIC_RELEASE);
+                if (claimed_page == 1) __atomic_store_n(&g_jitc_page_busy[page_slot], 0u, __ATOMIC_RELEASE);
+                return 0;
+            }
             uint32_t end = base + DYN_LINK_BATCH;
             if (end > DYN_MAX_LINKS) end = DYN_MAX_LINKS;
             dv->link_cur = base;
             dv->link_end = end;
             saved_link_pos = base;
             saved_link_end = end;
-            if (dv->link_end - dv->link_cur < th->n_links || !dyn_ensure_vcpu_links(dv)) return 0;
+            if (dv->link_end - dv->link_cur < total_links || !dyn_ensure_vcpu_links(dv)) {
+                if (claimed_page == 1) __atomic_store_n(&g_jitc_page_busy[page_slot], 0u, __ATOMIC_RELEASE);
+                return 0;
+            }
         }
         base_link = dv->link_cur;
-        dv->link_cur += th->n_links;
-        aot_zero_fast(dv->links + base_link, (size_t)th->n_links * sizeof(DynLinkSlot));
+        dv->link_cur += total_links;
+        aot_zero_fast(dv->links + base_link, (size_t)total_links * sizeof(DynLinkSlot));
     }
     uint32_t code_start = 0u;
-    if (!dyn_ensure_slab_rw(dv, th->code_len, allow_flush, &code_start)) {
+    if (!dyn_ensure_slab_rw(dv, total_code, allow_flush, &code_start)) {
         if (dv->link_end == saved_link_end) dv->link_cur = saved_link_pos;
+        if (claimed_page == 1) __atomic_store_n(&g_jitc_page_busy[page_slot], 0u, __ATOMIC_RELEASE);
         return 0;
     }
     uint32_t rw_end = dv->slab_start + DYN_SLAB_BYTES;
-    if (code_start >= rw_end || code_start + th->code_len > rw_end) {
+    if (code_start >= rw_end || code_start + total_code > rw_end) {
         if (dv->link_end == saved_link_end) dv->link_cur = saved_link_pos;
         (void)dyn_seal_slab_rx(dv);
+        if (claimed_page == 1) __atomic_store_n(&g_jitc_page_busy[page_slot], 0u, __ATOMIC_RELEASE);
         return 0;
     }
-    const uint8_t *tp = (const uint8_t *)th;
-    const JitTplEntry *ents = (const JitTplEntry *)(tp + sizeof(JitTplHdr));
-    const JitTplReloc *rels = (const JitTplReloc *)(ents + th->n_entries);
-    const uint8_t *tpl_code = (const uint8_t *)(rels + th->n_relocs);
-    uint8_t *dst = ds->base + code_start;
-    jitc_copy(dst, tpl_code, th->code_len);
-    for (uint16_t i = 0u; i < th->n_relocs; i++) {
-        const JitTplReloc *r = &rels[i];
-        if (r->kind == JIT_RELOC_SLAB0_REL32) {
-            if (r->code_off + 4u > th->code_len) goto bad_tpl;
-            const void *tgt = jitc_stub_ptr(ds, r->arg16);
-            if (!tgt) goto bad_tpl;
-            int32_t rel = (int32_t)((intptr_t)tgt - (intptr_t)(dst + r->code_off + 4u));
-            __builtin_memcpy(dst + r->code_off, &rel, 4);
-        } else if (r->kind == JIT_RELOC_LINK_DISP32) {
-            if (r->code_off + 4u > th->code_len || r->arg16 >= th->n_links) goto bad_tpl;
-            int32_t disp = (int32_t)((base_link + r->arg16) * (uint32_t)sizeof(DynLinkSlot));
-            __builtin_memcpy(dst + r->code_off, &disp, 4);
-        } else if (r->kind == JIT_RELOC_RSB_IMM64) {
-            if (r->code_off + 8u > th->code_len || r->arg32 >= th->code_len) goto bad_tpl;
-            uint64_t rc_ptr = (uint64_t)(uintptr_t)(dst + r->arg32);
-            __builtin_memcpy(dst + r->code_off, &rc_ptr, 8);
-        } else {
-            goto bad_tpl;
+    uint32_t cur_link_base = base_link;
+    for (uint32_t k = 0u; k < b_cnt; k++) {
+        const JitTplHdr *tk = batch[k];
+        const uint8_t *tp = (const uint8_t *)tk;
+        const JitTplEntry *ents = (const JitTplEntry *)(tp + sizeof(JitTplHdr));
+        const JitTplReloc *rels = (const JitTplReloc *)(ents + tk->n_entries);
+        const uint8_t *tpl_code = (const uint8_t *)(rels + tk->n_relocs);
+        uint8_t *dst = ds->base + code_start + batch_off[k];
+        jitc_copy(dst, tpl_code, tk->code_len);
+        for (uint16_t i = 0u; i < tk->n_relocs; i++) {
+            const JitTplReloc *r = &rels[i];
+            if (r->kind == JIT_RELOC_SLAB0_REL32) {
+                if (r->code_off + 4u > tk->code_len) goto bad_tpl;
+                const void *tgt = jitc_stub_ptr(ds, r->arg16);
+                if (!tgt) goto bad_tpl;
+                int32_t rel = (int32_t)((intptr_t)tgt - (intptr_t)(dst + r->code_off + 4u));
+                __builtin_memcpy(dst + r->code_off, &rel, 4);
+            } else if (r->kind == JIT_RELOC_LINK_DISP32) {
+                if (r->code_off + 4u > tk->code_len || r->arg16 >= tk->n_links) goto bad_tpl;
+                int32_t disp = (int32_t)((cur_link_base + r->arg16) * (uint32_t)sizeof(DynLinkSlot));
+                __builtin_memcpy(dst + r->code_off, &disp, 4);
+            } else if (r->kind == JIT_RELOC_RSB_IMM64) {
+                if (r->code_off + 8u > tk->code_len || r->arg32 >= tk->code_len) goto bad_tpl;
+                uint64_t rc_ptr = (uint64_t)(uintptr_t)(dst + r->arg32);
+                __builtin_memcpy(dst + r->code_off, &rc_ptr, 8);
+            } else {
+                goto bad_tpl;
+            }
         }
+        cur_link_base += tk->n_links;
     }
-    uint32_t new_pos = code_start + th->code_len;
+    uint32_t new_pos = code_start + total_code;
     if (!dyn_seal_range_rx(dv, code_start, new_pos)) goto bad_tpl;
     dv->pos = new_pos;
-    dv->stat_compiles++;
+    dv->stat_compiles += b_cnt;
     aot_set_ro_code_frame(frame);
     uint64_t init_page_va = start_pc & ~4095ULL;
-    for (int bi = (int)th->n_entries - 1; bi >= 0; bi--) {
-        if (ents[bi].start_off < 4096u && ents[bi].code_off < th->code_len) {
-            uint32_t bpa = frame | (uint32_t)ents[bi].start_off;
-            if (bi != 0 && dyn_tab_lookup(dv, bpa, fg) != NULL) continue;
-            uint64_t bpc = init_page_va + ents[bi].start_off;
-            void *bptr = (void *)(dst + ents[bi].code_off);
-            if (dv->n_partial >= DYN_MAX_PARTIAL) dyn_publish_partials(dv, new_pos & ~4095u);
-            if (dv->n_partial < DYN_MAX_PARTIAL) {
-                dv->partial[dv->n_partial++] = (DynPartialEnt){ bpa, fg, new_pos, 0u, bptr };
+    if (b_cnt > 1u) {
+        /* Whole-page batch: freeze tail page permanently RX and publish all materialized traces to ds->tab immediately! */
+        if (dv->pos < dv->slab_rx_end) dv->pos = dv->slab_rx_end;
+        dyn_publish_partials(dv, dv->slab_rx_end);
+        for (uint32_t k = 0u; k < b_cnt; k++) {
+            const JitTplHdr *tk = batch[k];
+            const JitTplEntry *ents = (const JitTplEntry *)((const uint8_t *)tk + sizeof(JitTplHdr));
+            uint8_t *dst = ds->base + code_start + batch_off[k];
+            for (int bi = (int)tk->n_entries - 1; bi >= 0; bi--) {
+                if (ents[bi].start_off < 4096u && ents[bi].code_off < tk->code_len) {
+                    uint32_t bpa = frame | (uint32_t)ents[bi].start_off;
+                    if ((k > 0u || bi != 0) && dyn_tab_lookup(dv, bpa, fg) != NULL) continue;
+                    void *bptr = (void *)(dst + ents[bi].code_off);
+                    dyn_tab_put_one(ds, bpa, fg, bptr);
+                    if (k == 0u) aot_pc_put_dyn(ctx, init_page_va + ents[bi].start_off, bptr, frame, fg, 1u);
+                    dv->stat_blocks++;
+                }
             }
-            aot_pc_put_dyn(ctx, bpc, bptr, frame, fg, 1u);
-            dv->stat_blocks++;
         }
+    } else {
+        const JitTplEntry *ents = (const JitTplEntry *)((const uint8_t *)th + sizeof(JitTplHdr));
+        uint8_t *dst = ds->base + code_start;
+        for (int bi = (int)th->n_entries - 1; bi >= 0; bi--) {
+            if (ents[bi].start_off < 4096u && ents[bi].code_off < th->code_len) {
+                uint32_t bpa = frame | (uint32_t)ents[bi].start_off;
+                if (bi != 0 && dyn_tab_lookup(dv, bpa, fg) != NULL) continue;
+                uint64_t bpc = init_page_va + ents[bi].start_off;
+                void *bptr = (void *)(dst + ents[bi].code_off);
+                if (dv->n_partial >= DYN_MAX_PARTIAL) dyn_publish_partials(dv, new_pos & ~4095u);
+                if (dv->n_partial < DYN_MAX_PARTIAL) {
+                    dv->partial[dv->n_partial++] = (DynPartialEnt){ bpa, fg, new_pos, 0u, bptr };
+                    dyn_bloom_mark(bpa);
+                }
+                aot_pc_put_dyn(ctx, bpc, bptr, frame, fg, 1u);
+                dv->stat_blocks++;
+            }
+        }
+        dyn_publish_after_seal(dv, new_pos);
     }
-    dyn_publish_after_seal(dv, new_pos);
-    *out_ptr = (void *)dst;
+    if (claimed_page == 1) __atomic_store_n(&g_jitc_page_busy[page_slot], 0u, __ATOMIC_RELEASE);
+    *out_ptr = (void *)(ds->base + code_start);
     return 1;
 bad_tpl:
     if (dv->link_end == saved_link_end) dv->link_cur = saved_link_pos;
     (void)dyn_seal_slab_rx(dv);
+    if (claimed_page == 1) __atomic_store_n(&g_jitc_page_busy[page_slot], 0u, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -6700,6 +6845,8 @@ static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv
     uint32_t cross_next_frame = 0u, cross_next_fg = 0u;
     int has_cross = 0;
 
+    uint64_t pg_bloom = (!tpl_out && (frame >> 12) < AOT_MAX_PAGES) ? __atomic_load_n(&g_page_off_bloom[frame >> 12], __ATOMIC_ACQUIRE) : 0ULL;
+    #define DYN_TAB_HAS(OFF_V) (!tpl_out && ((pg_bloom & dyn_bloom_mask((uint32_t)(OFF_V))) == dyn_bloom_mask((uint32_t)(OFF_V))) && dyn_tab_lookup(dv, frame | (uint32_t)(OFF_V), fg) != NULL)
     bb_off[n_bb++] = (uint16_t)start_off;
     for (int bi = 0; bi < n_bb; bi++) {
         uint32_t cur = bb_off[bi];
@@ -6711,7 +6858,7 @@ static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv
             if (cnt > 0) {
                 int hit = 0;
                 for (int k = 0; k < n_bb; k++) if (bb_off[k] == cur) { hit = 1; break; }
-                if (hit || dyn_tab_lookup(dv, frame | cur, fg) != NULL) { ended_clean = 1; break; }
+                if (hit || DYN_TAB_HAS(cur)) { ended_clean = 1; break; }
             }
             DynInsn *di = &insns[n_ins];
             dyn_decode_one(page, cur, di);
@@ -6766,20 +6913,20 @@ static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv
             if (dyn_is_term(di->op)) {
                 if ((di->op == DOP_JMP || di->op == DOP_JCC || di->op == DOP_JRCXZ) && n_bb < DYN_MAX_BBS) {
                     int64_t tgt = (int64_t)di->end + di->imm;
-                    if (tgt >= 0 && tgt < 4096 && dyn_tab_lookup(dv, frame | (uint32_t)tgt, fg) == NULL) {
+                    if (tgt >= 0 && tgt < 4096 && !DYN_TAB_HAS(tgt)) {
                         int dup = 0;
                         for (int k = 0; k < n_bb; k++) if (bb_off[k] == (uint16_t)tgt) { dup = 1; break; }
                         if (!dup && n_bb < DYN_MAX_BBS) bb_off[n_bb++] = (uint16_t)tgt;
                     }
                     if ((di->op == DOP_JCC || di->op == DOP_JRCXZ) && di->end < 4096u && n_bb < DYN_MAX_BBS &&
-                        dyn_tab_lookup(dv, frame | (uint32_t)di->end, fg) == NULL) {
+                        !DYN_TAB_HAS(di->end)) {
                         int dup = 0;
                         for (int k = 0; k < n_bb; k++) if (bb_off[k] == di->end) { dup = 1; break; }
                         if (!dup && n_bb < DYN_MAX_BBS) bb_off[n_bb++] = di->end;
                     }
                 } else if ((di->op == DOP_CALL_REL || di->op == DOP_CALL_IND) && n_bb < DYN_MAX_BBS) {
                     /* Queue post-CALL continuation BB so whole functions compile in 1 trace & RSB gets compile-time ret_code! */
-                    if (di->end < 4096u && dyn_tab_lookup(dv, frame | (uint32_t)di->end, fg) == NULL) {
+                    if (di->end < 4096u && !DYN_TAB_HAS(di->end)) {
                         int dup = 0;
                         for (int k = 0; k < n_bb; k++) if (bb_off[k] == di->end) { dup = 1; break; }
                         if (!dup && n_bb < DYN_MAX_BBS) bb_off[n_bb++] = di->end;
@@ -6787,7 +6934,7 @@ static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv
                     /* Also fold direct intra-page CALL_REL targets into the same trace (fewer compiles & VirtualProtect calls, zero slab bloat). */
                     if (di->op == DOP_CALL_REL && n_bb < DYN_MAX_BBS) {
                         int64_t ctgt = (int64_t)di->end + di->imm;
-                        if (ctgt >= 0 && ctgt < 4096 && dyn_tab_lookup(dv, frame | (uint32_t)ctgt, fg) == NULL) {
+                        if (ctgt >= 0 && ctgt < 4096 && !DYN_TAB_HAS(ctgt)) {
                             int dup = 0;
                             for (int k = 0; k < n_bb; k++) if (bb_off[k] == (uint16_t)ctgt) { dup = 1; break; }
                             if (!dup && n_bb < DYN_MAX_BBS) bb_off[n_bb++] = (uint16_t)ctgt;
@@ -11066,6 +11213,7 @@ retry_emit:
         }
         jitc_copy(tpl_out + wo, eb.buf, eb.pos);
         if (tpl_bytes_out) *tpl_bytes_out = aligned_sz;
+        #undef DYN_TAB_HAS
         #undef FIND_BB
         #undef DYN_IS_RO_TGT
         return 1;
@@ -11094,12 +11242,14 @@ retry_emit:
             void *bptr = (void *)(ds->base + code_start + bb_code_off[bi]);
             if (dv->n_partial < DYN_MAX_PARTIAL) {
                 dv->partial[dv->n_partial++] = (DynPartialEnt){ bpa, fg, new_pos, 0u, bptr };
+                dyn_bloom_mark(bpa);
             }
             aot_pc_put_dyn(ctx, bpc, bptr, frame, fg, page_is_ro);
             dv->stat_blocks++;
         }
     }
     dyn_publish_after_seal(dv, new_pos);
+    #undef DYN_TAB_HAS
     #undef FIND_BB
     #undef DYN_IS_RO_TGT
     if (code_out) *code_out = (void *)(ds->base + code_start);

@@ -98,7 +98,7 @@ typedef struct JitTplHdr {
     uint16_t n_relocs;    /* relocations */
     uint16_t n_links;     /* per-vCPU DynLinkSlots consumed */
     uint16_t pad16;
-    uint32_t reserved;
+    uint32_t page_next_off; /* 0 = single record on page; else circular ring byte offset in blob to next JitTplHdr sharing (sha256, flags) */
 } JitTplHdr;
 JITC_STATIC_ASSERT(sizeof(JitTplHdr) == 24, "JitTplHdr size");
 
@@ -150,6 +150,20 @@ static inline uint64_t jitc_slot_hash(const uint64_t h[4], uint16_t off, uint16_
     return x;
 }
 
+static inline const JitTplHdr *jitcache_validate_tpl(
+    const uint8_t *base, uint32_t recs_off, uint32_t total_bytes, uint32_t ro)
+{
+    if (ro < recs_off || (uint64_t)ro + sizeof(JitTplHdr) > total_bytes) return NULL;
+    const JitTplHdr *th = (const JitTplHdr *)(base + ro);
+    uint64_t need = (uint64_t)sizeof(JitTplHdr) +
+        (uint64_t)th->n_entries * sizeof(JitTplEntry) +
+        (uint64_t)th->n_relocs * sizeof(JitTplReloc) +
+        (uint64_t)th->code_len;
+    if (th->rec_bytes < need || (uint64_t)ro + th->rec_bytes > total_bytes) return NULL;
+    if (th->n_entries == 0u || th->code_len == 0u) return NULL;
+    return th;
+}
+
 static inline const JitTplHdr *jitcache_lookup(
     const uint8_t *base, uint32_t bytes, uint64_t expected_build_tag,
     const uint8_t sha[32], uint16_t off, uint16_t flags)
@@ -176,15 +190,7 @@ static inline const JitTplHdr *jitcache_lookup(
         if (ro == 0u) return NULL;
         if (sl->off == off && sl->flags == flags &&
             sl->h[0] == kh[0] && sl->h[1] == kh[1] && sl->h[2] == kh[2] && sl->h[3] == kh[3]) {
-            if (ro < hdr.recs_off || (uint64_t)ro + sizeof(JitTplHdr) > hdr.total_bytes) return NULL;
-            const JitTplHdr *th = (const JitTplHdr *)(base + ro);
-            uint64_t need = (uint64_t)sizeof(JitTplHdr) +
-                (uint64_t)th->n_entries * sizeof(JitTplEntry) +
-                (uint64_t)th->n_relocs * sizeof(JitTplReloc) +
-                (uint64_t)th->code_len;
-            if (th->rec_bytes < need || (uint64_t)ro + th->rec_bytes > hdr.total_bytes) return NULL;
-            if (th->n_entries == 0u || th->code_len == 0u) return NULL;
-            return th;
+            return jitcache_validate_tpl(base, hdr.recs_off, hdr.total_bytes, ro);
         }
     }
     return NULL;

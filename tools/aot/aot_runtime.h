@@ -606,21 +606,38 @@ static int aot_try_range_flush(AotState *st, AotCtx *ctx) {
         if (a >= b || (a >> 48) != 0 || (b >> 48) > 1) return 0; /* user half only */
         lo[k] = a >> 12; hi[k] = (b + 4095u) >> 12; pages += hi[k] - lo[k];
     }
+    int code_hit = 0;
+    for (uint32_t k = 0; k < (uint32_t)n && !code_hit; k++) code_hit = aot_code_rgn_hit(ctx, lo[k], hi[k]);
     if (pages <= AOT_TLB_SIZE) {
-        for (uint32_t k = 0; k < (uint32_t)n; k++)
-            for (uint64_t v = lo[k]; v < hi[k]; v++) aot_drop_vpn(ctx, v);
+        if (code_hit) {
+            for (uint32_t k = 0; k < (uint32_t)n; k++)
+                for (uint64_t v = lo[k]; v < hi[k]; v++) aot_drop_vpn(ctx, v);
+        } else {
+            for (uint32_t k = 0; k < (uint32_t)n; k++) {
+                for (uint64_t v = lo[k]; v < hi[k]; v++) {
+                    uint32_t idx = (uint32_t)(v & AOT_TLB_MASK);
+                    if ((ctx->read_tlb[idx].tag & 0x000FFFFFFFFFFFFFULL) == v) ctx->read_tlb[idx].tag = 0;
+                    if ((ctx->write_tlb[idx].tag & 0x000FFFFFFFFFFFFFULL) == v) ctx->write_tlb[idx].tag = 0;
+                }
+            }
+        }
     } else {
         for (uint32_t i = 0; i < AOT_TLB_SIZE; i++) {
             if (aot_slot_in(ctx->read_tlb[i].tag, lo, hi, (uint32_t)n)) ctx->read_tlb[i].tag = 0;
             if (aot_slot_in(ctx->write_tlb[i].tag, lo, hi, (uint32_t)n)) ctx->write_tlb[i].tag = 0;
-            if (aot_slot_in(ctx->exec_tag[i], lo, hi, (uint32_t)n)) ctx->exec_tag[i] = 0;
+            if (code_hit && aot_slot_in(ctx->exec_tag[i], lo, hi, (uint32_t)n)) ctx->exec_tag[i] = 0;
         }
     }
-    aot_zero_fast(ctx->pmd_tag, sizeof(ctx->pmd_tag));
+    if (pages <= 64u) {
+        for (uint32_t k = 0; k < (uint32_t)n; k++) {
+            uint64_t p0 = lo[k] >> 9, p1 = (hi[k] - 1u) >> 9;
+            for (uint64_t p = p0; p <= p1; p++) ctx->pmd_tag[p & AOT_PMD_MASK] = 0;
+        }
+    } else {
+        aot_zero_fast(ctx->pmd_tag, sizeof(ctx->pmd_tag));
+    }
     ctx->stk_r_tag = 1ULL;
     ctx->stk_w_tag = 1ULL;
-    int code_hit = 0;
-    for (uint32_t k = 0; k < (uint32_t)n && !code_hit; k++) code_hit = aot_code_rgn_hit(ctx, lo[k], hi[k]);
     if (code_hit) {
         ctx->dual_va_alias = 0ULL;
         aot_bump_exec_gen(ctx);
