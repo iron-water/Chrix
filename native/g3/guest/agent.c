@@ -18,7 +18,8 @@
 #include <time.h>
 #include <unistd.h>
 #define LIMIT (64*1024)
-static unsigned char req[LIMIT+8192],reply[LIMIT+8192],result[LIMIT+2];
+#define RESULT_CAP (128*1024)
+static unsigned char req[RESULT_CAP+8192],reply[LIMIT+8192],result[RESULT_CAP+2];
 static int stream(int f,void *v,size_t n,int wr){char *p=v;while(n){ssize_t k=wr?write(f,p,n):read(f,p,n);if(k<0&&errno==EINTR)continue;if(k<=0)return -1;p+=k;n-=k;}return 0;}
 static int frame(int f,void *p,uint32_t n){uint32_t r;if(stream(f,&n,4,1)||stream(f,p,n,1)||stream(f,&r,4,0)||!r||r>sizeof(reply)||stream(f,reply,r,0))return -1;return r;}
 static long long clockms(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec*1000LL+t.tv_nsec/1000000;}
@@ -82,7 +83,7 @@ static int work(int f){uint64_t agent_id;if(getrandom(&agent_id,sizeof(agent_id)
         /* Older brokers do not recognize the tagged poll. Only negotiate polling:
          * never emulate run with a shell, or replay a rejected file transfer. */
         if(tagged&&n==4&&!memcmp(reply,"DENY",4)){tagged=0;continue;}
-        if(reply[0]==0){long long idle=clockms()-last_active;unsigned wait_us=idle<2000?1000u:(idle<10000?5000u:(idle<30000?25000u:50000u));usleep(wait_us);continue;}
+        if(reply[0]==0){long long idle=clockms()-last_active;unsigned wait_us=idle<100?200u:(idle<2000?1000u:(idle<10000?5000u:(idle<30000?25000u:50000u)));usleep(wait_us);continue;}
         last_active=clockms();if(n<13)return -1;unsigned op=reply[0],deadline=reply[5];uint32_t id,len;uint16_t plen;memcpy(&id,reply+1,4);memcpy(&plen,reply+6,2);memcpy(&len,reply+8,4);
         if(plen>4096||len>LIMIT||n!=12+plen+(int)len||!plen||memchr(reply+12,0,plen))return -1;char path[4097];memcpy(path,reply+12,plen);path[plen]=0;int rc=0,used=0;
         if(op==2&&deadline>0&&deadline<=120)rc=command(path,deadline,&used,f,id);
