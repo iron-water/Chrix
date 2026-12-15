@@ -5,6 +5,7 @@
 set -eu
 BB=/bin/busybox
 $BB mount -t devtmpfs -o mode=0755 devtmpfs /dev
+[ -e /dev/fuse ] && $BB chmod 0666 /dev/fuse || true
 exec </dev/hvc0 >/dev/hvc0 2>&1
 $BB mount -t proc proc /proc
 $BB mount -t sysfs sysfs /sys

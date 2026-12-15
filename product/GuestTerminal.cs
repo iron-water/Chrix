@@ -8,6 +8,7 @@ namespace Chrix.Product;
 
 internal static class GuestTerminal
 {
+    internal const int MaxPtySlots = 8; // Matches PTY_SLOTS in native/g3/guest/terminal.h
     internal const int LegacyMaxWrite = 4096;
     internal const int MaxWrite = 16384;
     internal const int MaxRead = 131060; // 128 KiB - 12-byte status header

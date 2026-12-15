@@ -30,6 +30,40 @@ internal sealed record CpuTopologyInfo(
     ulong RecommendedSmpAffinityMask,
     int SafeMaxHighPriorityCpus);
 
+internal sealed record MulticoreFlowControlInfo(
+    int MaxGuestCpus,
+    int SafeMaxGuestCpus,
+    int MaxConcurrentControlOps,
+    int MaxQueuedControlOps,
+    int MaxPtySlotsPerGuest,
+    int RecommendedCpuCapPct,
+    long HostTotalRamMiB,
+    long HostAvailableRamMiB,
+    long HostAvailableCommitMiB,
+    int AdmissionUnitMiB,
+    int PerGuestOverheadMiB,
+    int AdmissionTotalSlots,
+    int AdmissionUsedSlots,
+    int AdmissionFreeSlots,
+    int MinGuestRamMiB,
+    int MaxGuestRamMiB,
+    int EstimatedConcurrentDefaultGuests);
+
+internal sealed record MulticoreGuidanceInfo(
+    int RecommendedDefaultCpus,
+    int RecommendedBuildCpus,
+    int RecommendedLightweightCpus,
+    int SafeMaxGuestCpus,
+    int MaxGuestCpus,
+    int RecommendedDefaultRamMiB,
+    int RecommendedBuildRamMiB,
+    int RecommendedLightweightRamMiB,
+    string RecommendedAffinity,
+    string RecommendedPriority,
+    int RecommendedCpuCapPct,
+    string DefaultCreatePolicy,
+    MulticoreFlowControlInfo FlowControl);
+
 internal sealed record AdminPrepReceipt(
     int Version,
     string UpdatedUtc,
@@ -83,10 +117,12 @@ internal sealed record HostCapabilityReport(
     bool HasIncreaseBasePriorityPrivilege = false,
     bool HasManageVolumePrivilege = false,
     string? SignedWinTunPath = null,
-    string? DevDriveDetachedWarning = null);
+    string? DevDriveDetachedWarning = null,
+    MulticoreGuidanceInfo? MulticoreGuidance = null);
 
 internal static class HostCapabilities
 {
+    internal const int MaxKernelGuestCpus = 8; // Matches CONFIG_NR_CPUS=8 in native/g3/build-linux.sh
     internal const string DefaultCacheServiceName = "ChrixCacheService";
     internal const string DefaultCachePipeName = "chrix-admin-cache";
     const uint FileSupportsBlockRefcounting = 0x08000000u;
@@ -550,8 +586,87 @@ internal static class HostCapabilities
             // Clear the lowest bit (CPU 0) to keep desktop responsiveness smooth if all cores are P-cores.
             recMask &= recMask - 1;
         }
-        int safeMax = Math.Clamp(Math.Max(1, pCores - (hybrid ? 0 : 1)), 1, 8);
+        int safeMax = Math.Clamp(Math.Max(1, pCores - (hybrid ? 0 : 1)), 1, Math.Min(MaxKernelGuestCpus, Math.Max(1, logical)));
         return new CpuTopologyInfo(logical, cores.Count, hybrid, pCores, eCores, pMask, eMask, totalMask, recMask, safeMax);
+    }
+
+    internal static MulticoreGuidanceInfo ComputeMulticoreGuidance(CpuTopologyInfo? topology = null, bool? hasIncreasePriority = null, bool? isElevated = null)
+    {
+        var topo = topology ?? DetectCpuTopology();
+        bool incPrio = hasIncreasePriority ?? HasPrivilege("SeIncreaseBasePriorityPrivilege");
+        bool elev = isElevated ?? QueryElevation().Elevated;
+        var adm = Admission.Inspect();
+
+        int hostBound = Math.Max(1, Math.Min(MaxKernelGuestCpus, topo.LogicalProcessors));
+        int safeRaw = topo.IsHybrid && topo.EfficiencyCores > 0
+            ? Math.Max(1, topo.PerformanceCores)
+            : (topo.PhysicalCores > 1 ? topo.PhysicalCores - 1 : 1);
+        int safeMax = Math.Clamp(safeRaw, 1, hostBound);
+
+        int recLightCpus = 1;
+        int recDefaultCpus;
+        if (safeMax <= 1)
+            recDefaultCpus = 1;
+        else if (topo.IsHybrid && topo.PerformanceCores >= 2)
+            recDefaultCpus = Math.Clamp(topo.PerformanceCores / 2, 2, safeMax);
+        else
+            recDefaultCpus = Math.Clamp(Math.Max(1, topo.PhysicalCores / 2), 1, safeMax);
+        int recBuildCpus = safeMax;
+
+        int recLightRam = Math.Clamp(64, adm.MinGuestRamMiB, adm.MaxGuestRamMiB);
+        int recDefaultRam = adm.HostTotalRamMiB >= 16384 && adm.HostAvailableRamMiB >= 4096
+            ? 1024
+            : (adm.HostTotalRamMiB >= 8192 && adm.HostAvailableRamMiB >= 2048 ? 512 : 256);
+        recDefaultRam = Math.Clamp(recDefaultRam, adm.MinGuestRamMiB, adm.MaxGuestRamMiB);
+
+        int recBuildRam = adm.HostTotalRamMiB >= 16384 && adm.HostAvailableRamMiB >= 6144
+            ? adm.MaxGuestRamMiB
+            : (adm.HostTotalRamMiB >= 8192 && adm.HostAvailableRamMiB >= 3072 ? 1024 : 512);
+        recBuildRam = Math.Clamp(recBuildRam, adm.MinGuestRamMiB, adm.MaxGuestRamMiB);
+
+        string recAffinity = topo.IsHybrid && topo.PerformanceCores >= 2 ? "pcores" : "auto";
+        string recPriority = (incPrio || elev) ? "above-normal" : "normal";
+        int recCpuCapPct = 85;
+
+        int slotsPerGuest = Math.Max(1, (recDefaultRam + adm.PerGuestOverheadMiB + adm.AdmissionUnitMiB - 1) / adm.AdmissionUnitMiB);
+        int bySlots = adm.FreeSlots / slotsPerGuest;
+        long byAvailRam = adm.HostAvailableRamMiB > 0 ? adm.HostAvailableRamMiB / Math.Max(1, recDefaultRam) : 0;
+        long byAvailCommit = adm.HostAvailableCommitMiB > 0 ? adm.HostAvailableCommitMiB / Math.Max(1, recDefaultRam + adm.PerGuestOverheadMiB) : 0;
+        int estGuests = (int)Math.Max(0, Math.Min(bySlots, Math.Min(byAvailRam, byAvailCommit)));
+
+        var flow = new MulticoreFlowControlInfo(
+            MaxGuestCpus: MaxKernelGuestCpus,
+            SafeMaxGuestCpus: safeMax,
+            MaxConcurrentControlOps: Control.MaxActiveOperations,
+            MaxQueuedControlOps: Control.MaxPendingOperations,
+            MaxPtySlotsPerGuest: GuestTerminal.MaxPtySlots,
+            RecommendedCpuCapPct: recCpuCapPct,
+            HostTotalRamMiB: adm.HostTotalRamMiB,
+            HostAvailableRamMiB: adm.HostAvailableRamMiB,
+            HostAvailableCommitMiB: adm.HostAvailableCommitMiB,
+            AdmissionUnitMiB: adm.AdmissionUnitMiB,
+            PerGuestOverheadMiB: adm.PerGuestOverheadMiB,
+            AdmissionTotalSlots: adm.TotalSlots,
+            AdmissionUsedSlots: adm.UsedSlots,
+            AdmissionFreeSlots: adm.FreeSlots,
+            MinGuestRamMiB: adm.MinGuestRamMiB,
+            MaxGuestRamMiB: adm.MaxGuestRamMiB,
+            EstimatedConcurrentDefaultGuests: estGuests);
+
+        return new MulticoreGuidanceInfo(
+            RecommendedDefaultCpus: recDefaultCpus,
+            RecommendedBuildCpus: recBuildCpus,
+            RecommendedLightweightCpus: recLightCpus,
+            SafeMaxGuestCpus: safeMax,
+            MaxGuestCpus: MaxKernelGuestCpus,
+            RecommendedDefaultRamMiB: recDefaultRam,
+            RecommendedBuildRamMiB: recBuildRam,
+            RecommendedLightweightRamMiB: recLightRam,
+            RecommendedAffinity: recAffinity,
+            RecommendedPriority: recPriority,
+            RecommendedCpuCapPct: recCpuCapPct,
+            DefaultCreatePolicy: "backward-compatible-1c-default (pass --cpus auto or --ram auto to opt into topology-based sizing)",
+            FlowControl: flow);
     }
 
     internal static bool VerifyAuthenticodeSignature(string filePath)
@@ -685,6 +800,7 @@ internal static class HostCapabilities
         string? signedWinTunPath = TryFindSignedWinTunPath();
         bool hasWinTun = signedWinTunPath != null;
         var topo = DetectCpuTopology();
+        var multicore = ComputeMulticoreGuidance(topo, hasIncPrio, elevated);
         var prep = ReadAdminPrepReceipt();
 
         string? detachedWarning = null;
@@ -770,6 +886,7 @@ internal static class HostCapabilities
             HasIncreaseBasePriorityPrivilege: hasIncPrio,
             HasManageVolumePrivilege: hasManageVol,
             SignedWinTunPath: signedWinTunPath,
-            DevDriveDetachedWarning: detachedWarning);
+            DevDriveDetachedWarning: detachedWarning,
+            MulticoreGuidance: multicore);
     }
 }

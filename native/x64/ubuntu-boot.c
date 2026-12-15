@@ -239,7 +239,7 @@ static int probe_merged_root(void){
     if(waitpid(pid,&st,0)!=pid)return 0;
     return WIFEXITED(st)&&WEXITSTATUS(st)==0;
 }
-int main(void){if(getpid()!=1)return 126;dir("/dev");mountfs("devtmpfs","/dev","devtmpfs",MS_NOSUID,NULL);int con=open("/dev/hvc0",O_RDWR);if(con<0)fail("guest console");for(int i=0;i<3;i++)if(dup2(con,i)<0)fail("dup");if(con>2)close(con);
+int main(void){if(getpid()!=1)return 126;dir("/dev");mountfs("devtmpfs","/dev","devtmpfs",MS_NOSUID,NULL);if(access("/dev/fuse",F_OK)==0)(void)chmod("/dev/fuse",0666);int con=open("/dev/hvc0",O_RDWR);if(con<0)fail("guest console");for(int i=0;i<3;i++)if(dup2(con,i)<0)fail("dup");if(con>2)close(con);
     dir("/proc");dir("/sys");dir("/lower");dir("/data");dir("/newroot");mountfs("proc","/proc","proc",MS_NOSUID|MS_NODEV|MS_NOEXEC,NULL);mountfs("sysfs","/sys","sysfs",MS_NOSUID|MS_NODEV|MS_NOEXEC,NULL);
     char cmd[512]={0},slot[8]={0};FILE *fp=fopen("/proc/cmdline","r");if(!fp||!fgets(cmd,sizeof(cmd),fp))fail("cmdline");fclose(fp);
     int sysinit=0,early=0,rw=0,net=0,force_safe=0,force_discard=0,storage_resize=0,job=access("/job",R_OK)==0;
@@ -304,7 +304,7 @@ int main(void){if(getpid()!=1)return 126;dir("/dev");mountfs("devtmpfs","/dev","
         if(mount("/newroot/mnt/persist/upper","/newroot/mnt/old-upper",NULL,MS_BIND,NULL)==0)
             (void)mount(NULL,"/newroot/mnt/old-upper",NULL,MS_REMOUNT|MS_BIND|MS_RDONLY,NULL);
     }
-    mountfs("/dev","/newroot/dev",NULL,MS_MOVE,NULL);mountfs("/proc","/newroot/proc",NULL,MS_MOVE,NULL);mountfs("/sys","/newroot/sys",NULL,MS_MOVE,NULL);if(chdir("/newroot")||chroot(".")||chdir("/"))fail("switch root");dir("/dev/pts");mountfs("devpts","/dev/pts","devpts",MS_NOSUID|MS_NOEXEC,"gid=5,mode=620,ptmxmode=666");dir("/run");mountfs("tmpfs","/run","tmpfs",MS_NOSUID|MS_NODEV,"mode=755,size=32m");dir("/dev/shm");mountfs("tmpfs","/dev/shm","tmpfs",MS_NOSUID|MS_NODEV,"mode=1777,size=32m");
+    mountfs("/dev","/newroot/dev",NULL,MS_MOVE,NULL);mountfs("/proc","/newroot/proc",NULL,MS_MOVE,NULL);mountfs("/sys","/newroot/sys",NULL,MS_MOVE,NULL);if(chdir("/newroot")||mount(".","/",NULL,MS_MOVE,NULL)||chroot(".")||chdir("/"))fail("switch root");dir("/dev/pts");mountfs("devpts","/dev/pts","devpts",MS_NOSUID|MS_NOEXEC,"gid=5,mode=620,ptmxmode=666");dir("/run");mountfs("tmpfs","/run","tmpfs",MS_NOSUID|MS_NODEV,"mode=755,size=32m");dir("/dev/shm");mountfs("tmpfs","/dev/shm","tmpfs",MS_NOSUID|MS_NODEV,"mode=1777,size=32m");
     if(safe_reason){
         FILE *sf=fopen("/run/chrix-safe-mode","w");
         if(sf){fprintf(sf,"mode=safe\nreason=%s\nold_upper=/mnt/old-upper\npersist=/mnt/persist\n",safe_reason);fclose(sf);}

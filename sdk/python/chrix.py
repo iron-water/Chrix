@@ -20,6 +20,10 @@ class Cancelled(ChrixError):
     pass
 
 
+class RateLimited(ChrixError):
+    pass
+
+
 def _locate_bundle(explicit=None) -> Path:
     candidates = []
     if explicit is not None:
@@ -114,6 +118,8 @@ class _Channel:
                 if reason is not None or r.get('error', {}).get('code') == -32800:
                     raise Cancelled(reason or 'cancelled')
                 if 'error' in r:
+                    if r['error'].get('code') == -32029:
+                        raise RateLimited(r['error']['message'])
                     raise ChrixError(r['error']['message'])
                 return r['result']
 
@@ -196,6 +202,59 @@ class Runtime:
 
     def host_info(self):
         return json.loads(self.cli('host-info').stdout)
+
+    def list_environments(self):
+        return json.loads(self.cli('list').stdout)
+
+    def recommend_resources(self, *, workload='default'):
+        """Return topology- and memory-based CPU/RAM recommendations and flow-control bounds."""
+        if workload not in ('lightweight', 'default', 'build'):
+            raise ValueError("workload must be 'lightweight', 'default', or 'build'")
+        info = self.host_info()
+        topo = info.get('CpuTopology') or {}
+        mc = info.get('MulticoreGuidance')
+        if mc:
+            if workload == 'lightweight':
+                cpus = mc['RecommendedLightweightCpus']
+                ram = mc['RecommendedLightweightRamMiB']
+            elif workload == 'build':
+                cpus = mc['RecommendedBuildCpus']
+                ram = mc['RecommendedBuildRamMiB']
+            else:
+                cpus = mc['RecommendedDefaultCpus']
+                ram = mc['RecommendedDefaultRamMiB']
+            return {
+                'workload': workload,
+                'recommended_cpus': cpus,
+                'recommended_ram_mib': ram,
+                'safe_max_cpus': mc['SafeMaxGuestCpus'],
+                'max_cpus': mc['MaxGuestCpus'],
+                'recommended_affinity': mc['RecommendedAffinity'],
+                'recommended_priority': mc['RecommendedPriority'],
+                'recommended_cpu_cap_pct': mc['RecommendedCpuCapPct'],
+                'default_create_policy': mc.get('DefaultCreatePolicy', ''),
+                'flow_control': mc.get('FlowControl') or {},
+                'cpu_topology': topo,
+            }
+        safe_max = max(1, int(topo.get('SafeMaxHighPriorityCpus') or 1))
+        cpus = 1 if workload == 'lightweight' else (safe_max if workload == 'build' else max(1, min(safe_max, max(1, topo.get('PerformanceCores', 1) // 2))))
+        ram = 64 if workload == 'lightweight' else (1024 if workload == 'build' else 512)
+        return {
+            'workload': workload,
+            'recommended_cpus': cpus,
+            'recommended_ram_mib': ram,
+            'safe_max_cpus': safe_max,
+            'max_cpus': max(safe_max, 1),
+            'recommended_affinity': 'pcores' if topo.get('IsHybrid') else 'auto',
+            'recommended_priority': 'normal',
+            'recommended_cpu_cap_pct': 85,
+            'default_create_policy': 'backward-compatible-1c-default',
+            'flow_control': {},
+            'cpu_topology': topo,
+        }
+
+    def flow_control(self):
+        return self.recommend_resources()['flow_control']
 
     def admin_cache_status(self, *, pipe=None, root=None):
         args = ['admin-cache', 'status']
@@ -428,6 +487,13 @@ class Environment:
             raise ChrixError('start the owned guest first')
         return self.channel.tool(tool, self.name, params, timeout, cancel)
 
+    def host_capabilities(self, *, timeout=15, cancel=None):
+        """Query live host topology, multicore recommendations, and flow-control bounds over MCP."""
+        if self.channel is None:
+            raise ChrixError('start the owned guest first')
+        result = self.channel.rpc('tools/call', {'name': 'host_capabilities', 'arguments': {}}, timeout, cancel)
+        return json.loads(result['content'][0]['text'])
+
     def execute(self, command, *, timeout=120, cancel=None):
         """Return (Linux exit code, UTF-8 text). For arbitrary bytes use read_file()."""
         if not 0 < timeout <= 120:
@@ -531,6 +597,11 @@ class ExecSession:
         self.closed = False
         env.call('guest_session', {'action': 'open', 'persistentShell': self.persistent_shell})
 
+    def status(self, *, timeout=15, cancel=None):
+        if self.closed:
+            raise ChrixError('session is closed')
+        return self.env.call('guest_session', {'action': 'status'}, timeout, cancel)
+
     def exec(self, command, *, cwd=None, timeout=60, persistent_shell=None, cancel=None):
         if self.closed:
             raise ChrixError('session is closed')
@@ -574,13 +645,13 @@ class ExecSession:
 
 
 def open_vm(name=None, *, bundle=None, home=None, expected_inventory_sha256=None, verify=True,
-            profile='lightweight', arch=None, distro='default', ram=None, mode='jit',
+            profile='lightweight', arch=None, distro='default', ram=None, cpus=None, mode='jit',
             safe_mode=False, shm=False, host_commands=None, log_path=None, timeout=180):
     """One-call zero-config VM launcher: discovers sibling portable bundle, creates environment, and starts VM."""
     rt = Runtime.discover(bundle=bundle, home=home, expected_inventory_sha256=expected_inventory_sha256, verify=verify, arch=arch)
     vm_name = name or f'vm-{int(time.time()*1000) % 1000000}'
-    env = rt.create(vm_name, distro=distro, profile=profile, arch=arch or rt.arch, ram=ram, lightweight=(profile == 'lightweight'))
-    return env.start(log_path=log_path, timeout=timeout, mode=mode, ram=ram, safe_mode=safe_mode, shm=shm, host_commands=host_commands)
+    env = rt.create(vm_name, distro=distro, profile=profile, arch=arch or rt.arch, ram=ram, cpus=cpus, lightweight=(profile == 'lightweight'))
+    return env.start(log_path=log_path, timeout=timeout, mode=mode, ram=ram, cpus=cpus, safe_mode=safe_mode, shm=shm, host_commands=host_commands)
 
 
 class Terminal:
@@ -602,56 +673,6 @@ class Terminal:
         if self.handle:
             self.env.call('guest_terminal', {'action': 'close', 'handle': self.handle})
             self.handle = None
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.close()
-
-
-class ExecSession:
-    """Long-lived persistent guest exec session over the existing MCP/Broker keep-alive NamedPipe."""
-    def __init__(self, env, *, persistent_shell=True):
-        self.env = env
-        self.persistent_shell = bool(persistent_shell)
-        self.closed = False
-        env.call('guest_session', {'action': 'open', 'persistentShell': self.persistent_shell})
-
-    def exec(self, command, *, cwd=None, timeout=60, persistent_shell=None, cancel=None):
-        if self.closed:
-            raise ChrixError('session is closed')
-        params = {'action': 'exec', 'command': command, 'timeout': int(timeout)}
-        if cwd is not None:
-            params['cwd'] = cwd
-        if persistent_shell is not None:
-            params['persistentShell'] = bool(persistent_shell)
-        r = self.env.call('guest_session', params, int(timeout) + 10, cancel)
-        return r['exit'], r['output']
-
-    def run(self, path, args=(), *, cwd='/', stdin=b'', timeout=120, abi='native', cancel=None):
-        if self.closed:
-            raise ChrixError('session is closed')
-        params = {
-            'action': 'run',
-            'path': path,
-            'args': list(args),
-            'cwd': cwd,
-            'stdinBase64': base64.b64encode(stdin).decode('ascii'),
-            'timeout': int(timeout),
-        }
-        if abi != 'native':
-            params['abi'] = abi
-        r = self.env.call('guest_session', params, int(timeout) + 10, cancel)
-        return r['exit'], base64.b64decode(r['stdoutBase64'], validate=True), base64.b64decode(r['stderrBase64'], validate=True)
-
-    def close(self):
-        if not self.closed:
-            self.closed = True
-            try:
-                self.env.call('guest_session', {'action': 'close'})
-            except Exception:
-                pass
 
     def __enter__(self):
         return self

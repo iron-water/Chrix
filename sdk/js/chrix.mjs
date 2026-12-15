@@ -147,6 +147,54 @@ export class Runtime {
     return JSON.parse((await this.cli(['host-info'])).stdout.toString('utf8'));
   }
 
+  async list() {
+    return JSON.parse((await this.cli(['list'])).stdout.toString('utf8'));
+  }
+
+  async recommendResources({ workload = 'default' } = {}) {
+    check(['lightweight', 'default', 'build'].includes(workload), "workload must be 'lightweight', 'default', or 'build'");
+    const info = await this.hostInfo();
+    const topo = info.CpuTopology ?? {};
+    const mc = info.MulticoreGuidance;
+    if (mc) {
+      const recommendedCpus = workload === 'lightweight' ? mc.RecommendedLightweightCpus : (workload === 'build' ? mc.RecommendedBuildCpus : mc.RecommendedDefaultCpus);
+      const recommendedRamMiB = workload === 'lightweight' ? mc.RecommendedLightweightRamMiB : (workload === 'build' ? mc.RecommendedBuildRamMiB : mc.RecommendedDefaultRamMiB);
+      return {
+        workload,
+        recommendedCpus,
+        recommendedRamMiB,
+        safeMaxCpus: mc.SafeMaxGuestCpus,
+        maxCpus: mc.MaxGuestCpus,
+        recommendedAffinity: mc.RecommendedAffinity,
+        recommendedPriority: mc.RecommendedPriority,
+        recommendedCpuCapPct: mc.RecommendedCpuCapPct,
+        defaultCreatePolicy: mc.DefaultCreatePolicy ?? '',
+        flowControl: mc.FlowControl ?? {},
+        cpuTopology: topo,
+      };
+    }
+    const safeMaxCpus = Math.max(1, Number(topo.SafeMaxHighPriorityCpus ?? 1));
+    const recommendedCpus = workload === 'lightweight' ? 1 : (workload === 'build' ? safeMaxCpus : Math.max(1, Math.min(safeMaxCpus, Math.floor((topo.PerformanceCores ?? 1) / 2) || 1)));
+    const recommendedRamMiB = workload === 'lightweight' ? 64 : (workload === 'build' ? 1024 : 512);
+    return {
+      workload,
+      recommendedCpus,
+      recommendedRamMiB,
+      safeMaxCpus,
+      maxCpus: safeMaxCpus,
+      recommendedAffinity: topo.IsHybrid ? 'pcores' : 'auto',
+      recommendedPriority: 'normal',
+      recommendedCpuCapPct: 85,
+      defaultCreatePolicy: 'backward-compatible-1c-default',
+      flowControl: {},
+      cpuTopology: topo,
+    };
+  }
+
+  async flowControl() {
+    return (await this.recommendResources()).flowControl;
+  }
+
   async adminCacheStatus({ pipe, root } = {}) {
     const args = ['admin-cache', 'status'];
     if (pipe) args.push('--pipe', pipe);
@@ -372,6 +420,7 @@ export async function createVm({
   arch,
   distro = 'default',
   ram,
+  cpus,
   mode = 'jit',
   safeMode = false,
   shm = false,
@@ -381,11 +430,13 @@ export async function createVm({
 } = {}) {
   const rt = await Runtime.discover({ bundle, home, inventorySha256, verifyBundle, arch });
   const targetArch = arch ?? rt.arch;
-  await rt.create(name, { distro, profile, arch: targetArch, ram, lightweight: profile === 'lightweight' });
-  return rt.start(name, { logPath, mode, timeout, ram, safeMode, shm, hostCommands });
+  await rt.create(name, { distro, profile, arch: targetArch, ram, cpus, lightweight: profile === 'lightweight' });
+  return rt.start(name, { logPath, mode, timeout, ram, cpus, safeMode, shm, hostCommands });
 }
 
 export class Session {
+  static MAX_IN_FLIGHT = 8;
+
   static async open(runtime, name) {
     const s = new Session(runtime, name);
     try {
@@ -398,6 +449,7 @@ export class Session {
     this.runtime = runtime;
     this.name = name;
     this.seq = 0;
+    this.maxInFlight = Session.MAX_IN_FLIGHT;
     this.pending = new Map();
     this.buf = Buffer.alloc(0);
     this.closed = false;
@@ -439,9 +491,14 @@ export class Session {
   fail(e) { this.closed = true; for (const p of [...this.pending.values()]) p.reject(e); }
   send(obj) { check(!this.closed, 'MCP closed'); const data = Buffer.from(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\n'); check(data.length <= 131072, 'MCP frame too large'); this.proc.stdin.write(data); }
 
+  get inFlight() { return this.pending.size; }
+
   rpc(method, params, { signal, timeout = 135000 } = {}) {
     if (signal?.aborted) return Promise.reject(abortError());
-    check(!this.closed && this.pending.size < 8, 'MCP closed or busy');
+    check(!this.closed, 'MCP closed');
+    if (this.pending.size >= this.maxInFlight) {
+      return Promise.reject(Object.assign(new Error(`MCP concurrency limit reached (${this.pending.size}/${this.maxInFlight} in-flight)`), { code: 'CHRIX_FLOW_CONTROL' }));
+    }
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
       let timer, cancelled = false;
@@ -455,7 +512,7 @@ export class Session {
         catch (e) { fail(e); return; }
         timer = setTimeout(() => { this.fail(abortError()); this.proc.kill(); }, 6000);
       };
-      this.pending.set(id, { reject: fail, finish: r => { clear(); if (cancelled || r.error?.code === -32800) reject(abortError()); else if (r.error) reject(new Error(r.error.message)); else resolve(r.result); } });
+      this.pending.set(id, { reject: fail, finish: r => { clear(); if (cancelled || r.error?.code === -32800) reject(abortError()); else if (r.error) reject(Object.assign(new Error(r.error.message), r.error.code === -32029 ? { code: 'CHRIX_FLOW_CONTROL' } : {})); else resolve(r.result); } });
       signal?.addEventListener('abort', cancel, { once: true });
       timer = setTimeout(cancel, timeout);
       try { this.send({ id, method, params }); } catch (e) { fail(e); }
@@ -465,6 +522,11 @@ export class Session {
   async call(tool, args, options) {
     const reply = await this.rpc('tools/call', { name: tool, arguments: { ...args, environment: this.name } }, options);
     return { error: reply.isError, value: JSON.parse(reply.content[0].text) };
+  }
+
+  async hostCapabilities(options) {
+    const reply = await this.rpc('tools/call', { name: 'host_capabilities', arguments: {} }, options);
+    return JSON.parse(reply.content[0].text);
   }
 
   async exec(command, { signal, timeout = 120 } = {}) {
@@ -511,6 +573,11 @@ export class Session {
       try { await this.call('guest_session', { action: 'close' }); } catch {}
     };
     return {
+      status: async ({ signal, timeout = 15000 } = {}) => {
+        check(!closed, 'exec session closed');
+        const { value } = await this.call('guest_session', { action: 'status' }, { signal, timeout });
+        return value;
+      },
       exec: async (command, { cwd, timeout = 60, persistentShell: psh, signal } = {}) => {
         check(!closed, 'exec session closed');
         const args = { action: 'exec', command, timeout };
