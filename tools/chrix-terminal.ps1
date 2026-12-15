@@ -25,6 +25,7 @@ param(
     [switch]$Offline,
     [switch]$Systemd,
     [switch]$KeepAlive,
+    [switch]$AdminOptIn,
     [switch]$InstallProfile,
     [string]$ProfileName = "Chrix",
     [string]$ProfileGuid = "{9d6c2c48-26a4-4f8b-9f1a-3b5c7d9e0f12}",
@@ -224,8 +225,9 @@ if ($state -eq "stopped") {
 
     $sArgs = @("start", $EnvName, $Mode, "--cpus", "$Cpus", "--ram", "$Ram")
     if ($Systemd) { $sArgs += @("--init", "systemd") }
+    if ($AdminOptIn -or $hostInfo.IsElevated) { $sArgs += "--admin-opt-in" }
     if ($hostInfo.HasLargePagePrivilege) { $sArgs += "--large-pages" }
-    if ($hostInfo.HasIncreaseBasePriorityPrivilege) { $sArgs += @("--priority", "above-normal") }
+    if ($hostInfo.HasIncreaseBasePriorityPrivilege -or $hostInfo.IsElevated) { $sArgs += @("--priority", "above-normal") }
     if (-not $Offline) { $sArgs += "--net-fast" }
 
     Write-Host "[chrix] booting '$EnvName' ($Mode, ${Cpus}c, ${Ram}MiB)..." -ForegroundColor DarkGray
