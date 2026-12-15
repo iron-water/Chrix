@@ -17,10 +17,11 @@ internal sealed class ResourceClient:IDisposable
     Exception? failure;bool closed;uint seq;byte[] txBuf=new byte[48+65536];
     internal sealed class Pending
     {
-        internal readonly ushort Op;internal readonly uint Serial;internal readonly byte[]? Destination;internal readonly int DestinationLength;
-        internal byte[]? Body;internal uint Status;internal readonly ManualResetEventSlim done=new(false);
-        internal Pending(ushort op,uint serial,byte[]? dst,int dstLen=-1){Op=op;Serial=serial;Destination=dst;DestinationLength=dst==null?0:(dstLen>=0?dstLen:dst.Length);}
+        internal readonly ushort Op;internal readonly uint Serial;internal readonly byte[]? Destination;internal readonly int DestinationLength;internal readonly bool VariableLength;
+        internal byte[]? Body;internal int ActualLength;internal uint Status;internal readonly ManualResetEventSlim done=new(false);
+        internal Pending(ushort op,uint serial,byte[]? dst,int dstLen=-1,bool variableLength=false){Op=op;Serial=serial;Destination=dst;DestinationLength=dst==null?0:(dstLen>=0?dstLen:dst.Length);VariableLength=variableLength;}
         internal void Wait(){WaitStatus();if(Status!=0)throw new IOException("broker denied request");}
+        internal int WaitLength(){WaitStatus();if(Status!=0)throw new IOException("broker denied request");return ActualLength;}
         internal uint WaitStatus(){if(done.IsSet)return Status;if(Owner!=null)Owner.Drain(this);done.Wait();return Status;}
         internal byte[] WaitBody(){WaitStatus();if(Status!=0)throw new IOException("broker denied request");return Body??[];}
         internal void Signal(uint status){Status=status;done.Set();}
@@ -53,7 +54,10 @@ internal sealed class ResourceClient:IDisposable
         if(p.Op!=op)throw new IOException("mismatched RPC reply operation");
         p.Status=status;
         if(p.Destination!=null){
-            if(status==0){if(len!=(uint)p.DestinationLength)throw new IOException("short block");input.ReadExactly(p.Destination.AsSpan(0,p.DestinationLength));}
+            if(status==0){
+                if(p.VariableLength){if(len>(uint)p.DestinationLength)throw new IOException("RPC reply overflow");if(len!=0)input.ReadExactly(p.Destination.AsSpan(0,(int)len));p.ActualLength=(int)len;}
+                else{if(len!=(uint)p.DestinationLength)throw new IOException("short block");input.ReadExactly(p.Destination.AsSpan(0,p.DestinationLength));p.ActualLength=p.DestinationLength;}
+            }
             else if(len!=0){byte[] drain=ArrayPool<byte>.Shared.Rent((int)len);try{input.ReadExactly(drain.AsSpan(0,(int)len));}finally{ArrayPool<byte>.Shared.Return(drain);}}
         }else if(len!=0){
             byte[] body=new byte[len];input.ReadExactly(body);p.Body=body;
@@ -71,13 +75,13 @@ internal sealed class ResourceClient:IDisposable
         BinaryPrimitives.WriteUInt32LittleEndian(h,0x58524843);BinaryPrimitives.WriteUInt16LittleEndian(h[4..],1);BinaryPrimitives.WriteUInt16LittleEndian(h[6..],op);epoch.TryWriteBytes(h[8..24]);BinaryPrimitives.WriteUInt32LittleEndian(h[24..],serial);BinaryPrimitives.WriteUInt32LittleEndian(h[28..],(uint)payload.Length);BinaryPrimitives.WriteUInt64LittleEndian(h[32..],off);BinaryPrimitives.WriteUInt32LittleEndian(h[40..],size);
         payload.CopyTo(txBuf.AsSpan(48));output.Write(txBuf,0,total);output.Flush();
     }
-    internal Pending Begin(ushort op,ulong off,uint size,ReadOnlySpan<byte> payload,byte[]? destination=null,int destinationLength=-1){
+    internal Pending Begin(ushort op,ulong off,uint size,ReadOnlySpan<byte> payload,byte[]? destination=null,int destinationLength=-1,bool variableLength=false){
         if(payload.Length>Max||size>Max)throw new InvalidDataException("RPC limit");
         if(closed)throw new IOException("RPC client closed");
         lock(writeLock){
             if(failure!=null)throw new IOException("RPC stream failed",failure);
             lock(pendingLock){if(pending.Count>=MaxInFlight)throw new IOException("too many in-flight RPC calls");}
-            uint serial=checked(++seq);var p=new Pending(op,serial,destination,destinationLength){Owner=this};
+            uint serial=checked(++seq);var p=new Pending(op,serial,destination,destinationLength,variableLength){Owner=this};
             lock(pendingLock){if(failure!=null)throw new IOException("RPC stream failed",failure);pending.Add(serial,p);}
             try{WriteReqLocked(op,off,size,payload,serial);}catch{lock(pendingLock)pending.Remove(serial);p.Signal(13);throw;}
             return p;
@@ -86,6 +90,7 @@ internal sealed class ResourceClient:IDisposable
     internal bool TryCallDenied(ushort op)=>Begin(op,0,0,ReadOnlySpan<byte>.Empty).WaitStatus()!=0;
     internal byte[] Call(ushort op,ulong off=0,uint size=0,byte[]? payload=null)=>Begin(op,off,size,payload==null?ReadOnlySpan<byte>.Empty:payload.AsSpan()).WaitBody();
     internal byte[] CallSpanBody(ushort op,ReadOnlySpan<byte> payload)=>Begin(op,0,0,payload).WaitBody();
+    internal int CallIntoVariable(ushort op,ReadOnlySpan<byte> payload,byte[] dst,int maxLen)=>Begin(op,0,(uint)payload.Length,payload,dst,maxLen,variableLength:true).WaitLength();
     internal void CallIntoArray(ushort op,ulong off,byte[] dst,int count)=>Begin(op,off,(uint)count,ReadOnlySpan<byte>.Empty,dst,count).Wait();
     internal void CallInto(ushort op,ulong off,Span<byte> dst){var body=Begin(op,off,(uint)dst.Length,ReadOnlySpan<byte>.Empty).WaitBody();if(body.Length!=dst.Length)throw new IOException("short block");body.CopyTo(dst);}
     internal void CallSpan(ushort op,ulong off,ReadOnlySpan<byte> payload)=>Begin(op,off,(uint)payload.Length,payload).Wait();
@@ -102,18 +107,31 @@ internal sealed class RemoteBlock(ResourceClient client,int disk,long length):IB
     public ResourceClient.Pending BeginWrite(long at,byte[] src,int offset,int count)=>client.Begin(4,(ulong)at,(uint)count,src.AsSpan(offset,count));
     public ResourceClient.Pending BeginFlush()=>client.Begin(5,0,0,ReadOnlySpan<byte>.Empty);
     public byte[] Batch(ReadOnlySpan<byte> payload)=>client.Begin(15,0,(uint)payload.Length,payload).WaitBody();
+    public int BatchInto(ReadOnlySpan<byte> payload,byte[] dst,int maxLen)=>client.CallIntoVariable(15,payload,dst,maxLen);
 }
 internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Guid session,Func<byte[],byte[]> control,NetworkBackend? network=null,Func<byte[],byte[]>? hostCmd=null,Func<byte[],byte[]>? shm=null,uint cpus=1)
 {
     const int Max=2*1024*1024;uint seq;internal long Calls,Denied;readonly object grants=new();bool shareRevoked,hostCmdRevoked,shmRevoked;
     internal long BlkCalls,BlkTicks,BlkIoTicks;
+    internal long BlkRoReadCnt,BlkRoReadTicks,BlkRoReadBytes;
+    internal long BlkRwReadCnt,BlkRwReadTicks,BlkRwReadBytes;
+    internal long BlkRwWriteCnt,BlkRwWriteTicks,BlkRwWriteBytes,BlkRwWriteMaxTicks;
+    internal long BlkRwFlushCnt,BlkRwFlushTicks,BlkRwFlushMaxTicks;
+    internal long BlkBatchCoalesced;
+    static void NoteMax(ref long slot,long v){long cur;while(v>(cur=Volatile.Read(ref slot)))if(Interlocked.CompareExchange(ref slot,v,cur)==cur)break;}
+    void NoteBlkOp(byte k,long dt,long bytes){
+        if(k==2){Interlocked.Increment(ref BlkRoReadCnt);Interlocked.Add(ref BlkRoReadTicks,dt);Interlocked.Add(ref BlkRoReadBytes,bytes);}
+        else if(k==3){Interlocked.Increment(ref BlkRwReadCnt);Interlocked.Add(ref BlkRwReadTicks,dt);Interlocked.Add(ref BlkRwReadBytes,bytes);}
+        else if(k==4){Interlocked.Increment(ref BlkRwWriteCnt);Interlocked.Add(ref BlkRwWriteTicks,dt);Interlocked.Add(ref BlkRwWriteBytes,bytes);NoteMax(ref BlkRwWriteMaxTicks,dt);}
+        else if(k==5){Interlocked.Increment(ref BlkRwFlushCnt);Interlocked.Add(ref BlkRwFlushTicks,dt);NoteMax(ref BlkRwFlushMaxTicks,dt);}
+    }
     readonly object replyLock=new();
     int geometry=80|(24<<16);internal void Resize(int cols,int rows){if(cols is <1 or >1024||rows is <1 or >1024)throw new ArgumentException("console size out of range");Volatile.Write(ref geometry,cols|(rows<<16));}
     internal Action<byte[]>? Observe;
     internal Action? OnRevokeHostCmd{get;set;}
     internal Action? OnRevokeShm{get;set;}
     internal void Revoke(string kind){if(kind=="network"){network?.Dispose();return;}lock(grants){if(kind=="share"){Volatile.Write(ref shareRevoked,true);share?.Dispose();}else if(kind=="observe")Observe=null;else if(kind=="hostcmd"){hostCmdRevoked=true;OnRevokeHostCmd?.Invoke();}else if(kind=="shm"){shmRevoked=true;OnRevokeShm?.Invoke();}else throw new ArgumentException("unknown revocation");}}
-    sealed class BlockWork{internal byte[] Header=[];internal ushort Op;internal ulong Off;internal uint Size;internal int Len;internal byte[]? Payload;}
+    struct BlockWork{internal byte[] Header;internal ushort Op;internal ulong Off;internal uint Size;internal int Len;internal byte[]? Payload;}
     internal void Serve(Stream input,Stream output){
         // Block frames stay on the reader thread: an extra thread hop costs more than the pipe
         // round trip itself on this host (~100 us vs ~30 us), so concurrency there is a loss.
@@ -160,12 +178,14 @@ internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Gu
             if(flush){if(w.Off!=0||w.Size!=0||w.Len!=0)throw new UnauthorizedAccessException();}
             else{if(w.Op==4?w.Len!=(int)w.Size:w.Len!=0)throw new UnauthorizedAccessException();
                 if(w.Off>(ulong)d.Length||w.Size>(ulong)d.Length-w.Off||w.Off%512!=0||w.Size%512!=0||w.Size>Max)throw new UnauthorizedAccessException();}
-            if(flush)d.Flush();
-            else if(w.Op==4)d.Write((long)w.Off,w.Payload!.AsSpan(0,(int)w.Size));
+            if(flush){long ts=System.Diagnostics.Stopwatch.GetTimestamp();d.Flush();NoteBlkOp(5,System.Diagnostics.Stopwatch.GetTimestamp()-ts,0);}
+            else if(w.Op==4){long ts=System.Diagnostics.Stopwatch.GetTimestamp();d.Write((long)w.Off,w.Payload!.AsSpan(0,(int)w.Size));NoteBlkOp(4,System.Diagnostics.Stopwatch.GetTimestamp()-ts,w.Size);}
             else{
                 // Zero-copy read directly into the reply frame buffer (eliminates rent+copy in WriteReply).
                 frame=ArrayPool<byte>.Shared.Rent(48+(int)w.Size);
+                long ts=System.Diagnostics.Stopwatch.GetTimestamp();
                 d.Read((long)w.Off,frame.AsSpan(48,(int)w.Size));
+                NoteBlkOp((byte)w.Op,System.Diagnostics.Stopwatch.GetTimestamp()-ts,w.Size);
                 bodyLen=(int)w.Size;
             }
             Interlocked.Increment(ref Calls);
@@ -202,7 +222,7 @@ internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Gu
         frame=null!;
         if(len<4)throw new InvalidDataException("short block batch");
         int count=BinaryPrimitives.ReadUInt16LittleEndian(payload);
-        if(count is <=0 or >32)throw new InvalidDataException("invalid block batch count");
+        if(count is <=0 or >64)throw new InvalidDataException("invalid block batch count");
         Span<byte> kind=stackalloc byte[count];Span<uint> elen=stackalloc uint[count];Span<ulong> eoff=stackalloc ulong[count];Span<int> dataPos=stackalloc int[count];
         int pos=4;
         for(int i=0;i<count;i++){
@@ -220,7 +240,7 @@ internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Gu
         frame=ArrayPool<byte>.Shared.Rent(48+(int)replyBytes);
         BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(48),(ushort)count);BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(50),0);
         int outPos=52;
-        const int MaxCoalesceBytes=512*1024;
+        const int MaxCoalesceBytes=1024*1024;
         for(int i=0;i<count;){
             byte k=kind[i];
             IBlock? d=k==2?ro:rw;
@@ -238,10 +258,16 @@ internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Gu
                         if(k==4){
                             int offTmp=0;
                             for(int j=i;j<runEnd;j++){Buffer.BlockCopy(payload,dataPos[j],tmp,offTmp,(int)elen[j]);offTmp+=(int)elen[j];}
+                            long ts=System.Diagnostics.Stopwatch.GetTimestamp();
                             d.Write((long)eoff[i],tmp.AsSpan(0,(int)runBytes));
+                            NoteBlkOp(4,System.Diagnostics.Stopwatch.GetTimestamp()-ts,runBytes);
+                            Interlocked.Add(ref BlkBatchCoalesced,runEnd-i-1);
                             for(int j=i;j<runEnd;j++){BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(outPos),0u);BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(outPos+4),0u);outPos+=8;}
                         }else{
+                            long ts=System.Diagnostics.Stopwatch.GetTimestamp();
                             d.Read((long)eoff[i],tmp.AsSpan(0,(int)runBytes));
+                            NoteBlkOp(k,System.Diagnostics.Stopwatch.GetTimestamp()-ts,runBytes);
+                            Interlocked.Add(ref BlkBatchCoalesced,runEnd-i-1);
                             int offTmp=0;
                             for(int j=i;j<runEnd;j++){
                                 int sz=(int)elen[j];
@@ -257,12 +283,12 @@ internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Gu
             uint st=0;int dataLen=0;
             try{
                 IBlock bd=d??throw new UnauthorizedAccessException();
-                if(k==5){bd.Flush();}
+                if(k==5){long ts=System.Diagnostics.Stopwatch.GetTimestamp();bd.Flush();NoteBlkOp(5,System.Diagnostics.Stopwatch.GetTimestamp()-ts,0);}
                 else{
                     ulong off=eoff[i];uint size=elen[i];
                     if(off>(ulong)bd.Length||size>(ulong)bd.Length-off||off%512!=0||size%512!=0)throw new UnauthorizedAccessException();
-                    if(k==4)bd.Write((long)off,payload.AsSpan(dataPos[i],(int)size));
-                    else{bd.Read((long)off,frame.AsSpan(outPos+8,(int)size));dataLen=(int)size;}
+                    if(k==4){long ts=System.Diagnostics.Stopwatch.GetTimestamp();bd.Write((long)off,payload.AsSpan(dataPos[i],(int)size));NoteBlkOp(4,System.Diagnostics.Stopwatch.GetTimestamp()-ts,size);}
+                    else{long ts=System.Diagnostics.Stopwatch.GetTimestamp();bd.Read((long)off,frame.AsSpan(outPos+8,(int)size));NoteBlkOp(k,System.Diagnostics.Stopwatch.GetTimestamp()-ts,size);dataLen=(int)size;}
                 }
             }catch(Exception ex)when(ex is IOException or UnauthorizedAccessException or ArgumentException){st=13;dataLen=0;}
             BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(outPos),st);BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(outPos+4),(uint)dataLen);outPos+=8+dataLen;

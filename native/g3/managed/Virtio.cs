@@ -31,7 +31,8 @@ internal sealed class Chain(Dma ram,List<Segment> segments,ushort head)
     internal void Write(byte[] b)=>Write(b,b.Length);
     internal void Write(byte[] b,int srcOffset,int count){if(count>Count(true))throw new InvalidDataException("short receive chain");int off=0;foreach(var s in Parts)if(s.Write&&off<count){int n=Math.Min(s.Size,count-off);ram.Copy(s.Address,b,srcOffset+off,n,true);off+=n;}}
     internal void Write(byte[] b,int count){Write(b,0,count);}
-    internal void LastByte(byte v){var s=Parts[^1];if(!s.Write||s.Size!=1)throw new InvalidDataException("no status byte");ram.Copy(s.Address,[v],0,1,true);}
+    static readonly byte[] Status0=[0],Status1=[1],Status2=[2];
+    internal void LastByte(byte v){var s=Parts[^1];if(!s.Write||s.Size!=1)throw new InvalidDataException("no status byte");ram.Copy(s.Address,v==0?Status0:v==1?Status1:v==2?Status2:[v],0,1,true);}
 }
 internal sealed class VQueue
 {
@@ -41,8 +42,8 @@ internal sealed class VQueue
     internal void Enable(Dma mem){if(N==0||N>128||(N&(N-1))!=0||Desc%16!=0||Avail%2!=0||Done%4!=0)throw new InvalidDataException("queue geometry");var tables=Tables();foreach(var s in tables)mem.Range(s.p,s.size);for(int i=0;i<3;i++)for(int j=0;j<i;j++)if(Overlap(tables[i].p,tables[i].size,tables[j].p,tables[j].size))throw new InvalidDataException("overlapping rings");Ready=true;}
     internal Chain? Peek(Dma mem,(ulong p,ulong size)[] protectedRings){
         if(!Ready)return null;int pending=unchecked((ushort)(mem.U16(Avail+2)-Next));if(pending==0)return null;if(pending>N)throw new InvalidDataException("avail overflow");
-        ushort head=mem.U16(Avail+4+2UL*(Next%N)),id=head;var seen=new HashSet<ushort>();var parts=new List<Segment>();int total=0;bool writable=false;
-        for(;;){if(id>=N||!seen.Add(id))throw new InvalidDataException("descriptor index/cycle");ulong d=Desc+16UL*id,p=mem.U64(d);uint n=mem.U32(d+8);ushort f=mem.U16(d+12);
+        ushort head=mem.U16(Avail+4+2UL*(Next%N)),id=head;ulong seenLo=0,seenHi=0;var parts=new List<Segment>(4);int total=0;bool writable=false;
+        for(;;){if(id>=N)throw new InvalidDataException("descriptor index/cycle");ulong bit=1UL<<(id&63);if(id<64){if((seenLo&bit)!=0)throw new InvalidDataException("descriptor index/cycle");seenLo|=bit;}else{if((seenHi&bit)!=0)throw new InvalidDataException("descriptor index/cycle");seenHi|=bit;}ulong d=Desc+16UL*id,p=mem.U64(d);uint n=mem.U32(d+8);ushort f=mem.U16(d+12);
             if(n>2*1024*1024-total||(f&~3)!=0||writable&&(f&2)==0)throw new InvalidDataException("invalid segment length, direction or flags");
             mem.Range(p,n,(f&2)!=0);for(int ri=0;ri<protectedRings.Length;ri++){var s=protectedRings[ri];if(Overlap(p,n,s.p,s.size))throw new InvalidDataException("payload touches a ring");}
             writable=(f&2)!=0;parts.Add(new(p,(int)n,writable));total+=(int)n;if((f&1)==0)return new(mem,parts,head);id=mem.U16(d+14);

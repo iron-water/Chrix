@@ -42,7 +42,8 @@ internal sealed record BootPlan(
     string? EtwDir = null,
     string? SharedAotName = null,
     bool GcLargePages = false,
-    bool WinTun = false);
+    bool WinTun = false,
+    bool UnsafeDiskCache = false);
 
 internal static class Broker
 {
@@ -262,8 +263,8 @@ internal static class Broker
             {
                 warmCin = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None);
                 warmCout = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None);
-                warmReq = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None, 256 * 1024);
-                warmRsp = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None, 256 * 1024);
+                warmReq = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None, 1024 * 1024);
+                warmRsp = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None, 1024 * 1024);
                 warmClaim = SharedCacheService.TryClaimWarmWorker(
                     p.Runtime, sharedAotPath, machine, p.Ram,
                     p.Digest, p.Cmdline, p.Mode, epoch.ToString("N"),
@@ -322,11 +323,11 @@ internal static class Broker
 
                 using var cin = warmCin ?? new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable);
                 using var cout = warmCout ?? new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
-                using var req = warmReq ?? new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable, 256 * 1024);
-                using var rsp = warmRsp ?? new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable, 256 * 1024);
+                using var req = warmReq ?? new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable, 1024 * 1024);
+                using var rsp = warmRsp ?? new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable, 1024 * 1024);
                 warmCin = warmCout = warmReq = warmRsp = null;
 
-                var session = new ResourceSession(roBlock, rw == null ? null : new FileBlock(rw, false), share, epoch, control != null ? control.Service : b => b.AsSpan().SequenceEqual("G3-CONTROL-PING"u8) ? b : "DENY"u8.ToArray(), net, hostCmd != null ? hostCmd.DispatchGuest : null, shm != null ? b => shm.Handle(b, fromGuest: true) : null, p.Cpus);
+                var session = new ResourceSession(roBlock, rw == null ? null : new FileBlock(rw, false, durable: !p.UnsafeDiskCache), share, epoch, control != null ? control.Service : b => b.AsSpan().SequenceEqual("G3-CONTROL-PING"u8) ? b : "DENY"u8.ToArray(), net, hostCmd != null ? hostCmd.DispatchGuest : null, shm != null ? b => shm.Handle(b, fromGuest: true) : null, p.Cpus);
                 if (hostCmd != null) session.OnRevokeHostCmd = hostCmd.RevokeAll;
                 if (shm != null) session.OnRevokeShm = shm.Revoke;
                 if (control != null)
@@ -450,7 +451,14 @@ internal static class Broker
                     ? "admin-accelerated"
                     : ((largePageBacked || sharedAotPath != null || !string.IsNullOrWhiteSpace(p.CpuAffinity) || warmClaim != null || hasPrioPriv) ? "userspace-with-1a-prep" : "userspace-baseline");
                 string netMode = net == null ? "none" : net.TransportMode;
-                Console.Error.WriteLine($"[broker] appContainer=true capabilities=0 workerElevated={workerElev != 0} jobLimit=1 tier={tier} largePages={largePageBacked} affinity=0x{appliedAff:x} priority=0x{appliedPrio:x} cpuCapPct={sched.CpuRateCapPct} netFast={fastNet} fwRules={adminFw?.ActiveRules ?? 0} sharedAot={sharedAotPath != null} calls={session.Calls} denied={session.Denied} blkCalls={session.BlkCalls} blkAvgUs={(session.BlkCalls==0?0:session.BlkTicks*1000000.0/System.Diagnostics.Stopwatch.Frequency/session.BlkCalls):F1} blkIoUs={(session.BlkCalls==0?0:session.BlkIoTicks*1000000.0/System.Diagnostics.Stopwatch.Frequency/session.BlkCalls):F1} exit={exit} ioPrio={appliedIoPrio} wsBoost={wsBoosted != 0} warmPool={warmClaim != null} gcLargePages={gcLargePages} fastVerify={fastVerifyAny} netMode={netMode}");
+                string diskCache = p.UnsafeDiskCache ? "unsafe" : "durable";
+                Console.Error.WriteLine($"[broker] appContainer=true capabilities=0 workerElevated={workerElev != 0} jobLimit=1 tier={tier} largePages={largePageBacked} affinity=0x{appliedAff:x} priority=0x{appliedPrio:x} cpuCapPct={sched.CpuRateCapPct} netFast={fastNet} fwRules={adminFw?.ActiveRules ?? 0} sharedAot={sharedAotPath != null} calls={session.Calls} denied={session.Denied} blkCalls={session.BlkCalls} blkAvgUs={(session.BlkCalls==0?0:session.BlkTicks*1000000.0/System.Diagnostics.Stopwatch.Frequency/session.BlkCalls):F1} blkIoUs={(session.BlkCalls==0?0:session.BlkIoTicks*1000000.0/System.Diagnostics.Stopwatch.Frequency/session.BlkCalls):F1} exit={exit} ioPrio={appliedIoPrio} wsBoost={wsBoosted != 0} warmPool={warmClaim != null} gcLargePages={gcLargePages} fastVerify={fastVerifyAny} netMode={netMode} diskCache={diskCache}");
+                if (session.BlkCalls > 0 && (p.Cmdline.Contains("chrix.x64-stats=1", StringComparison.Ordinal) || string.Equals(Environment.GetEnvironmentVariable("CHRIX_BLK_STATS"), "1", StringComparison.Ordinal)))
+                {
+                    double ms(long t) => t * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                    double mb(long b) => b / (1024.0 * 1024.0);
+                    Console.Error.WriteLine($"[blk-stats] roRead={session.BlkRoReadCnt}/{ms(session.BlkRoReadTicks):F1}ms/{mb(session.BlkRoReadBytes):F2}MiB rwRead={session.BlkRwReadCnt}/{ms(session.BlkRwReadTicks):F1}ms/{mb(session.BlkRwReadBytes):F2}MiB rwWrite={session.BlkRwWriteCnt}/{ms(session.BlkRwWriteTicks):F1}ms/{mb(session.BlkRwWriteBytes):F2}MiB(max={ms(session.BlkRwWriteMaxTicks):F1}ms) rwFlush={session.BlkRwFlushCnt}/{ms(session.BlkRwFlushTicks):F1}ms(max={ms(session.BlkRwFlushMaxTicks):F1}ms) coalesced={session.BlkBatchCoalesced}");
+                }
                 return unchecked((int)exit);
             }
             finally
