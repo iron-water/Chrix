@@ -147,6 +147,9 @@ func (c *shmRingConn) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 	for {
+		if c.isClosed() {
+			return 0, io.EOF
+		}
 		w := atomic.LoadUint32(c.txWrite)
 		r := atomic.LoadUint32(c.txRead)
 		avail := w - r
@@ -165,9 +168,6 @@ func (c *shmRingConn) Read(p []byte) (int, error) {
 			}
 			atomic.StoreUint32(c.txRead, r+take)
 			return int(take), nil
-		}
-		if c.isClosed() {
-			return 0, io.EOF
 		}
 		_, _ = windows.WaitForSingleObject(c.txEvent, 500)
 	}

@@ -6,6 +6,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -92,6 +93,9 @@ doneFlags:
 	config:=types.Configuration{MTU:1500,Subnet:"192.168.127.0/24",GatewayIP:"192.168.127.1",GatewayMacAddress:"5a:94:ef:e4:0c:dd",DHCPStaticLeases:map[string]string{"192.168.127.2":"02:00:00:00:03:01"},GatewayVirtualIPs:[]string{"192.168.127.254"},NAT:map[string]string{"192.168.127.254":"127.0.0.1"},Forwards:fw,TCPMaxInFlight:inFlight,TCPConnectTimeout:10}
 	config.DNS=[]types.Zone{{Name:"chrix.internal.",Protected:true,Records:[]types.Record{{Name:"host",IP:net.IPv4(192,168,127,254)}}}}
 	v,err:=virtualnetwork.New(&config);if err!=nil{return err};defer v.Close()
-	return v.AcceptQemu(context.Background(), transport)
+	if err := v.AcceptQemu(context.Background(), transport); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
 }
 func main(){if err:=run();err!=nil{fmt.Fprintln(os.Stderr,err);os.Exit(1)}}
