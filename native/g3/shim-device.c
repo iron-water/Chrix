@@ -28,8 +28,9 @@ static __declspec(thread) int tls_hr_timer_init=0;
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
-static volatile LONG g_halted;
-static volatile LONG g_halt_code;
+static volatile LONG g_halt_state; /* 0 = running; non-zero = 0x10000 | (code & 0xffff) */
+static __forceinline int chrix_is_halted(void){return InterlockedCompareExchange(&g_halt_state,0,0)!=0;}
+static __forceinline int chrix_halt_code(void){return (int)(InterlockedCompareExchange(&g_halt_state,0,0)&0xffff);}
 static SRWLOCK console_lock=SRWLOCK_INIT;
 static HANDLE g_ram_section=NULL;
 static int g_large_pages_active=0;
@@ -179,8 +180,8 @@ static void host_stack_drop(void *task){
     if(f->handle==GetCurrentFiber()){retire=f;}
     else{DeleteFiber(f->handle);HeapFree(GetProcessHeap(),0,f);}
 }
-static void host_halt_smp(int code){
-    if(InterlockedCompareExchange(&g_halted,1,0)==0)InterlockedExchange(&g_halt_code,code);
+static void chrix_wake_all_vcpus(void){
+    MemoryBarrier();
     for(unsigned i=0;i<CHRIX_MAX_CPUS;i++){
         if(i>0&&sec_start_ev[i])SetEvent(sec_start_ev[i]);
         volatile unsigned int *wa=wait_addrs[i];
@@ -188,7 +189,17 @@ static void host_halt_smp(int code){
         HANDLE we=vcpu_wake_ev[i];
         if(we)SetEvent(we);
     }
-    reason=(int)g_halt_code;
+}
+__declspec(dllexport) void g3_quiesce_smp(int code){
+    LONG target=0x10000L|(LONG)(code&0xffff);
+    InterlockedCompareExchange(&g_halt_state,target,0);
+    chrix_wake_all_vcpus();
+}
+static void host_halt_smp(int code){
+    LONG target=0x10000L|(LONG)(code&0xffff);
+    InterlockedCompareExchange(&g_halt_state,target,0);
+    chrix_wake_all_vcpus();
+    reason=chrix_halt_code();
     SwitchToFiber(caller);
     TerminateProcess(GetCurrentProcess(),255);
 }
@@ -239,7 +250,7 @@ static int chrix_wait_irq_word(volatile unsigned int *addr,unsigned int expected
     }
     idle_irq_addrs[cid]=addr;
     MemoryBarrier();
-    if(*addr!=expected||InterlockedCompareExchange(&g_halted,0,0)){
+    if(*addr!=expected||chrix_is_halted()){
         idle_irq_addrs[cid]=NULL;
         return 0;
     }
@@ -294,8 +305,8 @@ static int chrix_wait_irq_word(volatile unsigned int *addr,unsigned int expected
     return 0;
 }
 static int host_atomic_wait32(volatile unsigned int *addr,unsigned int expected,long long timeout_ns){
-    if(InterlockedCompareExchange(&g_halted,0,0)){
-        if(vcpu_tls.cpu_id!=0)host_halt_smp((int)g_halt_code);
+    if(chrix_is_halted()){
+        host_halt_smp(chrix_halt_code());
         return 0;
     }
     unsigned cid=vcpu_tls.cpu_id;
@@ -304,7 +315,7 @@ static int host_atomic_wait32(volatile unsigned int *addr,unsigned int expected,
         if(g_ws_on&&*addr!=expected)ws_aw_fast[cid]++;
         int rc=chrix_wait_irq_word(addr,expected,timeout_ns,cid==0U);
         if(g_ws_on){uint64_t dt=ws_now()-w0;ws_aw_n[cid]++;ws_aw_t[cid]+=dt;ws_note_addr(cid,(uintptr_t)addr,dt);}
-        if(InterlockedCompareExchange(&g_halted,0,0)&&cid!=0)host_halt_smp((int)g_halt_code);
+        if(chrix_is_halted())host_halt_smp(chrix_halt_code());
         return rc;
     }
     DWORD ms=INFINITE;
@@ -315,12 +326,20 @@ static int host_atomic_wait32(volatile unsigned int *addr,unsigned int expected,
         ms=(m>0x7fffffffULL)?0x7fffffffUL:(DWORD)(m==0?1ULL:m);
     }
     if(cid<CHRIX_MAX_CPUS)wait_addrs[cid]=addr;
+    /* Dekker pairing with host_halt_smp()/g3_quiesce_smp(): publish wait_addrs[cid] before re-reading g_halt_state
+     * so an INFINITE stop-IPI wait (smp_send_stop) can never miss a concurrent halt wakeup. */
+    MemoryBarrier();
+    if(chrix_is_halted()){
+        if(cid<CHRIX_MAX_CPUS)wait_addrs[cid]=NULL;
+        host_halt_smp(chrix_halt_code());
+        return 0;
+    }
     uint64_t w0=g_ws_on?ws_now():0;
     if(g_ws_on&&cid<CHRIX_MAX_CPUS&&*addr!=expected)ws_aw_fast[cid]++;
     BOOL ok=WaitOnAddress((volatile VOID*)addr,&expected,4,ms);
     if(g_ws_on&&cid<CHRIX_MAX_CPUS){uint64_t dt=ws_now()-w0;ws_aw_n[cid]++;ws_aw_t[cid]+=dt;ws_note_addr(cid,(uintptr_t)addr,dt);}
     if(cid<CHRIX_MAX_CPUS)wait_addrs[cid]=NULL;
-    if(InterlockedCompareExchange(&g_halted,0,0)&&cid!=0)host_halt_smp((int)g_halt_code);
+    if(chrix_is_halted())host_halt_smp(chrix_halt_code());
     return ok?0:1;
 }
 static unsigned int host_atomic_notify(volatile unsigned int *addr,unsigned int count){
@@ -337,7 +356,7 @@ static unsigned int host_atomic_notify(volatile unsigned int *addr,unsigned int 
     return count;
 }
 static void host_idle_smp(long long ns){
-    if(InterlockedCompareExchange(&g_halted,0,0)){host_halt_smp((int)g_halt_code);return;}
+    if(chrix_is_halted()){host_halt_smp(chrix_halt_code());return;}
     if(vcpu_tls.irq_word&&ns!=0){
         long long wait_ns=(ns<0||ns>5000000LL)?5000000LL:ns;
         if(wait_ns<100000LL)wait_ns=100000LL;
@@ -345,7 +364,7 @@ static void host_idle_smp(long long ns){
         uint64_t w0=g_ws_on?ws_now():0;
         (void)chrix_wait_irq_word(vcpu_tls.irq_word,0U,wait_ns,cid==0U);
         if(g_ws_on&&cid<CHRIX_MAX_CPUS){ws_idle_n[cid]++;ws_idle_t[cid]+=ws_now()-w0;}
-        if(InterlockedCompareExchange(&g_halted,0,0))host_halt_smp((int)g_halt_code);
+        if(chrix_is_halted())host_halt_smp(chrix_halt_code());
         return;
     }
     if(ns==0){Sleep(0);return;}
@@ -411,7 +430,7 @@ __declspec(dllexport) void g3_prefer_perf_cores(void){chrix_prefer_perf_cores();
 __declspec(dllexport) int g3_secondary_boot(uint32_t cpu_id){
     if(cpu_id<1U||cpu_id>=smp_cpus||!sec_start_ev[cpu_id])return 252;
     WaitForSingleObject(sec_start_ev[cpu_id],INFINITE);
-    if(InterlockedCompareExchange(&g_halted,0,0)||!sec_entry[cpu_id])return 0;
+    if(chrix_is_halted()||!sec_entry[cpu_id])return 0;
     tid=GetCurrentThreadId();
     vcpu_tls.cpu_id=cpu_id;
     chrix_prefer_perf_cores();
@@ -1058,6 +1077,7 @@ __declspec(dllexport) int g3_aot_run_loop(void *ctx, void *state, uint64_t initC
             *(const uint32_t *)(new_kr + 276) == saved_trap_abi &&
             (vcpu_tls.xcr0_ptr == NULL || *vcpu_tls.xcr0_ptr == saved_xcr0) &&
             (kcpu->irq == NULL || *kcpu->irq == 0u) &&
+            !chrix_is_halted() &&
             g_dma_write_epoch == saved_dma_epoch &&
             kcpu->budget > min_bud &&
             (!same_task || (new_rip == expected_rip && new_rsp == expected_rsp));

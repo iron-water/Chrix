@@ -219,9 +219,10 @@ internal static class Workspace
         }
         string dir=TemplateDir(templateName);if(!Directory.Exists(dir)||File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint))throw new DirectoryNotFoundException("template not found: "+templateName);
         var t=Read<TemplateRecord>(Path.Combine(dir,"template.json"));
-        if(t.Version!=1||t.Name!=Name(templateName)||t.Architecture is not ("arm64" or "amd64")||t.Bytes<=0||t.Bytes>MaxDiskBytes||t.Bytes%512!=0)throw new InvalidDataException("incompatible template");
+        if(t.Version!=1||t.Name!=Name(templateName)||t.Architecture is not ("arm64" or "amd64")||t.Bytes<=0||t.Bytes>MaxDiskBytes||t.Bytes%512!=0||t.UpperSha?.Length!=64||!Regex.IsMatch(t.UpperSha,"^[0-9a-f]{64}$"))throw new InvalidDataException("incompatible template");
         string srcDisk=Path.Combine(dir,"overlay.ext4");
         if(new FileInfo(srcDisk).Length!=t.Bytes)throw new InvalidDataException("template disk length mismatch");
+        CheckExt4Superblock(srcDisk);
         string? roShare=cacheDir==null?null:Path.GetFullPath(cacheDir);
         var meta=Offline(New(newEnv,t.RootSha,profile,roShare,false,[]),profile=="restricted") with{Architecture=t.Architecture,Lightweight=t.Lightweight,DefaultRam=t.DefaultRam};
         long t0=System.Diagnostics.Stopwatch.GetTimestamp();

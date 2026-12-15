@@ -39,6 +39,50 @@ internal static class DeviceChecks
             BinaryPrimitives.WriteUInt64LittleEndian(zmem.AsSpan(8192+128),4096);BinaryPrimitives.WriteUInt32LittleEndian(zmem.AsSpan(8192+136),4096);BinaryPrimitives.WriteUInt16LittleEndian(zmem.AsSpan(8192+140),2);BinaryPrimitives.WriteUInt16LittleEndian(zmem.AsSpan(8192+258),2);
             ZW(80,0);if(zs.Rejects!=1||(zs.Status&64)==0)throw new Exception("zero-page writable DMA not rejected");
         }
-        Console.WriteLine($"PASS transport: negotiated modern MMIO, TX used=1, nine negative chains/registers={rejects}, no partial completion, reset/retry, feature refusal, resize/IRQ, zero-page RO DMA + RW denial; UP disk fence: pending/busy, success and I/O error");return 0;}
+        // Multi-device quiesce fence (Block + 9P + Ethernet + Vsock) and post-halt quiesce barrier.
+        {
+            byte[] qmem=new byte[32768];var qdma=new Dma(qmem);
+            using var qblkStore=new TestBlock();var qblk=new BlockDevice(qblkStore);
+            var qp9=new NinePDevice(p=>p);
+            var qeth=new EthernetDevice(_=>[],()=>[]);
+            var qvs=new VsockDevice(b=>b);
+            var qbus=new DeviceBus([qblk,qp9,qeth,qvs]);
+            void InitDev(Virtio dev,uint slot,int queues,uint feats,ulong baseOff){
+                void W(uint off,uint v)=>qbus.Access(qdma,slot,off,4,true,v);
+                W(112,1);W(112,3);W(36,1);W(32,1);W(36,0);W(32,feats);W(112,11);
+                for(int qi=0;qi<queues;qi++){
+                    ulong b=baseOff+(ulong)qi*1024;
+                    W(48,(uint)qi);W(56,4);W(128,(uint)b);W(144,(uint)(b+128));W(160,(uint)(b+256));W(68,1);
+                }
+                W(112,15);
+            }
+            InitDev(qblk,0,1,0,1024);
+            InitDev(qp9,1,1,0,4096);
+            InitDev(qeth,2,2,0,8192);
+            InitDev(qvs,3,3,0,12288);
+            uint QFence()=>qbus.Access(qdma,0xfffffffe,0,0,false,0).val;
+            // Pre-posted RX buffers on eth Q[0] and vsock Q[0] must NOT falsely block quiesce.
+            qdma.W16(8192+128+2,2);qdma.W16(12288+128+2,2);
+            if(QFence()!=0x43484200||qblkStore.Flushed!=1)throw new Exception("multi-device settled fence rejected RX-only queues");
+            // Pending 9P request on Q[0] must return EBUSY without flushing block.
+            qdma.W16(4096+128+2,1);
+            if(QFence()!=0x43484210||qblkStore.Flushed!=1)throw new Exception("pending 9P queue crossed quiesce fence");
+            qdma.W16(4096+128+2,0);
+            // Pending Ethernet TX on Q[1] must return EBUSY without flushing block.
+            qdma.W16(8192+1024+128+2,1);
+            if(QFence()!=0x43484210||qblkStore.Flushed!=1)throw new Exception("pending eth TX queue crossed quiesce fence");
+            qdma.W16(8192+1024+128+2,0);
+            // Pending Vsock TX on Q[1] must return EBUSY without flushing block.
+            qdma.W16(12288+1024+128+2,1);
+            if(QFence()!=0x43484210||qblkStore.Flushed!=1)throw new Exception("pending vsock TX queue crossed quiesce fence");
+            qdma.W16(12288+1024+128+2,0);
+            // Post-halt quiesce barrier: flushes writable block once and suppresses subsequent Access calls.
+            var (pend,fl,fok)=qbus.QuiesceAfterHalt(qdma,flushWritable:true);
+            if(pend!=0||fl!=1||!fok||qblkStore.Flushed!=2)throw new Exception("post-halt quiesce failed");
+            long accBefore=qbus.Accesses;
+            var (postVal,postIrq)=qbus.Access(qdma,0,0,4,false,0);
+            if(postVal!=0||postIrq!=0||qbus.Accesses!=accBefore)throw new Exception("access allowed after quiesce");
+        }
+        Console.WriteLine($"PASS transport: negotiated modern MMIO, TX used=1, nine negative chains/registers={rejects}, no partial completion, reset/retry, feature refusal, resize/IRQ, zero-page RO DMA + RW denial; multi-device quiesce fence & post-halt barrier");return 0;}
     sealed class TestBlock:IBlock {internal bool Fail;internal int Flushed;public long Length=>1L<<26;public bool ReadOnly=>false;public void Read(long at,Span<byte> b)=>throw new NotSupportedException();public void Write(long at,ReadOnlySpan<byte> b)=>throw new NotSupportedException();public void Flush(){if(Fail)throw new IOException("test writeback");Flushed++;}public void Dispose(){}}
 }

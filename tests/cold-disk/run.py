@@ -32,7 +32,7 @@ class Fixture:
         feed, output = tmp / 'empty-feed', tmp / 'cli'
         feed.mkdir()
         subprocess.run(['dotnet', 'build', ROOT / 'product/Chrix.csproj', '-c', 'Release', '--source', feed,
-                        '-p:NuGetAudit=false', '--artifacts-path', tmp / 'obj', '-o', output, '--nologo'], check=True)
+                        '-p:NuGetAudit=false', '-p:UseAppHost=true', '--artifacts-path', tmp / 'obj', '-o', output, '--nologo'], check=True)
         shutil.copyfile(bundle / 'chrix-job.dll', output / 'chrix-job.dll')
         self.exe = output / 'chrix.exe'
 

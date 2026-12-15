@@ -21,6 +21,7 @@ internal static class Program
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_set_cpus(uint cpus);
     [DllImport(Shim,ExactSpelling=true)]static extern void g3_set_wait_stats(int on);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_secondary_boot(uint cpuId);
+    [DllImport(Shim,ExactSpelling=true)]static extern void g3_quiesce_smp(int code);
     [DllImport(Shim,ExactSpelling=true)]static extern void g3_prefer_perf_cores();
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_set_ram_section(nint sectionHandle);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_set_net_wake(nint evHandle);
@@ -160,20 +161,33 @@ internal static class Program
             th.Start();secThreads.Add(th);
         }
         var pin=bytes!=null?GCHandle.Alloc(bytes,GCHandleType.Pinned):default;
+        int rc=255;bool allSecJoined=true;
         try{
             long tk=stats?System.Diagnostics.Stopwatch.GetTimestamp():0;
             g3_prefer_perf_cores(); /* this thread becomes vCPU 0 */
             int rc0=initSec!=0?g3_boot_section(initSec,initSz,digest,cmd,mib,machine,verifySec?1:0):g2_boot(pin.AddrOfPinnedObject(),(uint)bytes!.Length,cmd,mib,0,0);
             if(stats)bs.KernelTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-tk;
-            int rc=RunVcpuLoop(0U,rc0);
-            foreach(var th in secThreads)th.Join(5000);
+            rc=RunVcpuLoop(0U,rc0);
+            g3_quiesce_smp(rc);
+            long joinDeadline=Environment.TickCount64+5000L;
+            foreach(var th in secThreads){
+                while(th.IsAlive&&Environment.TickCount64<joinDeadline){g3_quiesce_smp(rc);th.Join(100);}
+                if(th.IsAlive)allSecJoined=false;
+            }
+            var (pendingQ,flushedD,flushOk)=bus.QuiesceAfterHalt(bs.TryGetDma(),flushWritable:rc==0&&allSecJoined);
+            Console.Error.WriteLine($"[quiesce] cpus={cpus} secJoined={(allSecJoined?"true":"false")} pending={pendingQ} flushed={flushedD} flushOk={(flushOk?"true":"false")}");
+            if(!allSecJoined)Console.Error.WriteLine("[chrix-smp] secondary vCPU thread did not exit before quiesce deadline");
             if(bs.SecError!=null)Console.Error.WriteLine("[chrix-smp] secondary error: "+bs.SecError.Message);
             Console.Error.WriteLine("[devices] "+FormatDevicesJson(rc,machine,cpus,jit,g3_large_pages_active()!=0,(ulong)bs.TotalRetired,(ulong)bs.TotalCompiled,bs.AnyAot,(ulong)bs.TotalAotSteps,bs.AnyHostMath,(ulong)bs.TotalMathSteps,(ulong)bs.TotalHandoffs,bus.Accesses,ds));
             if(stats){double ms(long t)=>Math.Round(t*1000.0/System.Diagnostics.Stopwatch.Frequency,1);Console.Error.WriteLine($"[worker-stats] totalMs={ms(System.Diagnostics.Stopwatch.GetTimestamp()-bs.TBoot)} runMs={ms(bs.RunTicks)} kernelMs={ms(bs.KernelTicks)} ioMs={ms(bs.IoTicks)} copyMs={ms(bs.CopyTicks)} handoffs={bs.TotalHandoffs} csHandoffs={bs.TotalCsHandoffs}");}
             if(bs.Cpu0X64!=null&&stats)Console.Error.WriteLine("[x64-stats] "+bs.Cpu0X64.StatsLine());
             if(bs.Cpu0X64!=null&&hotPages)bs.Cpu0X64.DumpHotPages(Console.Error);
             return rc;
-        }finally{if(pin.IsAllocated)pin.Free();}
+        }finally{
+            g3_quiesce_smp(rc);
+            foreach(var th in secThreads)if(th.IsAlive)th.Join(1000);
+            if(pin.IsAllocated)pin.Free();
+        }
     }
     sealed class BootState
     {
@@ -208,6 +222,7 @@ internal static class Program
                 return sharedRam!;
             }
         }
+        internal Dma? TryGetDma()=>Volatile.Read(ref sharedDma);
         internal Dma EnsureDma(){
             var d=Volatile.Read(ref sharedDma);if(d!=null)return d;
             lock(ramLock){

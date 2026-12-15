@@ -42,6 +42,7 @@ internal sealed class VQueue
     internal void Enable(Dma mem){if(N==0||N>128||(N&(N-1))!=0||Desc%16!=0||Avail%2!=0||Done%4!=0)throw new InvalidDataException("queue geometry");var tables=Tables();foreach(var s in tables)mem.Range(s.p,s.size);for(int i=0;i<3;i++)for(int j=0;j<i;j++)if(Overlap(tables[i].p,tables[i].size,tables[j].p,tables[j].size))throw new InvalidDataException("overlapping rings");Ready=true;}
     internal Chain? Peek(Dma mem,(ulong p,ulong size)[] protectedRings){
         if(!Ready)return null;int pending=unchecked((ushort)(mem.U16(Avail+2)-Next));if(pending==0)return null;if(pending>N)throw new InvalidDataException("avail overflow");
+        Thread.MemoryBarrier();
         ushort head=mem.U16(Avail+4+2UL*(Next%N)),id=head;ulong seenLo=0,seenHi=0;var parts=new List<Segment>(4);int total=0;bool writable=false;
         for(;;){if(id>=N)throw new InvalidDataException("descriptor index/cycle");ulong bit=1UL<<(id&63);if(id<64){if((seenLo&bit)!=0)throw new InvalidDataException("descriptor index/cycle");seenLo|=bit;}else{if((seenHi&bit)!=0)throw new InvalidDataException("descriptor index/cycle");seenHi|=bit;}ulong d=Desc+16UL*id,p=mem.U64(d);uint n=mem.U32(d+8);ushort f=mem.U16(d+12);
             if(n>2*1024*1024-total||(f&~3)!=0||writable&&(f&2)==0)throw new InvalidDataException("invalid segment length, direction or flags");
@@ -49,17 +50,18 @@ internal sealed class VQueue
             writable=(f&2)!=0;parts.Add(new(p,(int)n,writable));total+=(int)n;if((f&1)==0)return new(mem,parts,head);id=mem.U16(d+14);
         }
     }
-    internal void Complete(Dma mem,Chain c,int len){if(len<0||len>c.Count(true))throw new InvalidDataException("used length");ulong p=Done+4+8UL*(Used%N);mem.W32(p,c.Head);mem.W32(p+4,(uint)len);Used++;Next++;mem.W16(Done+2,Used);}
+    internal void Complete(Dma mem,Chain c,int len){if(len<0||len>c.Count(true))throw new InvalidDataException("used length");ulong p=Done+4+8UL*(Used%N);mem.W32(p,c.Head);mem.W32(p+4,(uint)len);Used++;Next++;Thread.MemoryBarrier();mem.W16(Done+2,Used);}
     // Claim removes the descriptor head from the driver-owned ring without completing it yet, so a
     // batch of requests can be in flight concurrently; complete them later under the device gate.
     internal Chain? Claim(Dma mem,(ulong p,ulong size)[] rings){var c=Peek(mem,rings);if(c!=null)Next++;return c;}
-    internal void CompleteClaimed(Dma mem,Chain c,int len){if(len<0||len>c.Count(true))throw new InvalidDataException("used length");ulong p=Done+4+8UL*(Used%N);mem.W32(p,c.Head);mem.W32(p+4,(uint)len);Used++;mem.W16(Done+2,Used);}
+    internal void CompleteClaimed(Dma mem,Chain c,int len){if(len<0||len>c.Count(true))throw new InvalidDataException("used length");ulong p=Done+4+8UL*(Used%N);mem.W32(p,c.Head);mem.W32(p+4,(uint)len);Used++;Thread.MemoryBarrier();mem.W16(Done+2,Used);}
 }
 internal abstract class Virtio(uint deviceId,int queues,uint optionalFeatures)
 {
     internal readonly uint Id=deviceId;internal readonly object Gate=new();protected VQueue[] Q=MakeQueues(queues);
     static VQueue[] MakeQueues(int n){var a=new VQueue[n];for(int i=0;i<n;i++)a[i]=new VQueue();return a;}
     internal uint Status,Irq;uint fs,ds,sel,low,high;internal long Completions,Rejects,Resets;internal bool Configured=> (Status&15)==15 && (Status&0xc0)==0;
+    internal bool QueueSettled(Dma ram,int queueIndex)=>!Configured||queueIndex<0||queueIndex>=Q.Length||!Q[queueIndex].Ready||ram.U16(Q[queueIndex].Avail+2)==Q[queueIndex].Next;
     internal void AppendActiveRings(List<(ulong p,ulong size)> dst){for(int i=0;i<Q.Length;i++){var q=Q[i];if(q.Ready){dst.Add((q.Desc,q.N*16));dst.Add((q.Avail,6+q.N*2));dst.Add((q.Done,6+q.N*8));}}}
     protected virtual uint Config(uint off,int size)=>0;internal virtual uint Generation=>0;internal virtual void ResetDevice(){}
     internal uint Register(Dma mem,uint off,int width,bool wr,uint v){

@@ -128,7 +128,7 @@ internal sealed class BlockDevice(IBlock store):Virtio(2,1,(1u<<1)|(1u<<2)|(1u<<
                 }
             }else c.LastByte((byte)(r.Status==2?2:1));
         }catch(IOException){r.Status=1;c.LastByte(1);used=1;}
-        var q=Q[r.Queue];Thread.MemoryBarrier();q.CompleteClaimed(mem,c,used);Completions++;
+        var q=Q[r.Queue];q.CompleteClaimed(mem,c,used);Completions++;
         if((mem.U16(q.Avail)&1)==0)Volatile.Write(ref Irq,Irq|1u);
     }
     long RunBatch(Dma mem,IPipelinedBlock pb,int start,int end,int entries,int payloadLen,int replyLen){
@@ -200,7 +200,7 @@ internal sealed class BlockDevice(IBlock store):Virtio(2,1,(1u<<1)|(1u<<2)|(1u<<
                 default:used=1;break;
             }
         }else{c.LastByte((byte)(r.Status==2?2:1));used=1;}
-        var q=Q[r.Queue];Thread.MemoryBarrier();q.CompleteClaimed(mem,c,used);Completions++;
+        var q=Q[r.Queue];q.CompleteClaimed(mem,c,used);Completions++;
         if((mem.U16(q.Avail)&1)==0)Volatile.Write(ref Irq,Irq|1u);
     }
     // Linux must split valid large I/O BEFORE it reaches our 2 MiB transport limit. Previously
@@ -221,13 +221,47 @@ internal sealed class BlockDevice(IBlock store):Virtio(2,1,(1u<<1)|(1u<<2)|(1u<<
 }
 internal sealed class DeviceBus(Virtio?[] devs)
 {
-    readonly object ringsLock=new();(ulong p,ulong size)[] rings=[];long accesses;internal long Accesses=>Volatile.Read(ref accesses);
-    uint ParkBlockBoundary(Dma mem){var blocks=new List<BlockDevice>();foreach(var d in devs)if(d is BlockDevice bd)blocks.Add(bd);uint code=0;int durable=0;
-        try{foreach(var b in blocks)lock(b.Gate){if(!b.Settled(mem)){code=16;break;}}
-            if(code==0)foreach(var b in blocks)lock(b.Gate){if(!b.Store.ReadOnly){b.Store.Flush();durable++;}}}
-        catch(Exception e)when(e is IOException or InvalidDataException or UnauthorizedAccessException){code=5;}
-        Console.Error.WriteLine($"[park-block] drives={blocks.Count} flushed={durable} errno={code}");return 0x43484200U|code;}
-    internal (uint val,uint irq) Access(Dma mem,uint slot,uint off,int width,bool wr,uint val){Interlocked.Increment(ref accesses);uint result=0,irq=0;
+    readonly object ringsLock=new();(ulong p,ulong size)[] rings=[];long accesses;int quiesced;internal long Accesses=>Volatile.Read(ref accesses);
+    static int OutboundQueueIndex(Virtio d)=>d.Id switch{2 or 9=>0,1 or 3 or 19=>1,_=>-1};
+    void LockAllGates(Action action){
+        int held=0;
+        try{for(;held<devs.Length;held++)if(devs[held] is {} d)Monitor.Enter(d.Gate);action();}
+        finally{for(int i=held-1;i>=0;i--)if(devs[i] is {} d)Monitor.Exit(d.Gate);}
+    }
+    uint ParkBlockBoundary(Dma mem){
+        uint code=0;int drives=0,durable=0;
+        LockAllGates(()=>{
+            try{
+                foreach(var d in devs){
+                    if(d is BlockDevice b){drives++;if(!b.Settled(mem)){code=16;return;}}
+                    else if(d!=null){int qi=OutboundQueueIndex(d);if(qi>=0&&!d.QueueSettled(mem,qi)){code=16;return;}}
+                }
+                foreach(var d in devs)if(d is BlockDevice b&&!b.Store.ReadOnly){b.Store.Flush();durable++;}
+            }catch(Exception e)when(e is IOException or InvalidDataException or UnauthorizedAccessException){code=5;}
+        });
+        Console.Error.WriteLine($"[park-block] drives={drives} flushed={durable} errno={code}");return 0x43484200U|code;
+    }
+    internal (int pendingQueues,int flushedDrives,bool flushOk) QuiesceAfterHalt(Dma? mem,bool flushWritable){
+        int pending=0,flushed=0;bool ok=true;
+        LockAllGates(()=>{
+            Volatile.Write(ref quiesced,1);
+            foreach(var d in devs){
+                if(d==null)continue;
+                if(mem!=null&&d.Configured){
+                    int qi=OutboundQueueIndex(d);
+                    if(qi>=0&&!d.QueueSettled(mem,qi))pending++;
+                }
+                if(flushWritable&&d is BlockDevice b&&!b.Store.ReadOnly){
+                    try{b.Store.Flush();flushed++;}
+                    catch(Exception e)when(e is IOException or InvalidDataException or UnauthorizedAccessException){ok=false;}
+                }
+            }
+        });
+        return(pending,flushed,ok);
+    }
+    internal (uint val,uint irq) Access(Dma mem,uint slot,uint off,int width,bool wr,uint val){
+        if(Volatile.Read(ref quiesced)!=0)return default;
+        Interlocked.Increment(ref accesses);uint result=0,irq=0;
         if(slot==0xfffffffe && off==0 && width==0 && !wr && val==0)return(ParkBlockBoundary(mem),0);
         if(slot==uint.MaxValue&&devs.Length!=0&&devs[0] is ConsoleDevice console){if(Monitor.TryEnter(console.Gate)){try{console.PollSize();}finally{Monitor.Exit(console.Gate);}}}
         if(slot!=uint.MaxValue){if(slot>=devs.Length)return default;var d=devs[slot];if(d==null)return default;
