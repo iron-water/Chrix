@@ -14,10 +14,12 @@ namespace Chrix.X64;
 internal sealed partial class Cpu
 {
     const int AotExitCont = 0, AotExitBudget = 1, AotExitFallback = 2, AotExitFault = 3,
-              AotExitSmc = 4, AotExitSyscall = 5, AotExitDe = 6, AotExitAlign = 7, AotExitMarkCode = 8;
+              AotExitSmc = 4, AotExitSyscall = 5, AotExitDe = 6, AotExitAlign = 7, AotExitMarkCode = 8,
+              AotExitKernelRc = 9;
 
     [DllImport("chrix-device-shim", ExactSpelling = true, CharSet = CharSet.Unicode)] static extern nint g3_aot_open(string path, uint noDynJit, [Out] uint[] meta4);
     [DllImport("chrix-device-shim", ExactSpelling = true)] static extern int g3_aot_run(nint ctx, nint state);
+    [DllImport("chrix-device-shim", ExactSpelling = true)] static extern int g3_aot_run_loop(nint ctx, nint state, ulong initCount, uint loopFlags, [Out] ulong[] out6);
     [DllImport("chrix-device-shim", ExactSpelling = true)] static extern void g3_aot_mark(nint ctx, uint vcpuId, uint frame);
     [DllImport("chrix-device-shim", ExactSpelling = true)] static extern void g3_aot_inv(nint ctx, uint frame);
     [DllImport("chrix-device-shim", ExactSpelling = true)] static extern void g3_aot_dynjit_stats(nint ctx, uint vcpuId, out ulong compiles, out ulong steps, out ulong bytes, out ulong flushes);
@@ -32,6 +34,7 @@ internal sealed partial class Cpu
         internal AotLibrary(nint ctx, nint h, uint pages, uint entries, bool hasDynJit, bool hasProf)
         { Ctx = ctx; Handle = h; Pages = pages; Entries = entries; HasDynJit = hasDynJit; HasProf = hasProf; }
         internal int Run(nint state) => g3_aot_run(Ctx, state);
+        internal int RunLoop(nint state, ulong initCount, uint loopFlags, ulong[] out6) => g3_aot_run_loop(Ctx, state, initCount, loopFlags, out6);
         internal void MarkCode(uint vcpuId, uint frame) => g3_aot_mark(Ctx, vcpuId, frame);
         internal void Invalidate(uint frame) => g3_aot_inv(Ctx, frame);
         internal void DynJitStats(uint vcpuId, out ulong c, out ulong s, out ulong b, out ulong f) { if (HasDynJit) g3_aot_dynjit_stats(Ctx, vcpuId, out c, out s, out b, out f); else { c = s = b = f = 0; } }
@@ -144,8 +147,14 @@ internal sealed partial class Cpu
         e.Frame = frame; e.Gen = fgen; e.Epoch = epoch;
     }
     internal uint VcpuId { get; set; }
+    internal bool AllowFastSyscall { get; set; } = true;
     internal bool AotBumpKernelEpoch { get; set; } = true;
     internal bool AotForceExecRecheck { get; set; }
+    internal int FastKernelRc = -1;
+    internal ulong FastHandoffs;
+    internal ulong FastSyscalls;
+    readonly ulong[] aotLoopOut = new ulong[6];
+    static readonly bool FastSyscallEnvEnabled = Environment.GetEnvironmentVariable("CHRIX_NO_FAST_SYSCALL") != "1";
     internal ulong AotSteps;
     internal ulong AotEntries;
     internal ulong AotFallbacks;
@@ -243,12 +252,13 @@ internal sealed partial class Cpu
         s[18] = gs;
         s[19] = flags | ((ulong)mxcsr << 32);
         s[20] = trapAbi;
+        uint loopFlags = 0u;
         if (!aotXmmSynced)
         {
             nint nb = nativeBox;
             if (nb != IntPtr.Zero && !xmmLoaded && !vecSynced)
             {
-                for (int i = 0; i < 32; i++) s[21 + i] = (ulong)Marshal.ReadInt64(nb, 288 + i * 8);
+                loopFlags |= 1u; // native memcpy(st->xmm, box.regs+288, 256)
             }
             else
             {
@@ -263,7 +273,7 @@ internal sealed partial class Cpu
             if (nb != IntPtr.Zero && !ymmLoaded)
             {
                 Xcr0 = (ulong)Marshal.ReadInt64(nb, 800);
-                for (int i = 0; i < 32; i++) s[53 + i] = (ulong)Marshal.ReadInt64(nb, 808 + i * 8);
+                loopFlags |= 2u; // native memcpy(st->ymmh, box.ymmh, 256)
             }
             else
             {
@@ -272,6 +282,12 @@ internal sealed partial class Cpu
             }
             aotYmmSynced = true;
         }
+        bool canFast = FastSyscallEnvEnabled && AllowFastSyscall && nativeBox != IntPtr.Zero &&
+                       !vecDirty && !xmmDirty && !ymmDirty && !aotXmmPending && !aotYmmPending &&
+                       !DiagnoseSyscalls && !DiagnoseAotTrace;
+        if (canFast) loopFlags |= 4u;
+        if (M.Ram.IsSmp) loopFlags |= 8u;
+
         s[85] = Left;
         s[86] = aotPoll;
         s[87] = 0; // steps_done
@@ -286,11 +302,41 @@ internal sealed partial class Cpu
         int rc;
         ulong totalDone = 0;
         nint statePtr = aotStatePtr;
+        var loopOut = aotLoopOut;
         while (true)
         {
             long t0 = diag ? Stopwatch.GetTimestamp() : 0;
-            rc = lib.Run(statePtr);
+            rc = lib.RunLoop(statePtr, Count, loopFlags, loopOut);
             if (diag) aotRunTicks += Stopwatch.GetTimestamp() - t0;
+            loopFlags &= ~3u; // initial box XMM/YMM sync only needed once
+
+            ulong fHandoffs = loopOut[1];
+            if (fHandoffs != 0)
+            {
+                ulong fSteps = loopOut[0];
+                Steps += fSteps;
+                AotSteps += fSteps;
+                totalDone += fSteps;
+                FastHandoffs += fHandoffs;
+                FastSyscalls += loopOut[5];
+                if (rc == AotExitKernelRc)
+                {
+                    if (diag)
+                    {
+                        AotEntries = s[98];
+                        AotFallbacks = s[99];
+                        AotTlbWalks = s[100];
+                    }
+                    FastKernelRc = (int)loopOut[4];
+                    outKind = Kind.Budget;
+                    return 1;
+                }
+                // Case A after >=1 fast handoff: sync C# Mmu context (pgd/serial may have changed on fault/task-switch)
+                // and update Left/Count to the slice that just ran BEFORE applying s[87]!
+                M.Context(s[90], (uint)s[91]);
+                Left = loopOut[2];
+                Count = loopOut[3];
+            }
 
             ulong done = s[87];
             if (done != 0)
@@ -302,6 +348,19 @@ internal sealed partial class Cpu
                 AotSteps += done;
                 totalDone += done;
                 s[87] = 0;
+            }
+            if (fHandoffs != 0 && rc == AotExitBudget && loopOut[4] != 0)
+            {
+                rip = s[16]; fs = s[17]; gs = s[18];
+                flags = (uint)s[19];
+                uint newMxI = (uint)(s[19] >> 32);
+                if (newMxI != mxcsr) PutMxcsr(newMxI);
+                uint vdbI = (uint)s[96];
+                if ((vdbI & 1u) != 0) aotXmmPending = true;
+                if ((vdbI & 2u) != 0) aotYmmPending = true;
+                if (diag) { AotEntries = s[98]; AotFallbacks = s[99]; AotTlbWalks = s[100]; }
+                outKind = Kind.Interrupt;
+                return 1;
             }
             if (rc == AotExitMarkCode)
             {
@@ -319,6 +378,8 @@ internal sealed partial class Cpu
         }
 
         rip = s[16];
+        fs = s[17];
+        gs = s[18];
         flags = (uint)s[19];
         uint newMx = (uint)(s[19] >> 32);
         if (newMx != mxcsr) PutMxcsr(newMx);
@@ -432,7 +493,7 @@ internal sealed partial class Cpu
         var lib = aotLib;
         if (lib == null || !lib.HasDynJit) return "";
         lib.DynJitStats(VcpuId, out ulong comp, out ulong stp, out ulong bytes, out ulong flushes);
-        string s = $" dynJit=1 dynComp={comp} dynSteps={stp} dynKB={bytes >> 10} dynFlush={flushes}";
+        string s = $" dynJit=1 dynComp={comp} dynSteps={stp} dynKB={bytes >> 10} dynFlush={flushes} fastSys={FastSyscalls}";
         if (lib.HasProf)
         {
             ulong[] p = new ulong[12];

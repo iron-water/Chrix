@@ -169,7 +169,7 @@ internal static class Program
             foreach(var th in secThreads)th.Join(5000);
             if(bs.SecError!=null)Console.Error.WriteLine("[chrix-smp] secondary error: "+bs.SecError.Message);
             Console.Error.WriteLine("[devices] "+FormatDevicesJson(rc,machine,cpus,jit,g3_large_pages_active()!=0,(ulong)bs.TotalRetired,(ulong)bs.TotalCompiled,bs.AnyAot,(ulong)bs.TotalAotSteps,bs.AnyHostMath,(ulong)bs.TotalMathSteps,(ulong)bs.TotalHandoffs,bus.Accesses,ds));
-            if(stats){double ms(long t)=>Math.Round(t*1000.0/System.Diagnostics.Stopwatch.Frequency,1);Console.Error.WriteLine($"[worker-stats] totalMs={ms(System.Diagnostics.Stopwatch.GetTimestamp()-bs.TBoot)} runMs={ms(bs.RunTicks)} kernelMs={ms(bs.KernelTicks)} ioMs={ms(bs.IoTicks)} copyMs={ms(bs.CopyTicks)} handoffs={bs.TotalHandoffs}");}
+            if(stats){double ms(long t)=>Math.Round(t*1000.0/System.Diagnostics.Stopwatch.Frequency,1);Console.Error.WriteLine($"[worker-stats] totalMs={ms(System.Diagnostics.Stopwatch.GetTimestamp()-bs.TBoot)} runMs={ms(bs.RunTicks)} kernelMs={ms(bs.KernelTicks)} ioMs={ms(bs.IoTicks)} copyMs={ms(bs.CopyTicks)} handoffs={bs.TotalHandoffs} csHandoffs={bs.TotalCsHandoffs}");}
             if(bs.Cpu0X64!=null&&stats)Console.Error.WriteLine("[x64-stats] "+bs.Cpu0X64.StatsLine());
             if(bs.Cpu0X64!=null&&hotPages)bs.Cpu0X64.DumpHotPages(Console.Error);
             return rc;
@@ -184,7 +184,7 @@ internal static class Program
         readonly object ramLock=new();
         Physical? sharedRam;
         Dma? sharedDma;
-        internal long TotalRetired,TotalCompiled,TotalAotSteps,TotalMathSteps,TotalHandoffs;
+        internal long TotalRetired,TotalCompiled,TotalAotSteps,TotalMathSteps,TotalHandoffs,TotalCsHandoffs;
         internal bool AnyAot,AnyHostMath;
         internal Chrix.X64.Cpu? Cpu0X64;
         long syscalls,faults,nextSample;
@@ -272,7 +272,7 @@ internal static class Program
     };
     static int RunX64Vcpu(BootState bs,uint vcpuId,int rc){
         Chrix.X64.Cpu? x64=null;
-        nint box=g2_packet(),io=g3_io_packet();uint tid=GetCurrentThreadId();ulong localHandoffs=0,prevRsp=ulong.MaxValue;bool needCodeBump=true,aotBumpKe=true,aotForceRecheck=false;long lastDmaEpoch=0;
+        nint box=g2_packet(),io=g3_io_packet();uint tid=GetCurrentThreadId();ulong localHandoffs=0,csHandoffs=0,prevRsp=ulong.MaxValue;bool needCodeBump=true,aotBumpKe=true,aotForceRecheck=false;long lastDmaEpoch=0;
         ulong Field(int off)=>(ulong)Marshal.ReadInt64(box,off); uint IO(int off)=>(uint)Marshal.ReadInt32(io,off);
         while(rc is 256 or 257){if(tid!=GetCurrentThreadId())throw new InvalidDataException("rendezvous thread");
             if(rc==257){if(IO(0)!=1||IO(4)!=56||(ulong)Marshal.ReadInt64(io,48)!=(bs.Mib<<20))throw new InvalidDataException("device packet");
@@ -296,8 +296,15 @@ internal static class Program
             if(curDma!=lastDmaEpoch){lastDmaEpoch=curDma;aotBumpKe=true;}
             x64.AotBumpKernelEpoch=aotBumpKe;
             x64.AotForceExecRecheck=aotForceRecheck;
+            x64.AllowFastSyscall=bs.Observe==null;
             long tr0=bs.Stats&&vcpuId==0?System.Diagnostics.Stopwatch.GetTimestamp():0;var trap=x64.RunNative(box+120,Field(24),Field(32),Field(48)!=0,Field(88),bumpSlice);
             long tk0=bs.Stats&&vcpuId==0?System.Diagnostics.Stopwatch.GetTimestamp():0;if(bs.Stats&&vcpuId==0)bs.RunTicks+=tk0-tr0;
+            if(x64.FastHandoffs!=0){localHandoffs+=x64.FastHandoffs;x64.FastHandoffs=0;}
+            if(x64.FastKernelRc>=0){
+                rc=x64.FastKernelRc;x64.FastKernelRc=-1;
+                needCodeBump=false;aotBumpKe=false;aotForceRecheck=false;prevRsp=ulong.MaxValue;
+                continue;
+            }
             prevRsp=(ulong)Marshal.ReadInt64(box,120+248);
             if(trap is Kind.Interrupt or Kind.Budget){needCodeBump=false;aotBumpKe=false;aotForceRecheck=false;}
             else if(trap==Kind.Fault){needCodeBump=false;aotBumpKe=x64.Direction==2U;aotForceRecheck=false;}
@@ -314,11 +321,12 @@ internal static class Program
                 else{aotBumpKe=needCodeBump;aotForceRecheck=false;}
             }
             else{needCodeBump=true;aotBumpKe=true;aotForceRecheck=true;}
-            localHandoffs++;if(bs.Observe!=null)bs.Sample(trap);
+            localHandoffs++;csHandoffs++;if(bs.Observe!=null)bs.Sample(trap);
             rc=g2_resume(trap,x64.Direction,x64.Address,x64.Instruction,x64.Left,x64.Count);
             if(bs.Stats&&vcpuId==0)bs.KernelTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-tk0;
         }
         Interlocked.Add(ref bs.TotalHandoffs,(long)localHandoffs);
+        Interlocked.Add(ref bs.TotalCsHandoffs,(long)csHandoffs);
         if(x64!=null){Interlocked.Add(ref bs.TotalRetired,(long)x64.Steps);Interlocked.Add(ref bs.TotalCompiled,(long)(x64.IlSteps+x64.AotSteps));Interlocked.Add(ref bs.TotalAotSteps,(long)x64.AotSteps);Interlocked.Add(ref bs.TotalMathSteps,(long)x64.HostMathSteps);if(x64.UsingAot)bs.AnyAot=true;if(x64.UsingHostMath)bs.AnyHostMath=true;}
         return rc;
     }

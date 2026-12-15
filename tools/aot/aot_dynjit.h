@@ -11131,7 +11131,13 @@ static int aot_dynjit_run_trampoline(AotState *st, AotCtx *ctx, uint64_t code_ad
         if (__atomic_load_n(&ds->flush_requested, __ATOMIC_ACQUIRE) != 0u) return AOT_EXIT_FALLBACK;
     }
     uint32_t prev_exec = dv->active_exec;
-    __atomic_exchange_n(&dv->active_exec, prev_exec + 1u, __ATOMIC_SEQ_CST);
+    int is_up = (__atomic_load_n(&ds->n_vcpus_inited, __ATOMIC_RELAXED) <= 1u);
+    if (__builtin_expect(is_up, 1)) {
+        dv->active_exec = prev_exec + 1u;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    } else {
+        __atomic_exchange_n(&dv->active_exec, prev_exec + 1u, __ATOMIC_SEQ_CST);
+    }
     uint32_t cur_ce = __atomic_load_n(&ds->cache_epoch, __ATOMIC_ACQUIRE);
     if (__builtin_expect(ctx->last_dyn_epoch != cur_ce || __atomic_load_n(&ds->flush_requested, __ATOMIC_ACQUIRE) != 0u || !dyn_ensure_vcpu_links(dv), 0)) {
         __atomic_store_n(&dv->active_exec, prev_exec, __ATOMIC_RELEASE);
@@ -11141,7 +11147,12 @@ static int aot_dynjit_run_trampoline(AotState *st, AotCtx *ctx, uint64_t code_ad
     ctx->cur_page_va = st->rip & ~4095ULL;
     uint64_t before = st->steps_done;
     int rc = ds->enter_fn(st, ctx, (void *)(uintptr_t)code_addr);
-    __atomic_store_n(&dv->active_exec, prev_exec, __ATOMIC_RELEASE);
+    if (__builtin_expect(is_up, 1)) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        dv->active_exec = prev_exec;
+    } else {
+        __atomic_store_n(&dv->active_exec, prev_exec, __ATOMIC_RELEASE);
+    }
     dv->stat_steps += (st->steps_done - before);
     return rc;
 }

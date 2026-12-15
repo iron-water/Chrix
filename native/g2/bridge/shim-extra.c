@@ -18,11 +18,12 @@ static __declspec(thread) struct kw_public *kcpu;
 static __declspec(thread) const volatile uint32_t *k_irq_word;
 static __declspec(thread) uint8_t *kregs;
 static __declspec(thread) void *parked;
+static __declspec(thread) int fast_loop_active;
+static __declspec(thread) uint64_t fast_serial,fast_isa;
 static __declspec(thread) struct chrix_vcpu_tls vcpu_tls;
 static uintptr_t zero_pa;static __declspec(thread) int completed;static const volatile int64_t *next_timer_ns;
 __declspec(dllexport) unsigned g2_version(void){return 1;}
-static void g2_yield(struct kw_public *cpu,uint8_t *regs,uint64_t serial,uint64_t isa){
-    if(tid!=GetCurrentThreadId()||parked||GetCurrentFiber()==caller)fatal("invalid CPU handoff");
+static void g2_materialize_box(struct kw_public *cpu,uint8_t *regs,uint64_t serial,uint64_t isa){
     box.version=1;box.size=sizeof(box);box.pgd=cpu->pgd;box.serial=serial;box.budget=cpu->budget;box.count=cpu->icount;
     box.features=isa;box.pend=cpu->irq?*cpu->irq:0;box.base=cpu->base;box.first=ram_lo-cpu->base;box.end=ram_hi-cpu->base;box.zero=zero_pa;
     const volatile int64_t *tptr=vcpu_tls.timer_expiry_ptr?(const volatile int64_t*)vcpu_tls.timer_expiry_ptr:next_timer_ns;
@@ -34,6 +35,11 @@ static void g2_yield(struct kw_public *cpu,uint8_t *regs,uint64_t serial,uint64_
      box.tlb_magic=log[0];box.tlb_base=log[1];box.tlb_n=log[2];
      if(box.tlb_magic==G2_TLB_LOG_MAGIC&&box.tlb_n<=8){memcpy(box.tlb_lo,log+3,sizeof(box.tlb_lo));memcpy(box.tlb_hi,log+11,sizeof(box.tlb_hi));}
      else{box.tlb_magic=0;box.tlb_n=0xFF;}}
+}
+static void g2_yield(struct kw_public *cpu,uint8_t *regs,uint64_t serial,uint64_t isa){
+    if(tid!=GetCurrentThreadId()||parked||GetCurrentFiber()==caller)fatal("invalid CPU handoff");
+    if(fast_loop_active){fast_serial=serial;fast_isa=isa;}
+    else{g2_materialize_box(cpu,regs,serial,isa);}
     kcpu=cpu;k_irq_word=cpu->irq;kregs=regs;parked=GetCurrentFiber();
     SwitchToFiber(caller);
     if(parked||GetCurrentThreadId()!=tid)fatal("resumed invalid kernel stack");

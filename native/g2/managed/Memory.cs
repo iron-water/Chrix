@@ -42,8 +42,9 @@ internal sealed class Physical
             }
             if(f>=end)break;
         }
-        if(touchedCode||IsSmp)Interlocked.Increment(ref DmaWriteEpoch);
+        if(touchedCode||IsSmp){Interlocked.Increment(ref DmaWriteEpoch);if(Origin!=IntPtr.Zero)g3_note_dma_write();}
     }
+    [DllImport("chrix-device-shim",ExactSpelling=true)]static extern void g3_note_dma_write();
     [DllImport("chrix-device-shim",ExactSpelling=true)]static extern int g3_ram_cmpxchg(uint paddr,uint width,ulong expected,ulong desired,out ulong oldOut);
     [DllImport("chrix-device-shim",ExactSpelling=true)]static extern int g3_ram_xadd(uint paddr,uint width,ulong add,out ulong oldOut);
     [DllImport("chrix-device-shim",ExactSpelling=true)]static extern int g3_ram_xchg(uint paddr,uint width,ulong val,out ulong oldOut);

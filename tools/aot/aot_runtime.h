@@ -2644,6 +2644,72 @@ void aot_ucomi_f32(float a, float b, int quiet, uint32_t *fl, uint32_t *mxcsr, i
     *fl = (*fl & ~RFL_ARITH) | f;
 }
 
+static int aot_peek_walk_frame(const AotState *st, const AotCtx *ctx, uint64_t va, uint32_t *out_frame) {
+    const uint8_t *ram = (const uint8_t *)(uintptr_t)st->ram_origin;
+    uint32_t first = st->ram_first, end = st->ram_end, zero = st->ram_zero;
+    if ((va >> 48) != 0) return 0;
+    uint64_t pmd_key = (va >> 21) | ctx->gen_shift;
+    uint32_t pmd_idx = (uint32_t)(va >> 21) & AOT_PMD_MASK;
+    if (__builtin_expect(ctx->pmd_tag[pmd_idx] == pmd_key, 1)) {
+        uint64_t e;
+        __builtin_memcpy(&e, ram + ctx->pmd_page[pmd_idx] + ((va >> 12) & 511u) * 8u, 8);
+        if ((e & 1u) != 0 && (e & 14u) != 0) {
+            uint64_t p = ((e >> 10) & 0xfffffffffffULL) << 12;
+            if ((p >= first && p + 4096u <= end && (p & 4095u) == 0) || p == zero) {
+                *out_frame = (uint32_t)p;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    uint64_t p = st->pgd;
+    for (int shift = 39; shift >= 12; shift -= 9) {
+        if (p < first || p + 4096u > end || (p & 4095u) != 0) return 0;
+        uint64_t e;
+        __builtin_memcpy(&e, ram + (uint32_t)(p + ((va >> shift) & 511u) * 8u), 8);
+        if ((e & 1u) == 0) return 0;
+        p = ((e >> 10) & 0xfffffffffffULL) << 12;
+        if ((e & 14u) == 0) {
+            if (shift == 12) return 0;
+            continue;
+        }
+        if (shift != 12) return 0;
+        if ((p >= first && p + 4096u <= end && (p & 4095u) == 0) || p == zero) {
+            *out_frame = (uint32_t)p;
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+/* Read-only code-frame overlap check for native fast-syscall bridge (zero fault side-effects). */
+__declspec(dllexport) int chrix_aot_range_touches_code(AotState *st, uint64_t va, uint64_t len, int strict) {
+    if (len == 0) return 0;
+    if (len > 65536ULL || va > ~0ULL - len) return 1;
+    AotCtx *ctx = aot_ctx(st);
+    uint64_t end = (va + len - 1ULL) & ~4095ULL;
+    for (uint64_t p = va & ~4095ULL; ; p += 4096ULL) {
+        uint64_t pg = p >> 12;
+        uint32_t idx = (uint32_t)pg & AOT_TLB_MASK;
+        if (__builtin_expect(ctx->write_tlb[idx].tag == (pg | ctx->write_gen_shift), 1)) {
+            if (p >= end) break;
+            continue;
+        }
+        uint32_t frame = 0;
+        if (ctx->read_tlb[idx].tag == (pg | ctx->gen_shift)) {
+            frame = ctx->read_frame[idx];
+        } else if (!aot_peek_walk_frame(st, ctx, p, &frame)) {
+            if (strict) return 1;
+            if (p >= end) break;
+            continue;
+        }
+        if (aot_is_code_frame(frame)) return 1;
+        if (p >= end) break;
+    }
+    return 0;
+}
+
 /* Exported DLL entrypoints called via normal P/Invoke from native/x64/Engine.Aot.cs */
 __declspec(dllexport) uint32_t chrix_aot_abi_version(void) { return AOT_ABI_VERSION; }
 __declspec(dllexport) uint32_t chrix_aot_page_count(void)  { return g_aot_page_count; }
@@ -2667,17 +2733,27 @@ __declspec(dllexport) int chrix_aot_run(AotState *st) {
     AotCtx *ctx = aot_ctx(st);
     uint32_t entry_flags = st->new_code_frame;
     st->new_code_frame = 0u;
-    if ((entry_flags & 1u) == 0u) {
-        uint32_t ke = __atomic_add_fetch(&g_kernel_epoch, 1u, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(ke == 0u, 0)) {
-            aot_zero_fast((void *)g_frame_verified_epoch, sizeof(g_frame_verified_epoch));
-            __atomic_store_n(&g_kernel_epoch, 1u, __ATOMIC_RELEASE);
+    if (__builtin_expect(entry_flags == 1u && ctx->gen != 0u && st->pgd == ctx->pgd && st->serial == ctx->serial, 1)) {
+        uint32_t dirty =
+            (__atomic_load_n(&g_global_smc_epoch, __ATOMIC_ACQUIRE) ^ ctx->last_gsmc) |
+            (__atomic_load_n(&g_global_ro_smc_epoch, __ATOMIC_ACQUIRE) ^ ctx->last_ro_smc) |
+            (__atomic_load_n(&g_global_code_mark_epoch, __ATOMIC_ACQUIRE) ^ ctx->last_code_mark) |
+            (__atomic_load_n(&g_global_force_recheck_epoch, __ATOMIC_ACQUIRE) ^ ctx->last_force_recheck) |
+            (st->smc_count ^ ctx->last_smc);
+        if (__builtin_expect(dirty != 0u, 0)) aot_sync_context(st, ctx, 0);
+    } else {
+        if ((entry_flags & 1u) == 0u) {
+            uint32_t ke = __atomic_add_fetch(&g_kernel_epoch, 1u, __ATOMIC_ACQ_REL);
+            if (__builtin_expect(ke == 0u, 0)) {
+                aot_zero_fast((void *)g_frame_verified_epoch, sizeof(g_frame_verified_epoch));
+                __atomic_store_n(&g_kernel_epoch, 1u, __ATOMIC_RELEASE);
+            }
         }
+        if ((entry_flags & 2u) != 0u) {
+            __atomic_add_fetch(&g_global_force_recheck_epoch, 1u, __ATOMIC_ACQ_REL);
+        }
+        aot_sync_context(st, ctx, (entry_flags & 2u) != 0u);
     }
-    if ((entry_flags & 2u) != 0u) {
-        __atomic_add_fetch(&g_global_force_recheck_epoch, 1u, __ATOMIC_ACQ_REL);
-    }
-    aot_sync_context(st, ctx, (entry_flags & 2u) != 0u);
     dyn_sync_vcpu_on_entry(ctx);
     ctx->call_depth = 0u;
     st->steps_done = 0;
