@@ -141,6 +141,8 @@ __init G1_WIN void chrix_start(const struct g1_host_ops *ops)
     t->xcr0_ptr = NULL;
     t->ymmh_ptr = NULL;
     t->timer_expiry_ptr = &chrix_fallback_timer_expiry;
+    t->mm_tlb_gen = 0ULL;
+    t->global_tlb_epoch = 0ULL;
     chrix_image_base = (unsigned long)chrix_image_start;
     chrix_ram_base = ops->heap_origin;
     memory_start = 0;
@@ -213,6 +215,8 @@ static void G1_WIN chrix_secondary_trampoline(void *idle_ptr)
     t->xcr0_ptr = NULL;
     t->ymmh_ptr = NULL;
     t->timer_expiry_ptr = &chrix_fallback_timer_expiry;
+    t->mm_tlb_gen = 0ULL;
+    t->global_tlb_epoch = 0ULL;
     kw_secondary_start();
 }
 
@@ -281,6 +285,8 @@ struct chrix_vcpu_tls {
 \tunsigned long long *xcr0_ptr;
 \tunsigned long long *ymmh_ptr;
 \tlong long *timer_expiry_ptr;
+\tunsigned long long mm_tlb_gen;
+\tunsigned long long global_tlb_epoch;
 };
 extern struct chrix_vcpu_tls *chrix_vcpu_tls(void);
 #endif
@@ -475,17 +481,315 @@ patch_current(
     ),
 )
 
-# 9. arch/wasm/kernel/traps.c: bind per-CPU timer pointer before every kw_run()
+# 9. arch/wasm/kernel/traps.c: bind per-CPU timer pointer & publish per-MM TLB gen before every kw_run()
 patch_current(
     "arch/wasm/kernel/traps.c",
     (
         "#include <asm/wasm.h>",
-        "#include <asm/time.h>\n#include <asm/wasm.h>\nextern void chrix_bind_timer(s64 *);\nextern void chrix_bind_ymmh(u64 *, u64 *);",
+        "#include <asm/time.h>\n#include <asm/wasm.h>\nextern void chrix_bind_timer(s64 *);\nextern void chrix_bind_ymmh(u64 *, u64 *);\nextern void chrix_publish_tlb_gen(void);",
     ),
     (
         "ev = kw_run(cpu, &regs->user);",
-        "chrix_bind_timer(&wasm_timer_expiry);\n\t\tev = kw_run(cpu, &regs->user);",
+        "chrix_bind_timer(&wasm_timer_expiry);\n\t\tchrix_publish_tlb_gen();\n\t\tev = kw_run(cpu, &regs->user);",
     ),
 )
 
-print("[smp-kernel] applied native TLS + SMP + XFP4 overlay cleanly")
+# 10. P5.4b: Per-MM atomic64_t chrix_tlb_gen for 100% coherent cross-process ASID reuse
+mmu_h = orig("arch/wasm/include/asm/mmu.h")
+assert "unsigned long sigpage;" in mmu_h, "mmu.h anchor mismatch"
+put(
+    "arch/wasm/include/asm/mmu.h",
+    mmu_h.replace(
+        "#define _ASM_WASM_MMU_H",
+        "#define _ASM_WASM_MMU_H\n\n#include <linux/types.h>",
+        1,
+    ).replace(
+        "\tunsigned long sigpage;\t/* user address of the rt_sigreturn trampoline */",
+        "\tunsigned long sigpage;\t/* user address of the rt_sigreturn trampoline */\n\tatomic64_t chrix_tlb_gen;\t/* P5.4b: unique upper-32 mm id | lower-32 flush counter */",
+        1,
+    ),
+)
+
+mmu_ctx_h = orig("arch/wasm/include/asm/mmu_context.h")
+assert "void kw_mm_release(struct mm_struct *mm);" in mmu_ctx_h, "mmu_context.h anchor mismatch"
+put(
+    "arch/wasm/include/asm/mmu_context.h",
+    mmu_ctx_h.replace(
+        "void kw_mm_release(struct mm_struct *mm);",
+        """void kw_mm_init_context(struct mm_struct *mm);
+void kw_mm_release(struct mm_struct *mm);
+
+#define init_new_context init_new_context
+static inline int init_new_context(struct task_struct *tsk, struct mm_struct *mm)
+{
+\tkw_mm_init_context(mm);
+\treturn 0;
+}""",
+        1,
+    ),
+)
+
+tlb_c = (k / "arch/wasm/mm/tlb.c").read_text(encoding="utf-8")
+assert "cpu->phys_base = chrix_ram_base;" in tlb_c, "tlb.c missing prepare.py phys_base patch"
+if "chrix_mm_id_seq" not in tlb_c:
+    tlb_helpers = """#include <asm/chrix_tls.h>
+
+static atomic64_t chrix_mm_id_seq = ATOMIC64_INIT(0);
+static atomic64_t chrix_global_tlb_epoch = ATOMIC64_INIT(1);
+
+void kw_mm_init_context(struct mm_struct *mm)
+{
+\tu64 id = (u64)atomic64_inc_return(&chrix_mm_id_seq);
+
+\tatomic64_set(&mm->context.chrix_tlb_gen, (s64)((id << 32) | 1ULL));
+}
+
+static inline void chrix_bump_mm_tlb_gen(struct mm_struct *mm)
+{
+\tu64 nv;
+
+\tif (!mm || mm == &init_mm)
+\t\treturn;
+\tnv = (u64)atomic64_inc_return(&mm->context.chrix_tlb_gen);
+\tif (unlikely((nv & 0xFFFFFFFFULL) == 0ULL || (nv >> 32) == 0ULL)) {
+\t\tu64 id = (u64)atomic64_inc_return(&chrix_mm_id_seq);
+
+\t\tatomic64_set(&mm->context.chrix_tlb_gen, (s64)((id << 32) | 1ULL));
+\t\tsmp_mb();
+\t}
+}
+
+"""
+    assert "static u64 kw_cpu_storage[" in tlb_c, "tlb.c header anchor mismatch"
+    tlb_c = tlb_c.replace("static u64 kw_cpu_storage[", tlb_helpers + "static u64 kw_cpu_storage[", 1)
+
+    # Dekker pairing in switch_mm: cpumask_set_cpu -> smp_mb() -> kw_set_pgd -> later chrix_publish_tlb_gen()
+    old_sw = "\tcpumask_set_cpu(smp_processor_id(), mm_cpumask(next));\n\tkw_set_pgd(wasm_kw_cpu, __pa(next->pgd));"
+    new_sw = "\tcpumask_set_cpu(smp_processor_id(), mm_cpumask(next));\n\tsmp_mb();\n\tkw_set_pgd(wasm_kw_cpu, __pa(next->pgd));"
+    assert old_sw in tlb_c, "tlb.c switch_mm anchor mismatch"
+    tlb_c = tlb_c.replace(old_sw, new_sw, 1)
+
+    # SMP kw_flush_mm: atomic64_inc_return(chrix_tlb_gen) BEFORE reading mm_cpumask(mm)
+    old_fmm = "static void kw_flush_mm(struct mm_struct *mm, unsigned long start,\n\t\t\tunsigned long end)\n{\n\tstruct kw_flush f = { .mm = mm, .start = start, .end = end };\n\n\tkw_flush_cpus(mm_cpumask(mm), &f);\n}"
+    new_fmm = "static void kw_flush_mm(struct mm_struct *mm, unsigned long start,\n\t\t\tunsigned long end)\n{\n\tstruct kw_flush f = { .mm = mm, .start = start, .end = end };\n\n\tchrix_bump_mm_tlb_gen(mm);\n\tkw_flush_cpus(mm_cpumask(mm), &f);\n}"
+    assert old_fmm in tlb_c, "tlb.c kw_flush_mm anchor mismatch"
+    tlb_c = tlb_c.replace(old_fmm, new_fmm, 1)
+
+    # SMP flush_tlb_all: bump global epoch BEFORE kw_flush_cpus
+    old_fall_smp = "void flush_tlb_all(void)\n{\n\tstruct kw_flush f = { };\n\n\tkw_flush_cpus(NULL, &f);\n}"
+    new_fall_smp = "void flush_tlb_all(void)\n{\n\tstruct kw_flush f = { };\n\n\tatomic64_inc_return(&chrix_global_tlb_epoch);\n\tkw_flush_cpus(NULL, &f);\n}"
+    assert old_fall_smp in tlb_c, "tlb.c SMP flush_tlb_all anchor mismatch"
+    tlb_c = tlb_c.replace(old_fall_smp, new_fall_smp, 1)
+
+    # UP flush_tlb_all / mm / page / range
+    old_up_flushes = """void flush_tlb_all(void)
+{
+\tkw_flush_tlb_all(wasm_kw_cpu);
+}
+
+void flush_tlb_mm(struct mm_struct *mm)
+{
+\tif (mm == kw_loaded_mm)
+\t\tkw_flush_tlb_all(wasm_kw_cpu);
+}
+
+void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
+{
+\tif (vma->vm_mm == kw_loaded_mm)
+\t\tkw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
+\t\t\t\t   (addr & PAGE_MASK) + PAGE_SIZE);
+}
+
+void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+\t\t     unsigned long end)
+{
+\tif (vma->vm_mm == kw_loaded_mm)
+\t\tkw_flush_tlb_range(wasm_kw_cpu, start, end);
+}"""
+    new_up_flushes = """void flush_tlb_all(void)
+{
+\tatomic64_inc_return(&chrix_global_tlb_epoch);
+\tkw_flush_tlb_all(wasm_kw_cpu);
+}
+
+void flush_tlb_mm(struct mm_struct *mm)
+{
+\tchrix_bump_mm_tlb_gen(mm);
+\tif (mm == kw_loaded_mm)
+\t\tkw_flush_tlb_all(wasm_kw_cpu);
+}
+
+void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
+{
+\tchrix_bump_mm_tlb_gen(vma->vm_mm);
+\tif (vma->vm_mm == kw_loaded_mm)
+\t\tkw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
+\t\t\t\t   (addr & PAGE_MASK) + PAGE_SIZE);
+}
+
+void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+\t\t     unsigned long end)
+{
+\tchrix_bump_mm_tlb_gen(vma->vm_mm);
+\tif (vma->vm_mm == kw_loaded_mm)
+\t\tkw_flush_tlb_range(wasm_kw_cpu, start, end);
+}"""
+    assert old_up_flushes in tlb_c, "tlb.c UP flush anchors mismatch"
+    tlb_c = tlb_c.replace(old_up_flushes, new_up_flushes, 1)
+
+    # kw_mm_release + chrix_publish_tlb_gen
+    old_rel = "void kw_mm_release(struct mm_struct *mm)\n{\n"
+    new_rel = "void kw_mm_release(struct mm_struct *mm)\n{\n\tchrix_bump_mm_tlb_gen(mm);\n"
+    assert old_rel in tlb_c, "tlb.c kw_mm_release anchor mismatch"
+    tlb_c = tlb_c.replace(old_rel, new_rel, 1)
+
+    tlb_c += """
+void chrix_publish_tlb_gen(void)
+{
+\tstruct chrix_vcpu_tls *t = chrix_vcpu_tls();
+\tstruct mm_struct *mm = kw_loaded_mm;
+\tu64 g = 0ULL;
+
+\tif (mm && mm != &init_mm) {
+\t\tg = (u64)atomic64_read(&mm->context.chrix_tlb_gen);
+\t\tif (unlikely(g == 0ULL)) {
+\t\t\tkw_mm_init_context(mm);
+\t\t\tg = (u64)atomic64_read(&mm->context.chrix_tlb_gen);
+\t\t}
+\t}
+\tt->mm_tlb_gen = g;
+\tt->global_tlb_epoch = (u64)atomic64_read(&chrix_global_tlb_epoch);
+}
+"""
+    put("arch/wasm/mm/tlb.c", tlb_c)
+
+# 11. P5.4b: 9P large-chunk ITER_BVEC gathering + 256 KiB DEFAULT_MSIZE (exact order-6, zero extra RAM)
+p9_cli_h = orig("include/net/9p/client.h")
+old_msize = "#define DEFAULT_MSIZE ((128 * 1024) + P9_IOHDRSZ)"
+new_msize = "#define DEFAULT_MSIZE (256 * 1024)"
+assert old_msize in p9_cli_h, "include/net/9p/client.h DEFAULT_MSIZE anchor mismatch"
+put("include/net/9p/client.h", p9_cli_h.replace(old_msize, new_msize, 1))
+
+p9_tv_c = orig("net/9p/trans_virtio.c")
+old_p9_inc = "#include <linux/scatterlist.h>"
+new_p9_inc = "#include <linux/bvec.h>\n#include <linux/scatterlist.h>"
+assert old_p9_inc in p9_tv_c, "trans_virtio.c include anchor mismatch"
+p9_tv_c = p9_tv_c.replace(old_p9_inc, new_p9_inc, 1)
+
+old_p9_map = """\tif (!iov_iter_is_kvec(data)) {
+\t\tint n;
+\t\t/*
+\t\t * We allow only p9_max_pages pinned. We wait for the
+\t\t * Other zc request to finish here
+\t\t */
+\t\tif (atomic_read(&vp_pinned) >= chan->p9_max_pages) {
+\t\t\terr = io_wait_event_killable(vp_wq,
+\t\t\t      (atomic_read(&vp_pinned) < chan->p9_max_pages));
+\t\t\tif (err == -ERESTARTSYS)
+\t\t\t\treturn err;
+\t\t}
+\t\tn = iov_iter_get_pages_alloc2(data, pages, count, offs);
+\t\tif (n < 0)
+\t\t\treturn n;
+\t\t*need_drop = 1;
+\t\tnr_pages = DIV_ROUND_UP(n + *offs, PAGE_SIZE);
+\t\tatomic_add(nr_pages, &vp_pinned);
+\t\treturn n;
+\t} else {"""
+
+new_p9_map = """\tif (!iov_iter_is_kvec(data)) {
+\t\tint n;
+\t\tint max_p = VIRTQUEUE_NUM - 4;
+\t\t/*
+\t\t * We allow only p9_max_pages pinned. We wait for the
+\t\t * Other zc request to finish here
+\t\t */
+\t\tif (atomic_read(&vp_pinned) >= chan->p9_max_pages) {
+\t\t\terr = io_wait_event_killable(vp_wq,
+\t\t\t      (atomic_read(&vp_pinned) < chan->p9_max_pages));
+\t\t\tif (err == -ERESTARTSYS)
+\t\t\t\treturn err;
+\t\t}
+\t\tif (iov_iter_is_bvec(data)) {
+\t\t\tstruct page **arr;
+\t\t\tint nr = 0, total = 0;
+\t\t\tsize_t first_off = 0;
+
+\t\t\tarr = kvcalloc(max_p, sizeof(struct page *), GFP_NOFS);
+\t\t\tif (!arr)
+\t\t\t\treturn -ENOMEM;
+\t\t\twhile (total < count && nr < max_p && iov_iter_count(data)) {
+\t\t\t\tconst struct bio_vec *bv;
+\t\t\t\tsize_t rem, off, seg_off, seg_want;
+\t\t\t\tstruct page *pg;
+\t\t\t\tint seg_np, k;
+
+\t\t\t\twhile (data->nr_segs && data->bvec->bv_len == data->iov_offset) {
+\t\t\t\t\tdata->iov_offset = 0;
+\t\t\t\t\tdata->bvec++;
+\t\t\t\t\tdata->nr_segs--;
+\t\t\t\t}
+\t\t\t\tif (!data->nr_segs)
+\t\t\t\t\tbreak;
+\t\t\t\tbv = data->bvec;
+\t\t\t\trem = bv->bv_len - data->iov_offset;
+\t\t\t\toff = bv->bv_offset + data->iov_offset;
+\t\t\t\tpg = bv->bv_page + (off >> PAGE_SHIFT);
+\t\t\t\tseg_off = off & ~PAGE_MASK;
+\t\t\t\tif (nr == 0)
+\t\t\t\t\tfirst_off = seg_off;
+\t\t\t\telse if (seg_off != 0)
+\t\t\t\t\tbreak;
+\t\t\t\tseg_want = (size_t)(count - total);
+\t\t\t\tif (rem > seg_want)
+\t\t\t\t\trem = seg_want;
+\t\t\t\tseg_np = DIV_ROUND_UP(rem + seg_off, PAGE_SIZE);
+\t\t\t\tif (nr + seg_np > max_p) {
+\t\t\t\t\tseg_np = max_p - nr;
+\t\t\t\t\trem = (size_t)seg_np * PAGE_SIZE - seg_off;
+\t\t\t\t\tif (!rem)
+\t\t\t\t\t\tbreak;
+\t\t\t\t}
+\t\t\t\tfor (k = 0; k < seg_np; k++) {
+\t\t\t\t\tstruct folio *folio = page_folio(pg + k);
+
+\t\t\t\t\tarr[nr + k] = pg + k;
+\t\t\t\t\tif (!folio_test_slab(folio))
+\t\t\t\t\t\tfolio_get(folio);
+\t\t\t\t}
+\t\t\t\tnr += seg_np;
+\t\t\t\ttotal += (int)rem;
+\t\t\t\tdata->count -= rem;
+\t\t\t\tdata->iov_offset += rem;
+\t\t\t\tif (data->iov_offset == bv->bv_len) {
+\t\t\t\t\tdata->iov_offset = 0;
+\t\t\t\t\tdata->bvec++;
+\t\t\t\t\tdata->nr_segs--;
+\t\t\t\t}
+\t\t\t\tif (((seg_off + rem) & ~PAGE_MASK) != 0)
+\t\t\t\t\tbreak;
+\t\t\t}
+\t\t\tif (total == 0) {
+\t\t\t\tkvfree(arr);
+\t\t\t\treturn 0;
+\t\t\t}
+\t\t\t*pages = arr;
+\t\t\t*offs = first_off;
+\t\t\t*need_drop = 1;
+\t\t\tatomic_add(nr, &vp_pinned);
+\t\t\treturn total;
+\t\t}
+\t\tif (count > max_p * PAGE_SIZE)
+\t\t\tcount = max_p * PAGE_SIZE;
+\t\tn = iov_iter_get_pages_alloc2(data, pages, count, offs);
+\t\tif (n < 0)
+\t\t\treturn n;
+\t\t*need_drop = 1;
+\t\tnr_pages = DIV_ROUND_UP(n + *offs, PAGE_SIZE);
+\t\tatomic_add(nr_pages, &vp_pinned);
+\t\treturn n;
+\t} else {"""
+assert old_p9_map in p9_tv_c, "trans_virtio.c p9_get_mapped_pages anchor mismatch"
+put("net/9p/trans_virtio.c", p9_tv_c.replace(old_p9_map, new_p9_map, 1))
+
+print("[smp-kernel] applied native TLS + SMP + XFP4 + P5.4b per-MM tlb_gen + 9P bvec gather cleanly")

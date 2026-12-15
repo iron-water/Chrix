@@ -582,6 +582,7 @@ typedef struct {
     pfn_dj_stats_t dj_stats;
     pfn_prof_t prof;
     pfn_bind_tlb_t bind_tlb;
+    pfn_bind_tlb_t bind_mm_gen;
     pfn_range_code_t range_has_code;
     uint32_t pages;
     uint32_t entries;
@@ -610,6 +611,7 @@ static g3_aot_ctx *load_aot_ctx(const wchar_t *path, uint32_t noDynJit) {
     ctx->pages = pg(); ctx->entries = ent();
     ctx->prof = (pfn_prof_t)(void *)GetProcAddress(mod, "chrix_aot_prof");
     ctx->bind_tlb = (pfn_bind_tlb_t)(void *)GetProcAddress(mod, "chrix_aot_bind_tlb_log");
+    ctx->bind_mm_gen = (pfn_bind_tlb_t)(void *)GetProcAddress(mod, "chrix_aot_bind_mm_gen");
     ctx->range_has_code = (pfn_range_code_t)(void *)GetProcAddress(mod, "chrix_aot_range_touches_code");
     if (!noDynJit) {
         pfn_enable_dj_t en = (pfn_enable_dj_t)(void *)GetProcAddress(mod, "chrix_aot_enable_dynjit");
@@ -834,10 +836,14 @@ static int g3_fast_syscall_ok(g3_aot_ctx *c, g3_aot_state *st) {
     }
 }
 
+_Static_assert(offsetof(struct chrix_vcpu_tls, global_tlb_epoch) == offsetof(struct chrix_vcpu_tls, mm_tlb_gen) + 8, "chrix_vcpu_tls mm_tlb_gen/global_tlb_epoch adjacency");
+
 __declspec(dllexport) int g3_aot_run(void *ctx, void *state) {
     g3_aot_ctx *c = (g3_aot_ctx *)ctx;
-    if (c->bind_tlb && g_tlb_bound_ctx != ctx) {
-        c->bind_tlb(*(const uint32_t *)((const uint8_t *)state + 772), (const volatile uint64_t *)&box.tlb_magic);
+    if (g_tlb_bound_ctx != ctx) {
+        uint32_t vid = *(const uint32_t *)((const uint8_t *)state + 772);
+        if (c->bind_tlb) c->bind_tlb(vid, (const volatile uint64_t *)&box.tlb_magic);
+        if (c->bind_mm_gen) c->bind_mm_gen(vid, (const volatile uint64_t *)&vcpu_tls.mm_tlb_gen);
         g_tlb_bound_ctx = ctx;
     }
     return c->run(state);
@@ -863,8 +869,9 @@ static void g3_copy_tlb_log(struct kw_public *cpu) {
 __declspec(dllexport) int g3_aot_run_loop(void *ctx, void *state, uint64_t initCount, uint32_t loopFlags, uint64_t *out6) {
     g3_aot_ctx *c = (g3_aot_ctx *)ctx;
     g3_aot_state *st = (g3_aot_state *)state;
-    if (c->bind_tlb && g_tlb_bound_ctx != ctx) {
-        c->bind_tlb(st->vcpu_id, (const volatile uint64_t *)&box.tlb_magic);
+    if (g_tlb_bound_ctx != ctx) {
+        if (c->bind_tlb) c->bind_tlb(st->vcpu_id, (const volatile uint64_t *)&box.tlb_magic);
+        if (c->bind_mm_gen) c->bind_mm_gen(st->vcpu_id, (const volatile uint64_t *)&vcpu_tls.mm_tlb_gen);
         g_tlb_bound_ctx = ctx;
     }
     if (loopFlags & 1u) memcpy(st->xmm, box.regs + 288, 256);

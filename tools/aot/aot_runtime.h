@@ -172,6 +172,7 @@ _Static_assert(sizeof(AotRsbEnt) == 16, "AotRsbEnt must be 16 bytes");
 typedef struct {
     uint64_t pgd;
     uint64_t serial;
+    uint64_t mm_tlb_gen;
     uint64_t exec_gen;
     uint64_t ro_gen;
     uint32_t lru;
@@ -260,6 +261,10 @@ typedef struct __attribute__((aligned(128))) AotCtx {
     /* Kernel flushed-range log (shim g2_packet tail, bound per vCPU thread by chrix_aot_bind_tlb_log):
      * magic, base serial, n (>8 = full), lo[8], hi[8]. NULL = always take the full re-tag path. */
     const volatile uint64_t *tlb_log;
+    /* Per-vCPU pointer to [mm_tlb_gen, global_tlb_epoch] in shim chrix_vcpu_tls (0 = old kernel, fallback to serial). */
+    const volatile uint64_t *mm_gen_ptr;
+    uint64_t    mm_tlb_gen;
+    uint64_t    last_global_tlb_epoch;
     uint64_t    prof_range_ok;
     uint64_t    prof_range_pages;
 } AotCtx;
@@ -646,7 +651,11 @@ static int aot_try_range_flush(AotState *st, AotCtx *ctx) {
         g_prof_range_nocode++;
     }
     ctx->serial = st->serial;
-    if (ctx->asid_active < AOT_ASID_CAP && ctx->asids[ctx->asid_active].valid) ctx->asids[ctx->asid_active].serial = st->serial;
+    if (ctx->mm_gen_ptr) ctx->mm_tlb_gen = ctx->mm_gen_ptr[0];
+    if (ctx->asid_active < AOT_ASID_CAP && ctx->asids[ctx->asid_active].valid) {
+        ctx->asids[ctx->asid_active].serial = st->serial;
+        ctx->asids[ctx->asid_active].mm_tlb_gen = ctx->mm_tlb_gen;
+    }
     ctx->prof_range_ok++;
     ctx->prof_range_pages += pages;
     return 1;
@@ -657,6 +666,12 @@ static void aot_sync_context(AotState *st, AotCtx *ctx, int force_recheck) {
     uint32_t gro_smc = __atomic_load_n(&g_global_ro_smc_epoch, __ATOMIC_ACQUIRE);
     uint32_t gmark = __atomic_load_n(&g_global_code_mark_epoch, __ATOMIC_ACQUIRE);
     uint32_t grecheck = __atomic_load_n(&g_global_force_recheck_epoch, __ATOMIC_ACQUIRE);
+    uint64_t cur_mm_gen = ctx->mm_gen_ptr ? ctx->mm_gen_ptr[0] : 0ULL;
+    uint64_t cur_g_epoch = ctx->mm_gen_ptr ? ctx->mm_gen_ptr[1] : 0ULL;
+    if (ctx->gen != 0u && cur_g_epoch != 0ULL && cur_g_epoch != ctx->last_global_tlb_epoch) {
+        ctx->asid_epoch++;
+        ctx->last_global_tlb_epoch = cur_g_epoch;
+    }
     if (ctx->gen == 0u) {
         aot_zero_fast(ctx->read_tlb, sizeof(ctx->read_tlb));
         aot_zero_fast(ctx->write_tlb, sizeof(ctx->write_tlb));
@@ -669,6 +684,8 @@ static void aot_sync_context(AotState *st, AotCtx *ctx, int force_recheck) {
         ctx->asid_active = 0u;
         ctx->pgd = st->pgd;
         ctx->serial = st->serial;
+        ctx->mm_tlb_gen = cur_mm_gen;
+        ctx->last_global_tlb_epoch = cur_g_epoch;
         ctx->last_smc = st->smc_count;
         ctx->last_gsmc = gsmc;
         ctx->last_ro_smc = gro_smc;
@@ -682,45 +699,56 @@ static void aot_sync_context(AotState *st, AotCtx *ctx, int force_recheck) {
         aot_bump_exec_gen(ctx);
         aot_bump_ro_gen(ctx);
         AotAsid *a0 = &ctx->asids[0];
-        a0->pgd = st->pgd; a0->serial = st->serial;
+        a0->pgd = st->pgd; a0->serial = st->serial; a0->mm_tlb_gen = cur_mm_gen;
         a0->exec_gen = ctx->exec_gen; a0->ro_gen = ctx->ro_gen;
         a0->lru = ++ctx->asid_clock;
         a0->last_smc = ctx->last_smc; a0->last_gsmc = gsmc; a0->last_ro_smc = gro_smc;
         a0->last_code_mark = gmark; a0->last_force_recheck = grecheck;
         a0->last_dyn_epoch = ctx->last_dyn_epoch; a0->asid_epoch = ctx->asid_epoch;
         a0->gen = 1u; a0->valid = 1u;
-    } else if ((st->pgd != ctx->pgd || st->serial != ctx->serial) &&
+    } else if ((st->pgd != ctx->pgd || st->serial != ctx->serial || (cur_mm_gen != 0ULL && cur_mm_gen != ctx->mm_tlb_gen)) &&
                !(st->pgd == ctx->pgd && aot_try_range_flush(st, ctx))) {
+        uint64_t old_pgd = ctx->pgd;
         ctx->prof_sync_chg++;
-        if (st->pgd == ctx->pgd) ctx->prof_same_pgd_serial++;
+        if (st->pgd == old_pgd) ctx->prof_same_pgd_serial++;
         else ctx->prof_diff_pgd++;
         if (ctx->asid_active < AOT_ASID_CAP && ctx->asids[ctx->asid_active].valid) {
             AotAsid *cur = &ctx->asids[ctx->asid_active];
-            cur->exec_gen = ctx->exec_gen;
-            cur->ro_gen = ctx->ro_gen;
-            cur->last_smc = ctx->last_smc;
-            cur->last_gsmc = ctx->last_gsmc;
-            cur->last_ro_smc = ctx->last_ro_smc;
-            cur->last_code_mark = ctx->last_code_mark;
-            cur->last_force_recheck = ctx->last_force_recheck;
-            cur->last_dyn_epoch = ctx->last_dyn_epoch;
-            cur->asid_epoch = ctx->asid_epoch;
-            cur->lru = ++ctx->asid_clock;
+            if (st->pgd == old_pgd) {
+                /* Same PGD failed range flush -> its cached soft-TLB is stale; drop this slot so it cannot self-match! */
+                cur->valid = 0u;
+            } else {
+                cur->exec_gen = ctx->exec_gen;
+                cur->ro_gen = ctx->ro_gen;
+                cur->last_smc = ctx->last_smc;
+                cur->last_gsmc = ctx->last_gsmc;
+                cur->last_ro_smc = ctx->last_ro_smc;
+                cur->last_code_mark = ctx->last_code_mark;
+                cur->last_force_recheck = ctx->last_force_recheck;
+                cur->last_dyn_epoch = ctx->last_dyn_epoch;
+                cur->asid_epoch = ctx->asid_epoch;
+                cur->lru = ++ctx->asid_clock;
+            }
         }
         int hit = -1;
+        int free_slot = -1;
         uint32_t best_lru = 0xFFFFFFFFu;
         int victim = 0;
         for (int i = 0; i < (int)AOT_ASID_CAP; i++) {
             AotAsid *a = &ctx->asids[i];
             if (!a->valid || a->asid_epoch != ctx->asid_epoch) {
-                victim = i;
-                break;
+                if (free_slot < 0) free_slot = i;
+                continue;
             }
-            if (a->pgd == st->pgd && a->serial == st->serial) { hit = i; break; }
+            int match = (a->pgd == st->pgd) &&
+                        ((cur_mm_gen != 0ULL) ? (a->mm_tlb_gen == cur_mm_gen) : (a->serial == st->serial));
+            if (match) { hit = i; break; }
             if (a->lru < best_lru) { best_lru = a->lru; victim = i; }
         }
+        if (free_slot >= 0) victim = free_slot;
         ctx->pgd = st->pgd;
         ctx->serial = st->serial;
+        ctx->mm_tlb_gen = cur_mm_gen;
         ctx->stk_r_tag = 1ULL;
         ctx->stk_w_tag = 1ULL;
         ctx->dual_va_alias = 0ULL;
@@ -728,13 +756,14 @@ static void aot_sync_context(AotState *st, AotCtx *ctx, int force_recheck) {
             ctx->prof_asid_hit++;
             AotAsid *a = &ctx->asids[hit];
             a->lru = ++ctx->asid_clock;
+            a->serial = st->serial;
             ctx->asid_active = (uint32_t)hit;
             ctx->gen = a->gen;
             ctx->gen_shift = (uint64_t)a->gen << 52;
             ctx->write_gen_shift = ctx->gen_shift;
             int need_wr = (a->last_code_mark != gmark || a->last_gsmc != gsmc || a->last_smc != st->smc_count);
             if (need_wr) aot_invalidate_write_tlb(ctx);
-            if (a->last_force_recheck != grecheck) {
+            if (force_recheck || a->last_force_recheck != grecheck) {
                 aot_zero_fast(ctx->exec_tag, sizeof(ctx->exec_tag));
                 aot_bump_exec_gen(ctx);
                 aot_bump_ro_gen(ctx);
@@ -794,7 +823,7 @@ static void aot_sync_context(AotState *st, AotCtx *ctx, int force_recheck) {
             aot_bump_ro_gen(ctx);
             ctx->asid_active = (uint32_t)victim;
             AotAsid *nv = &ctx->asids[victim];
-            nv->pgd = st->pgd; nv->serial = st->serial;
+            nv->pgd = st->pgd; nv->serial = st->serial; nv->mm_tlb_gen = cur_mm_gen;
             nv->exec_gen = ctx->exec_gen; nv->ro_gen = ctx->ro_gen;
             nv->lru = ++ctx->asid_clock;
             nv->last_smc = st->smc_count; nv->last_gsmc = gsmc; nv->last_ro_smc = gro_smc;
@@ -2739,6 +2768,9 @@ __declspec(dllexport) void chrix_aot_mark_code_frame(uint32_t vcpu_id, uint32_t 
 __declspec(dllexport) void chrix_aot_bind_tlb_log(uint32_t vcpu_id, const volatile uint64_t *log) {
     if (vcpu_id < AOT_MAX_VCPUS) g_ctxs[vcpu_id].tlb_log = log;
 }
+__declspec(dllexport) void chrix_aot_bind_mm_gen(uint32_t vcpu_id, const volatile uint64_t *ptr) {
+    if (vcpu_id < AOT_MAX_VCPUS) g_ctxs[vcpu_id].mm_gen_ptr = ptr;
+}
 __declspec(dllexport) void chrix_aot_invalidate_frame(uint32_t frame) {
     aot_clear_code_frame_on_write(frame);
 }
@@ -2750,7 +2782,8 @@ __declspec(dllexport) int chrix_aot_run(AotState *st) {
     AotCtx *ctx = aot_ctx(st);
     uint32_t entry_flags = st->new_code_frame;
     st->new_code_frame = 0u;
-    if (__builtin_expect(entry_flags == 1u && ctx->gen != 0u && st->pgd == ctx->pgd && st->serial == ctx->serial, 1)) {
+    if (__builtin_expect(entry_flags == 1u && ctx->gen != 0u && st->pgd == ctx->pgd && st->serial == ctx->serial &&
+        (ctx->mm_gen_ptr == NULL || (ctx->mm_gen_ptr[0] == ctx->mm_tlb_gen && ctx->mm_gen_ptr[1] == ctx->last_global_tlb_epoch)), 1)) {
         uint32_t dirty =
             (__atomic_load_n(&g_global_smc_epoch, __ATOMIC_ACQUIRE) ^ ctx->last_gsmc) |
             (__atomic_load_n(&g_global_ro_smc_epoch, __ATOMIC_ACQUIRE) ^ ctx->last_ro_smc) |
