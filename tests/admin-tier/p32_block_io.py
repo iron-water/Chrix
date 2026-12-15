@@ -102,27 +102,39 @@ size = 16 * 1024 * 1024
 random.seed(1234)
 offs = [random.randrange(0, (size - 4096) // 4096) * 4096 for _ in range(256)]
 mode = sys.argv[1]
+def fadvise_rand(fd):
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
+    except OSError:
+        pass
+
 if mode == 'single':
     fd = os.open(path, os.O_RDONLY)
-    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
+    fadvise_rand(fd)
     t0 = time.time()
     for o in offs:
         os.pread(fd, 4096, o)
-    print('s9_rand4k_single ms=%d' % round(1000 * (time.time() - t0)))
+    print('s9_rand4k_single ms=%d requests=%d' % (round(1000 * (time.time() - t0)), len(offs)))
     os.close(fd)
 else:
-    out = []
+    errs = []
     def work(chunk):
         fd = os.open(path, os.O_RDONLY)
-        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
-        for o in chunk:
-            os.pread(fd, 4096, o)
-        os.close(fd)
+        try:
+            fadvise_rand(fd)
+            for o in chunk:
+                os.pread(fd, 4096, o)
+        except Exception as exc:
+            errs.append(repr(exc))
+        finally:
+            os.close(fd)
     groups = [offs[i::8] for i in range(8)]
     ths = [threading.Thread(target=work, args=(g,)) for g in groups]
     t0 = time.time()
     [t.start() for t in ths]
     [t.join() for t in ths]
+    if errs:
+        raise RuntimeError('rand4k par8 errors: ' + ', '.join(errs))
     print('s10_rand4k_par8 ms=%d requests=%d' % (round(1000 * (time.time() - t0)), len(offs)))
 """
 
@@ -249,6 +261,13 @@ def main() -> int:
                 if r2.returncode != 0:
                     report["error"] = f"random read benchmark rc={r2.returncode} stderr={r2.stderr[-500:]}"
                 report["metrics"].update(parse_metrics(r2.stdout))
+                report["randDone"] = (
+                    report["metrics"].get("rand_done") == 1
+                    and isinstance(report["metrics"].get("s9_rand4k_single_ms"), int)
+                    and isinstance(report["metrics"].get("s10_rand4k_par8_ms"), int)
+                )
+                if not report["randDone"] and report.get("error") is None:
+                    report["error"] = "random read benchmark incomplete or failed"
     finally:
         run_cli(cli, env, "stop", args.env_name, check=False, timeout=90)
         try:
@@ -265,7 +284,7 @@ def main() -> int:
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    ok = report.get("error") is None and report.get("guestDone") is True
+    ok = report.get("error") is None and report.get("guestDone") is True and report.get("randDone") is True
     return 0 if ok else 1
 
 

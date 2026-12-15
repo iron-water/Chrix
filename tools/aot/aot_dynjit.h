@@ -7065,6 +7065,8 @@ retry_emit:
     (void)has_cross;
 
     #define STAMP_VC_COLDS() do { if (vc_pre.flags & 1u) { for (int _ci = ncold_before; _ci < ncold; _ci++) if (!(colds[_ci].vc.flags & 1u)) colds[_ci].vc = vc_pre; } } while (0)
+    /* Stamp any cold fixups emitted under the prior snapshot before advancing ncold_before / vc_pre. */
+    #define UPDATE_VC_PRE() do { STAMP_VC_COLDS(); ncold_before = ncold; vc_pre = vc_snapshot(&vc); } while (0)
 
     for (int bi = 0; bi < n_bb; bi++) {
         bb_code_off[bi] = eb.pos;
@@ -7368,6 +7370,8 @@ retry_emit:
                 }
             }
 
+            STAMP_VC_COLDS();
+            ncold_before = ncold;
             switch (di->op) {
                 case DOP_NOP:
                     break;
@@ -7842,7 +7846,7 @@ retry_emit:
                         if (dh < 0) em_put_gr(&eb, di->dst, HR_RDX, w, 0);
                         break;
                     }
-                    vc_flush_all(&eb, &vc); vc.mxcsr_ok = 0u; vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); vc.mxcsr_ok = 0u; UPDATE_VC_PRE();
                     em_mov64_rr(&eb, HR_RCX, HR_RBP);
                     em_get_gr(&eb, HR_RDX, di->dst, w, 0);
                     em_mov_ri64(&eb, HR_R8, (uint64_t)((uint32_t)di->sub | ((uint32_t)w << 8)));
@@ -7855,7 +7859,7 @@ retry_emit:
                     break;
                 }
                 case DOP_SHIFT_MEM: {
-                    vc_flush_all(&eb, &vc); vc.mxcsr_ok = 0u; vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); vc.mxcsr_ok = 0u; UPDATE_VC_PRE();
                     dyn_emit_ea(&eb, di, HR_R8);
                     em_st64(&eb, HR_RSP, 0x28, HR_R8);
                     if (w == 1) em_mov64_rr(&eb, HR_RCX, HR_R8);
@@ -7916,7 +7920,7 @@ retry_emit:
                 }
                 case DOP_MULDIV: {
                     if (!((di->sub == 4 || di->sub == 5 || di->sub == 6) && (w == 4 || w == 8))) {
-                        vc_flush_all(&eb, &vc); vc.mxcsr_ok = 0u; vc_pre = vc_snapshot(&vc);
+                        vc_flush_all(&eb, &vc); vc.mxcsr_ok = 0u; UPDATE_VC_PRE();
                     }
                     if (di->flags & DF_MEM) {
                         dyn_emit_ea(&eb, di, HR_R8);
@@ -8140,7 +8144,7 @@ retry_emit:
                         em_update_rflags(&eb, 1u, HR_RAX);
                         break;
                     }
-                    vc_flush_all(&eb, &vc); vc.mxcsr_ok = 0u; vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); vc.mxcsr_ok = 0u; UPDATE_VC_PRE();
                     uint32_t bsub = (uint32_t)((di->flags & DF_LOCK ? 32u : 0u) | ((di->sub & 0x80u) ? 16u : 0u) | (uint32_t)k);
                     dyn_emit_ea(&eb, di, HR_R9);
                     em_flush_pinned(&eb);
@@ -8162,7 +8166,7 @@ retry_emit:
                     break;
                 }
                 case DOP_CPUID: {
-                    vc_flush_all(&eb, &vc); vc.mxcsr_ok = 0u; vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); vc.mxcsr_ok = 0u; UPDATE_VC_PRE();
                     em_flush_pinned(&eb);
                     em_mov64_rr(&eb, HR_RCX, HR_RBP);
                     em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
@@ -8242,7 +8246,7 @@ retry_emit:
                     /* fall through for 16-bit */
                 }
                 case DOP_SHLD_SHRD: {
-                    vc_flush_all(&eb, &vc); vc.mxcsr_ok = 0u; vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); vc.mxcsr_ok = 0u; UPDATE_VC_PRE();
                     uint8_t aop = (di->op == DOP_SHLD_SHRD) ? DYN_AUX_SHLD_SHRD
                                 : (di->op == DOP_BSF_BSR)   ? DYN_AUX_BSF_BSR
                                 : (di->op == DOP_TZ_LZCNT)  ? DYN_AUX_TZ_LZCNT : DYN_AUX_POPCNT;
@@ -8380,7 +8384,7 @@ retry_emit:
                 }
                 case DOP_REP_MOVS:
                 case DOP_REP_STOS: {
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     /* Strictly checked fast path: zero-count skip + DF=0 + budget-bounded Slab-0 page-chunked
                      * write_tlb/read_tlb ERMS stub (handles arbitrarily large RCX across slices with zero C calls!);
                      * DF=1, TLB miss, code-page write (SMC), or page-straddling element fall back cleanly to
@@ -8417,7 +8421,7 @@ retry_emit:
                     break;
                 }
                 case DOP_SSE_MOV: {
-                    if (vc.vex256_dirty) { vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc); }
+                    if (vc.vex256_dirty) { vc_flush_all(&eb, &vc); UPDATE_VC_PRE(); }
                     int sk = di->sub;
                     int32_t xoff_d = (int32_t)(offsetof(AotState, xmm) + (size_t)di->dst * 16u);
                     int32_t xoff_s = (int32_t)(offsetof(AotState, xmm) + (size_t)di->src * 16u);
@@ -8445,7 +8449,7 @@ retry_emit:
                     } else if (sk == 4 || sk == 10) { /* 4=MOVSD ld, 10=MOVQ ld (zeroes hi64 on reg-reg too) */
                         if (!(di->flags & DF_MEM)) vc_flush_reg(&eb, &vc, di->src);
                         vc_evict_reg(&eb, &vc, di->dst);
-                        vc_pre = vc_snapshot(&vc);
+                        UPDATE_VC_PRE();
                         if (di->flags & DF_MEM) {
                             dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_read(&eb, colds, &ncold, 8, ins_va, idx)) goto fail_emit;
@@ -8461,7 +8465,7 @@ retry_emit:
                     } else if (sk == 5 || sk == 11) { /* 5=MOVSD st, 11=MOVQ st (zeroes hi64 on reg-reg too) */
                         vc_flush_reg(&eb, &vc, di->src);
                         if (!(di->flags & DF_MEM)) vc_evict_reg(&eb, &vc, di->dst);
-                        vc_pre = vc_snapshot(&vc);
+                        UPDATE_VC_PRE();
                         if (di->flags & DF_MEM) {
                             dyn_emit_ea(&eb, di, HR_R8);
                             em_ld64(&eb, HR_R9, HR_RBP, xoff_s);
@@ -8475,7 +8479,7 @@ retry_emit:
                     } else if (sk == 6) { /* MOVSS ld */
                         if (!(di->flags & DF_MEM)) vc_flush_reg(&eb, &vc, di->src);
                         vc_evict_reg(&eb, &vc, di->dst);
-                        vc_pre = vc_snapshot(&vc);
+                        UPDATE_VC_PRE();
                         if (di->flags & DF_MEM) {
                             dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_read(&eb, colds, &ncold, 4, ins_va, idx)) goto fail_emit;
@@ -8490,7 +8494,7 @@ retry_emit:
                     } else if (sk == 7) { /* MOVSS st */
                         vc_flush_reg(&eb, &vc, di->src);
                         if (!(di->flags & DF_MEM)) vc_evict_reg(&eb, &vc, di->dst);
-                        vc_pre = vc_snapshot(&vc);
+                        UPDATE_VC_PRE();
                         if (di->flags & DF_MEM) {
                             dyn_emit_ea(&eb, di, HR_R8);
                             em_ld32(&eb, HR_R9, HR_RBP, xoff_s);
@@ -8502,7 +8506,7 @@ retry_emit:
                         }
                     } else if (sk == 8) { /* MOVD/Q xmm, r/m */
                         vc_evict_reg(&eb, &vc, di->dst);
-                        vc_pre = vc_snapshot(&vc);
+                        UPDATE_VC_PRE();
                         if (di->flags & DF_MEM) {
                             dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_read(&eb, colds, &ncold, w, ins_va, idx)) goto fail_emit;
@@ -8515,7 +8519,7 @@ retry_emit:
                         dyn_emit_mark_xmm_dirty(&eb);
                     } else { /* sk == 9: MOVD/Q r/m, xmm */
                         vc_flush_reg(&eb, &vc, di->src);
-                        vc_pre = vc_snapshot(&vc);
+                        UPDATE_VC_PRE();
                         if (di->flags & DF_MEM) {
                             dyn_emit_ea(&eb, di, HR_R8);
                             if (w == 8) em_ld64(&eb, HR_R9, HR_RBP, xoff_s);
@@ -8530,7 +8534,7 @@ retry_emit:
                     break;
                 }
                 case DOP_SSE_LOGIC: {
-                    if (vc.vex256_dirty) { vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc); }
+                    if (vc.vex256_dirty) { vc_flush_all(&eb, &vc); UPDATE_VC_PRE(); }
                     uint8_t lop = (di->sub == 0) ? 0xDBu : (di->sub == 1) ? 0xDFu : (di->sub == 2) ? 0xEBu : 0xEFu;
                     if (!(di->flags & DF_MEM) && di->sub == 3u && di->dst == di->src) {
                         int hd = vc_write_sse(&eb, &vc, di->dst, 0);
@@ -8550,7 +8554,7 @@ retry_emit:
                     break;
                 }
                 case DOP_SSE_SCALAR: {
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     if (ncold + 2 >= DYN_MAX_COLD) goto fail_emit;
                     dyn_emit_mxcsr_guard(&eb, colds, &ncold, ins_va, idx);
                     int is_sd = (di->sub & 0x100u) != 0;
@@ -8581,7 +8585,7 @@ retry_emit:
                     break;
                 }
                 case DOP_SSE_UCOMI: {
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     if (ncold + 3 >= DYN_MAX_COLD) goto fail_emit;
                     dyn_emit_mxcsr_guard(&eb, colds, &ncold, ins_va, idx);
                     int is_sd = (di->sub & 2u) != 0;
@@ -8604,7 +8608,7 @@ retry_emit:
                     break;
                 }
                 case DOP_SSE_CVT: {
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     if (ncold + 2 >= DYN_MAX_COLD) goto fail_emit;
                     dyn_emit_mxcsr_guard(&eb, colds, &ncold, ins_va, idx);
                     int sk = di->sub;
@@ -8667,7 +8671,7 @@ retry_emit:
                     break;
                 }
                 case DOP_SSE_MOVMSK: {
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     int32_t xoff_s = (int32_t)(offsetof(AotState, xmm) + (size_t)di->src * 16u);
                     em_movdqu_ld(&eb, 0, HR_RBP, xoff_s);
                     if (di->sub == 0) { eb_u8(&eb, 0x66); eb_u8(&eb, 0x0F); eb_u8(&eb, 0xD7); eb_u8(&eb, 0xC0); }
@@ -8677,7 +8681,7 @@ retry_emit:
                     break;
                 }
                 case DOP_SSE_HALF: {
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     int32_t xoff_d = (int32_t)(offsetof(AotState, xmm) + (size_t)di->dst * 16u);
                     int32_t xoff_s = (int32_t)(offsetof(AotState, xmm) + (size_t)di->src * 16u);
                     if (di->sub == 0u) { /* 0F 12: MOVLPS/LPD ld or MOVHLPS reg */
@@ -8732,7 +8736,7 @@ retry_emit:
                     break;
                 }
                 case DOP_SHA_AES: {
-                    if (vc.vex256_dirty) { vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc); }
+                    if (vc.vex256_dirty) { vc_flush_all(&eb, &vc); UPDATE_VC_PRE(); }
                     int is_mem = (di->flags & DF_MEM) != 0;
                     if (di->sub & 0x100u) {
                         /* Fast inline cached hardware AES-NI, PCLMULQDQ & AESKEYGENASSIST (zero C call!) */
@@ -8779,7 +8783,7 @@ retry_emit:
                         }
                         break;
                     }
-                    vc_flush_all(&eb, &vc); vc.mxcsr_ok = 0u; vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); vc.mxcsr_ok = 0u; UPDATE_VC_PRE();
                     if (is_mem) dyn_emit_ea(&eb, di, HR_R9);
                     else em_mov_ri32(&eb, HR_R9, 0u);
                     em_mov64_rr(&eb, HR_RCX, HR_RBP);
@@ -8800,7 +8804,7 @@ retry_emit:
                     break;
                 }
                 case DOP_SSE_PCMPSTR: {
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     /* Native SSE4.2 PCMPESTRM/I & PCMPISTRM/I (eliminates 3.8M fallbacks in python-scan!) */
                     if (di->flags & DF_MEM) {
                         dyn_emit_ea(&eb, di, HR_R8);
@@ -8847,7 +8851,7 @@ retry_emit:
                     break;
                 }
                 case DOP_SSE_EXTR_INSR: {
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     int is_mem = (di->flags & DF_MEM) != 0;
                     if (di->sub == 0u || di->sub == 5u || di->sub == 6u) { /* PINSRW / PINSRB / PINSRD/Q */
                         int rw = (di->sub == 0u) ? (is_mem ? 2 : 4) : (di->sub == 5u) ? (is_mem ? 1 : 4) : w;
@@ -8885,7 +8889,7 @@ retry_emit:
                     break;
                 }
                 case DOP_SSE_CMPFP: {
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     if (ncold + 3 >= DYN_MAX_COLD) goto fail_emit;
                     dyn_emit_mxcsr_guard(&eb, colds, &ncold, ins_va, idx);
                     int32_t xoff_d = (int32_t)(offsetof(AotState, xmm) + (size_t)di->dst * 16u);
@@ -8910,7 +8914,7 @@ retry_emit:
                     break;
                 }
                 case DOP_SSE_CVT2: {
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     if (ncold + 3 >= DYN_MAX_COLD) goto fail_emit;
                     dyn_emit_mxcsr_guard(&eb, colds, &ncold, ins_va, idx);
                     int32_t xoff_d = (int32_t)(offsetof(AotState, xmm) + (size_t)di->dst * 16u);
@@ -8937,7 +8941,7 @@ retry_emit:
                     break;
                 }
                 case DOP_SSE_ROUND: {
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     if (ncold + 3 >= DYN_MAX_COLD) goto fail_emit;
                     dyn_emit_mxcsr_guard(&eb, colds, &ncold, ins_va, idx);
                     int32_t xoff_d = (int32_t)(offsetof(AotState, xmm) + (size_t)di->dst * 16u);
@@ -8959,7 +8963,7 @@ retry_emit:
                     break;
                 }
                 case DOP_SSE_PMOVX: {
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     int32_t xoff_d = (int32_t)(offsetof(AotState, xmm) + (size_t)di->dst * 16u);
                     uint8_t s3 = (uint8_t)di->sub;
                     int nb = (s3 == 0x20u || s3 == 0x30u || s3 == 0x23u || s3 == 0x33u || s3 == 0x25u || s3 == 0x35u) ? 8
@@ -8977,7 +8981,7 @@ retry_emit:
                     break;
                 }
                 case DOP_SSE_BLENDV: {
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     int32_t xoff_d = (int32_t)(offsetof(AotState, xmm) + (size_t)di->dst * 16u);
                     if (di->flags & DF_MEM) {
                         dyn_emit_ea(&eb, di, HR_R8);
@@ -8994,7 +8998,7 @@ retry_emit:
                     break;
                 }
                 case DOP_SSE_PACKED: {
-                    if (vc.vex256_dirty) { vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc); }
+                    if (vc.vex256_dirty) { vc_flush_all(&eb, &vc); UPDATE_VC_PRE(); }
                     uint8_t opb = (uint8_t)(di->sub & 0xFFu);
                     if (di->sub & 0x400u) { /* 66 0F 71/72/73 reg, imm8 */
                         uint8_t s3 = (uint8_t)((di->sub >> 13) & 7u);
@@ -9037,7 +9041,7 @@ retry_emit:
                     break;
                 }
                 case DOP_SSE_PACKFP: {
-                    if (vc.vex256_dirty) { vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc); }
+                    if (vc.vex256_dirty) { vc_flush_all(&eb, &vc); UPDATE_VC_PRE(); }
                     uint8_t opb = (uint8_t)(di->sub & 0xFFu);
                     int is_pd = (di->sub & 0x100u) != 0;
                     int is_shuf = (di->sub & 0x200u) != 0;
@@ -9061,7 +9065,7 @@ retry_emit:
                     break;
                 }
                 case DOP_VZERO: {
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     if (!v3_on) {
                         dyn_emit_exit_rel(&eb, dv, (int64_t)ins_va, idx, AOT_EXIT_FALLBACK);
                         break;
@@ -9243,7 +9247,7 @@ retry_emit:
                             int32_t xoff_reg = (int32_t)(offsetof(AotState, xmm)  + (size_t)vreg * 16u);
                             int32_t yoff_reg = (int32_t)(offsetof(AotState, ymmh) + (size_t)vreg * 16u);
                             if (!is_st && is_vmem) {
-                                vc_evict_reg(&eb, &vc, (int)vreg); vc_pre = vc_snapshot(&vc);
+                                vc_evict_reg(&eb, &vc, (int)vreg); UPDATE_VC_PRE();
                                 dyn_emit_ea(&eb, di, HR_R8);
                                 if (!dyn_emit_read(&eb, colds, &ncold, is_d ? 8 : 4, ins_va, idx)) goto fail_emit;
                                 em_st64(&eb, HR_RBP, xoff_reg, HR_RAX);
@@ -9253,7 +9257,7 @@ retry_emit:
                                 em_st64(&eb, HR_RBP, yoff_reg + 8, HR_RCX);
                                 dyn_emit_mark_ymm_dirty(&eb);
                             } else if (is_st && is_vmem) {
-                                vc_flush_reg(&eb, &vc, (int)vreg); vc_pre = vc_snapshot(&vc);
+                                vc_flush_reg(&eb, &vc, (int)vreg); UPDATE_VC_PRE();
                                 dyn_emit_ea(&eb, di, HR_R8);
                                 if (is_d) em_ld64(&eb, HR_R9, HR_RBP, xoff_reg);
                                 else      em_ld32(&eb, HR_R9, HR_RBP, xoff_reg);
@@ -9296,7 +9300,7 @@ retry_emit:
                         } else if (is_vmem) {
                             if (vL) {
                                 vc_copy_to_scratch_ymm(&eb, &vc, (int)vreg, 0);
-                                vc_pre = vc_snapshot(&vc);
+                                UPDATE_VC_PRE();
                                 dyn_emit_ea(&eb, di, HR_R8);
                                 if (!dyn_emit_write32(&eb, colds, &ncold, ins_va, next_va, idx, aligned)) goto fail_emit;
                             } else {
@@ -9322,7 +9326,7 @@ retry_emit:
                         int32_t xoff_reg = (int32_t)(offsetof(AotState, xmm)  + (size_t)vreg * 16u);
                         int32_t yoff_reg = (int32_t)(offsetof(AotState, ymmh) + (size_t)vreg * 16u);
                         if (vop == 0x6Eu) {
-                            vc_evict_reg(&eb, &vc, (int)vreg); vc_pre = vc_snapshot(&vc);
+                            vc_evict_reg(&eb, &vc, (int)vreg); UPDATE_VC_PRE();
                             int bw = vW ? 8 : 4;
                             if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read(&eb, colds, &ncold, bw, ins_va, idx)) goto fail_emit; }
                             else em_get_gr(&eb, HR_RAX, (int)vrm, bw, 0);
@@ -9333,7 +9337,7 @@ retry_emit:
                             em_st64(&eb, HR_RBP, yoff_reg + 8, HR_RCX);
                             dyn_emit_mark_ymm_dirty(&eb);
                         } else if (vop == 0x7Eu && pp == 1u) {
-                            vc_flush_reg(&eb, &vc, (int)vreg); vc_pre = vc_snapshot(&vc);
+                            vc_flush_reg(&eb, &vc, (int)vreg); UPDATE_VC_PRE();
                             int bw = vW ? 8 : 4;
                             if (is_vmem) {
                                 dyn_emit_ea(&eb, di, HR_R8);
@@ -9345,7 +9349,7 @@ retry_emit:
                             }
                         } else if (vop == 0x7Eu && pp == 2u) {
                             if (!is_vmem) vc_flush_reg(&eb, &vc, (int)vrm);
-                            vc_evict_reg(&eb, &vc, (int)vreg); vc_pre = vc_snapshot(&vc);
+                            vc_evict_reg(&eb, &vc, (int)vreg); UPDATE_VC_PRE();
                             if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read(&eb, colds, &ncold, 8, ins_va, idx)) goto fail_emit; }
                             else em_ld64(&eb, HR_RAX, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
                             em_st64(&eb, HR_RBP, xoff_reg, HR_RAX);
@@ -9357,7 +9361,7 @@ retry_emit:
                         } else { /* 0xD6 pp=1 */
                             vc_flush_reg(&eb, &vc, (int)vreg);
                             if (!is_vmem) vc_evict_reg(&eb, &vc, (int)vrm);
-                            vc_pre = vc_snapshot(&vc);
+                            UPDATE_VC_PRE();
                             if (is_vmem) {
                                 dyn_emit_ea(&eb, di, HR_R8);
                                 em_ld64(&eb, HR_R9, HR_RBP, xoff_reg);
@@ -9412,10 +9416,10 @@ retry_emit:
                             if (!is_vmem) vc_flush_reg(&eb, &vc, (int)vrm);
                             vc_flush_reg(&eb, &vc, (int)vvvv);
                             vc_evict_reg(&eb, &vc, (int)vreg);
-                            vc_pre = vc_snapshot(&vc);
+                            UPDATE_VC_PRE();
                         } else {
                             vc_flush_reg(&eb, &vc, (int)vreg);
-                            vc_pre = vc_snapshot(&vc);
+                            UPDATE_VC_PRE();
                         }
                         if (vop == 0x12u) {
                             if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read(&eb, colds, &ncold, 8, ins_va, idx)) goto fail_emit; }
@@ -9685,7 +9689,7 @@ retry_emit:
                     }
                     if (map == 2u && pp == 1u && vop >= 0x90u && vop <= 0x93u) {
                         /* VGATHER*: checked per-lane soft-MMU via C helper */
-                        vc_flush_all(&eb, &vc); vc.mxcsr_ok = 0u; vc_pre = vc_snapshot(&vc);
+                        vc_flush_all(&eb, &vc); vc.mxcsr_ok = 0u; UPDATE_VC_PRE();
                         dyn_emit_ea(&eb, di, HR_R9);
                         em_mov64_rr(&eb, HR_RCX, HR_RBP);
                         em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
@@ -9785,7 +9789,7 @@ retry_emit:
                                        : (vc_copy_to_scratch_ymm(&eb, &vc, (int)vreg, 1), 1);
                                 em_vex_rr(&eb, 3u, 1u, 1u, 0u, 0x1Du, hs, 0, 0);
                                 eb_u8(&eb, (uint8_t)vim8);
-                                vc_pre = vc_snapshot(&vc);
+                                UPDATE_VC_PRE();
                                 dyn_emit_ea(&eb, di, HR_R8);
                                 if (!dyn_emit_vwrite16(&eb, colds, &ncold, ins_va, next_va, idx, 0, 0)) goto fail_emit;
                             } else {
@@ -9800,7 +9804,7 @@ retry_emit:
                                                              : (vc_copy_to_scratch_xmm(&eb, &vc, (int)vreg, 1, 1), 1);
                                 em_vex_rr(&eb, 3u, 1u, 0u, 0u, 0x1Du, hs, 0, 0);
                                 eb_u8(&eb, (uint8_t)vim8);
-                                vc_pre = vc_snapshot(&vc);
+                                UPDATE_VC_PRE();
                                 dyn_emit_ea(&eb, di, HR_R8);
                                 eb_u8(&eb, 0xC4); eb_u8(&eb, 0xC1); eb_u8(&eb, 0xF9); eb_u8(&eb, 0x7E); eb_u8(&eb, 0xC1); /* vmovq r9, xmm0 */
                                 if (!dyn_emit_write(&eb, colds, &ncold, 8, ins_va, next_va, idx, 0, next_va)) goto fail_emit;
@@ -9999,7 +10003,7 @@ retry_emit:
                                    : (vc_copy_to_scratch_ymm(&eb, &vc, (int)vreg, 1), 1);
                             em_vex_rr(&eb, 3u, 1u, 1u, 0u, (uint8_t)vop, hs, 0, 0);
                             eb_u8(&eb, (uint8_t)(vim8 & 1u));
-                            vc_pre = vc_snapshot(&vc);
+                            UPDATE_VC_PRE();
                             dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_vwrite16(&eb, colds, &ncold, ins_va, next_va, idx, 0, (int)vreg)) goto fail_emit;
                         } else {
@@ -10152,7 +10156,7 @@ retry_emit:
                         }
                         break;
                     }
-                    vc_flush_all(&eb, &vc); vc.mxcsr_ok = 0u; vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); vc.mxcsr_ok = 0u; UPDATE_VC_PRE();
                     if (di->flags & DF_MEM) dyn_emit_ea(&eb, di, HR_R9);
                     else em_mov_ri32(&eb, HR_R9, 0u);
                     em_flush_pinned(&eb);
@@ -10173,7 +10177,7 @@ retry_emit:
 
                 /* ---------- Control Flow ---------- */
                 case DOP_JMP: {
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     int64_t rel_off = (int64_t)di->end + di->imm;
                     int tbb = (rel_off >= 0 && rel_off < 4096) ? FIND_BB((uint16_t)rel_off) : -1;
                     if (tbb >= 0) {
@@ -10198,8 +10202,8 @@ retry_emit:
                 }
                 case DOP_JRCXZ:
                 case DOP_JCC: {
-                    if (vec_loop_active) { vc_flush_nonpinned(&eb, &vc); vc_pre = vc_snapshot(&vc); }
-                    else                 { vc_flush_all(&eb, &vc);       vc_pre = vc_snapshot(&vc); }
+                    if (vec_loop_active) { vc_flush_nonpinned(&eb, &vc); UPDATE_VC_PRE(); }
+                    else                 { vc_flush_all(&eb, &vc);       UPDATE_VC_PRE(); }
                     int64_t rel_off = (int64_t)di->end + di->imm;
                     int tbb = (rel_off >= 0 && rel_off < 4096) ? FIND_BB((uint16_t)rel_off) : -1;
                     int fbb = (di->end < 4096u) ? FIND_BB(di->end) : -1;
@@ -10370,7 +10374,7 @@ retry_emit:
                     if (vec_loop_active) {
                         STAMP_VC_COLDS();
                         vc_flush_all(&eb, &vc);
-                        vc_pre = vc_snapshot(&vc);
+                        UPDATE_VC_PRE();
                         ncold_before = ncold;
                     }
                     if (fbb >= 0) {
@@ -10392,7 +10396,7 @@ retry_emit:
                     break;
                 }
                 case DOP_CALL_REL: {
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     int64_t rel_off = (int64_t)di->end + di->imm;
                     em_load_cur_va(&eb, HR_R9, (int64_t)di->end);
                     em_lea64(&eb, HR_R8, HR_R13, -8);
@@ -10437,7 +10441,7 @@ retry_emit:
                     break;
                 }
                 case DOP_CALL_IND: {
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     if (di->flags & DF_MEM) {
                         dyn_emit_ea(&eb, di, HR_R8);
                         if (!dyn_emit_read_to(&eb, colds, &ncold, 8, ins_va, idx, HR_R8)) goto fail_emit;
@@ -10470,7 +10474,7 @@ retry_emit:
                     break;
                 }
                 case DOP_JMP_IND: {
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     if (di->flags & DF_MEM) {
                         dyn_emit_ea(&eb, di, HR_R8);
                         if (!dyn_emit_read_to(&eb, colds, &ncold, 8, ins_va, idx, HR_R8)) goto fail_emit;
@@ -10481,7 +10485,7 @@ retry_emit:
                     break;
                 }
                 case DOP_RET: {
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     if (ncold + 3 >= DYN_MAX_COLD) goto fail_emit;
                     em_mov64_rr(&eb, HR_R8, HR_R13);
                     if (!dyn_emit_stk_read8_to(&eb, colds, &ncold, ins_va, idx, HR_R8)) goto fail_emit;
@@ -10509,7 +10513,7 @@ retry_emit:
                     break;
                 }
                 case DOP_SYSCALL:
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     em_load_cur_va(&eb, HR_R11, (int64_t)di->end); /* guest RCX (pinned R11) = cur_page_va + di->end */
                     em_ld32(&eb, HR_RAX, HR_RBP, AOT_OFF_ST_RFLAGS);
                     em_st64(&eb, HR_RBP, 11 * 8, HR_RAX);          /* guest R11 = rflags */
@@ -10519,7 +10523,7 @@ retry_emit:
                     em_jmp_slab0(&eb, ds->exit_stub);
                     break;
                 default:
-                    vc_flush_all(&eb, &vc); vc_pre = vc_snapshot(&vc);
+                    vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
                     dyn_emit_exit_rel(&eb, dv, (int64_t)ins_va, idx, AOT_EXIT_FALLBACK);
                     break;
             }
@@ -10549,6 +10553,7 @@ retry_emit:
         }
     }
     #undef STAMP_VC_COLDS
+    #undef UPDATE_VC_PRE
 
 #ifdef CHRIX_AOT_PROFILE
     g_ph_main_end = eb.pos;

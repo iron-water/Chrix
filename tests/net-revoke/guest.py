@@ -45,6 +45,8 @@ def build(out, bundle):
     publish('native/g3/managed/Chrix.Worker.csproj', normal, 'worker')
     for n in ('chrix-kernel.dll', 'chrix-device-shim.dll', 'self-contained-v1'):
         shutil.copyfile(bundle/'worker'/n, normal/n)
+    if (bundle/'x64').is_dir():
+        shutil.copytree(bundle/'x64', out/'x64')
     shutil.copytree(normal, slow)
     publish('tests/net-revoke/NetGrant.csproj', slow, 'fixture', False)
     shutil.copyfile(bundle/'worker/chrix-net.exe', normal/'chrix-net.exe')
@@ -84,7 +86,7 @@ class Guest:
         if self.worker is None: return
         t=time.monotonic();need(self.worker.poll() is None,'guest exited before ordinary stop')
         self.ok('stop');rc=self.worker.wait(20);self.worker=None
-        elapsed=time.monotonic()-t;raw=self.boot.read_bytes();broker=re.search(rb'^\[broker\] appContainer=true capabilities=0 jobLimit=1 calls=\d+ denied=(\d+) exit=0\s*$',raw,re.M)
+        elapsed=time.monotonic()-t;raw=self.boot.read_bytes();broker=re.search(rb'^\[broker\] appContainer=true capabilities=0\b[^\n]*\bjobLimit=1\b[^\n]*\bcalls=\d+\b[^\n]*\bdenied=(\d+)\b[^\n]*\bexit=0\b[^\n]*$',raw,re.M)
         device=json.loads(re.search(rb'^\[devices\] (.*)$',raw,re.M)[1]);net,=[d for d in device['devices'] if d['Id']==1]
         need(rc==0 and broker and device['rc']==0 and net['Rejects']==0,'missing clean broker/worker/device exit')
         self.stats.update(stopSeconds=round(elapsed,3), brokerExit=0, workerExit=rc, denied=int(broker[1]),

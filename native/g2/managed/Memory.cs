@@ -440,7 +440,7 @@ internal sealed class Mmu
         }
         return TryWrite32Slow(va,v);
     }
-    [MethodImpl(MethodImplOptions.NoInlining)]internal int SetMisaligned(ulong va,Access access){Misaligned=true;Faulted=true;FaultVa=va;FaultAccess=access;return 2;}
+    [MethodImpl(MethodImplOptions.NoInlining)]internal int SetMisaligned(ulong va,Access access){Misaligned=true;Faulted=true;FaultVa=va;FaultAccess=access;if(TrackStats){FaultCount++;LastFaultTick=System.Diagnostics.Stopwatch.GetTimestamp();}return 2;}
 
     // Throwing API kept for ARM64 G2 and x64 One() slow interpreter
     [MethodImpl(MethodImplOptions.NoInlining)]uint ThrowWalk(ulong va,Access access){
