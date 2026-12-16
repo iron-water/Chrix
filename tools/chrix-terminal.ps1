@@ -53,6 +53,7 @@ param(
     [switch]$Offline,
     [switch]$Systemd,
     [switch]$KeepAlive,
+    [switch]$NoMagpieSync,
     [switch]$AdminOptIn,
     [switch]$NoPauseOnError,
     [switch]$PrintPlan,
@@ -236,6 +237,100 @@ function Get-RedactedUrlForDisplay {
         return $b.Uri.AbsoluteUri.TrimEnd("/")
     }
     return $Url
+}
+
+function ConvertTo-GuestMagpieBaseUrl {
+    param([string]$RawUrl)
+    $s = if ($null -eq $RawUrl) { "" } else { $RawUrl.Trim() }
+    if (-not $s) { return "" }
+    [System.Uri]$uri = $null
+    if (-not [System.Uri]::TryCreate($s, [System.UriKind]::Absolute, [ref]$uri)) { return "" }
+    $scheme = $uri.Scheme.ToLowerInvariant()
+    if ($scheme -notin @("http", "https")) { return "" }
+    if (-not [string]::IsNullOrEmpty($uri.UserInfo)) { return "" }
+    $builder = [System.UriBuilder]::new($uri)
+    $hostLower = $uri.Host.Trim('[', ']').ToLowerInvariant()
+    if ($hostLower -in @("127.0.0.1", "localhost", "::1")) {
+        $builder.Host = "host.chrix.internal"
+    }
+    $resolved = $builder.Uri.AbsoluteUri
+    if ($uri.AbsolutePath -eq "/" -and -not $s.EndsWith("/")) {
+        $resolved = $resolved.TrimEnd("/")
+    }
+    return $resolved.TrimEnd("/")
+}
+
+function Resolve-HostMagpieSync {
+    param([bool]$IsOffline, [bool]$SkipSync)
+    if ($IsOffline -or $SkipSync -or [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        return [pscustomobject]@{ Enabled = $false; Source = ""; Connected = $false; BaseUrl = ""; PayloadJson = $null }
+    }
+    $fufuDir = Join-Path $env:LOCALAPPDATA "FuFuCode"
+    $candidates = @(
+        @{ Path = (Join-Path $fufuDir "chrix-magpie-sync.json"); Kind = "projection" },
+        @{ Path = (Join-Path $fufuDir "settings.json"); Kind = "settings" }
+    )
+    foreach ($cand in $candidates) {
+        if (-not (Test-Path -LiteralPath $cand.Path -PathType Leaf)) { continue }
+        try {
+            $doc = Get-Content -LiteralPath $cand.Path -Raw -Encoding UTF8 | ConvertFrom-Json -Depth 16
+        } catch {
+            continue
+        }
+        if ($null -eq $doc) { continue }
+        if ($cand.Kind -eq "projection" -and $doc.PSObject.Properties.Match("connected").Count -gt 0 -and -not [bool]$doc.connected) {
+            $discJson = ([ordered]@{ version = 1; connected = $false }) | ConvertTo-Json -Depth 4 -Compress
+            return [pscustomobject]@{ Enabled = $true; Source = $cand.Path; Connected = $false; BaseUrl = ""; PayloadJson = $discJson }
+        }
+        $ep = if ($doc.PSObject.Properties.Match("endpoint").Count -gt 0) { $doc.endpoint } else { $null }
+        if ($null -eq $ep) { continue }
+        $prov = if ($ep.PSObject.Properties.Match("providerName").Count -gt 0) { [string]$ep.providerName } else { "" }
+        if (-not $prov.Trim().Equals("Magpie", [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        $rawBase = if ($ep.PSObject.Properties.Match("baseUrl").Count -gt 0) { [string]$ep.baseUrl } else { "" }
+        $guestBase = ConvertTo-GuestMagpieBaseUrl -RawUrl $rawBase
+        if (-not $guestBase) { continue }
+
+        $models = New-Object System.Collections.Generic.List[string]
+        $seen = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::Ordinal)
+        if ($ep.PSObject.Properties.Match("models").Count -gt 0 -and $ep.models) {
+            foreach ($m in @($ep.models)) {
+                $ms = if ($null -eq $m) { "" } else { ([string]$m).Trim() }
+                if ($ms -and $seen.Add($ms)) { $models.Add($ms) }
+            }
+        }
+        $api = if ($ep.PSObject.Properties.Match("api").Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$ep.api)) {
+            ([string]$ep.api).Trim()
+        } else {
+            "openai-completions"
+        }
+        $envVar = if ($ep.PSObject.Properties.Match("apiKeyEnvironmentVariable").Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$ep.apiKeyEnvironmentVariable)) {
+            ([string]$ep.apiKeyEnvironmentVariable).Trim()
+        } else {
+            "MAGPIE_API_KEY"
+        }
+        $payload = [ordered]@{
+            version   = 1
+            connected = $true
+            endpoint  = [ordered]@{
+                providerName              = "Magpie"
+                baseUrl                   = $guestBase
+                apiKeyEnvironmentVariable = $envVar
+                models                    = @($models)
+                api                       = $api
+            }
+        }
+        if ($doc.PSObject.Properties.Match("thinkingLevel").Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$doc.thinkingLevel)) {
+            $payload.thinkingLevel = ([string]$doc.thinkingLevel).Trim()
+        }
+        return [pscustomobject]@{
+            Enabled     = $true
+            Source      = $cand.Path
+            Connected   = $true
+            BaseUrl     = $guestBase
+            PayloadJson = ($payload | ConvertTo-Json -Depth 6 -Compress)
+        }
+    }
+    return [pscustomobject]@{ Enabled = $false; Source = ""; Connected = $false; BaseUrl = ""; PayloadJson = $null }
 }
 
 function Get-HostConfiguredProxy {
@@ -501,6 +596,7 @@ if ($InstallProfile) {
     if ($Offline) { $cmdParts += "-Offline" }
     if ($Systemd) { $cmdParts += "-Systemd" }
     if ($KeepAlive) { $cmdParts += "-KeepAlive" }
+    if ($NoMagpieSync) { $cmdParts += "-NoMagpieSync" }
     if ($AdminOptIn) { $cmdParts += "-AdminOptIn" }
     $cmdLine = $cmdParts -join " "
 
@@ -684,6 +780,7 @@ $effectiveWorkdir = if ($Workdir) {
 # Build the session environment map (explicit allowlist + proxy + non-secret terminal/workspace metadata).
 # Linux env var names are case-sensitive (e.g. HTTP_PROXY and http_proxy are distinct).
 $sessionEnv = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+$sessionEnv["CHRIX_GUEST"] = "1"
 if (-not [string]::IsNullOrWhiteSpace($env:WT_SESSION)) {
     $sessionEnv["WT_SESSION"] = $env:WT_SESSION
     $sessionEnv["TERM_PROGRAM"] = if (-not [string]::IsNullOrWhiteSpace($env:TERM_PROGRAM)) { $env:TERM_PROGRAM } else { "Windows_Terminal" }
@@ -714,6 +811,8 @@ foreach ($kv in $explicitEnvMap.GetEnumerator()) {
     $sessionEnv[$kv.Key] = $kv.Value
 }
 
+$magpieSync = Resolve-HostMagpieSync -IsOffline $effectiveOffline -SkipSync ([bool]$NoMagpieSync -or $sessionEnv.Contains("FUFUCODE_DATA_ROOT"))
+
 if ($PrintPlan) {
     [pscustomobject]@{
         envName          = $EnvName
@@ -737,6 +836,12 @@ if ($PrintPlan) {
         forwards         = @($effectiveForwards)
         proxy            = (Get-RedactedUrlForDisplay -Url $proxySpec.GuestProxy)
         noProxy          = $proxySpec.NoProxy
+        magpieSync       = [pscustomobject]@{
+            enabled   = $magpieSync.Enabled
+            connected = $magpieSync.Connected
+            baseUrl   = $magpieSync.BaseUrl
+            source    = $magpieSync.Source
+        }
         workdir          = $effectiveWorkdir
         command          = $Command
         sessionEnvKeys   = @($sessionEnv.Keys)
@@ -917,6 +1022,85 @@ if ($LASTEXITCODE -eq 0) {
         }
     } finally {
         if (Test-Path -LiteralPath $tmpLocal) { Remove-Item -LiteralPath $tmpLocal -Force -ErrorAction SilentlyContinue }
+    }
+
+    if ($magpieSync.Enabled -and $magpieSync.PayloadJson) {
+        $tmpMagpie = Join-Path ([System.IO.Path]::GetTempPath()) "chrix-magpie-$sessionScriptId.json"
+        $stagedMagpie = "/run/chrix-session/magpie-$sessionScriptId.json"
+        try {
+            $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+            [System.IO.File]::WriteAllText($tmpMagpie, $magpieSync.PayloadJson + "`n", $utf8NoBom)
+            & $chrixExe put $EnvName $tmpMagpie $stagedMagpie *> $null
+            if ($LASTEXITCODE -eq 0) {
+                $mergePy = @'
+import json, os, pwd
+src = "__SRC__"
+dst = "/home/mio/.local/share/FuFuCode/settings.json"
+try:
+    with open(src, "r", encoding="utf-8") as f:
+        sync = json.load(f)
+    data = {}
+    if os.path.isfile(dst):
+        try:
+            with open(dst, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+    cur_ep = data.get("endpoint") if isinstance(data.get("endpoint"), dict) else None
+    cur_prov = str(cur_ep.get("providerName", "")).strip().lower() if cur_ep else ""
+    is_magpie_or_empty = (cur_ep is None) or (cur_prov == "magpie")
+    if sync.get("connected"):
+        if is_magpie_or_empty:
+            data.setdefault("version", 1)
+            new_ep = dict(sync.get("endpoint") or {})
+            if cur_ep and cur_prov == "magpie" and isinstance(cur_ep.get("modelId"), str) and cur_ep["modelId"].strip():
+                new_ep["modelId"] = cur_ep["modelId"]
+            data["endpoint"] = new_ep
+            if isinstance(sync.get("thinkingLevel"), str) and sync["thinkingLevel"].strip():
+                data["thinkingLevel"] = sync["thinkingLevel"].strip()
+            pw = pwd.getpwnam("mio")
+            cur_dir = "/home/mio"
+            for seg, mode in ((".local", 0o755), ("share", 0o755), ("FuFuCode", 0o700)):
+                cur_dir = os.path.join(cur_dir, seg)
+                if not os.path.isdir(cur_dir):
+                    os.makedirs(cur_dir, mode=mode, exist_ok=True)
+                    os.chown(cur_dir, pw.pw_uid, pw.pw_gid)
+                    os.chmod(cur_dir, mode)
+                elif os.stat(cur_dir).st_uid == 0:
+                    os.chown(cur_dir, pw.pw_uid, pw.pw_gid)
+            tmp = dst + ".magpie.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+            os.chmod(tmp, 0o600)
+            os.chown(tmp, pw.pw_uid, pw.pw_gid)
+            os.replace(tmp, dst)
+    else:
+        if cur_ep and cur_prov == "magpie":
+            data.pop("endpoint", None)
+            tmp = dst + ".magpie.tmp"
+            pw = pwd.getpwnam("mio")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+            os.chmod(tmp, 0o600)
+            os.chown(tmp, pw.pw_uid, pw.pw_gid)
+            os.replace(tmp, dst)
+finally:
+    try:
+        os.unlink(src)
+    except OSError:
+        pass
+'@.Replace("__SRC__", $stagedMagpie)
+                $mergeB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($mergePy))
+                $mergeExec = "if command -v python3 >/dev/null 2>&1 && id -u mio >/dev/null 2>&1; then python3 -c 'import base64; exec(base64.b64decode(`"$mergeB64`").decode())'; else rm -f $stagedMagpie; fi"
+                & $chrixExe exec $EnvName $mergeExec --timeout 10 *> $null
+            }
+        } finally {
+            if (Test-Path -LiteralPath $tmpMagpie) { Remove-Item -LiteralPath $tmpMagpie -Force -ErrorAction SilentlyContinue }
+        }
     }
 }
 

@@ -414,10 +414,24 @@ def test_security_guards_and_plan(rt: Path, assets: Path, work_dir: Path) -> dic
     results = {}
     ws = work_dir / 'ws-plan'
     ws.mkdir(parents=True, exist_ok=True)
+    fake_localappdata = work_dir / 'localappdata-plan'
+    (fake_localappdata / 'FuFuCode').mkdir(parents=True, exist_ok=True)
+    (fake_localappdata / 'FuFuCode' / 'chrix-magpie-sync.json').write_text(json.dumps({
+        'schemaVersion': 1,
+        'endpoint': {
+            'providerName': 'Magpie',
+            'baseUrl': 'http://127.0.0.1:3425/v1',
+            'apiKeyEnvironmentVariable': 'MAGPIE_API_KEY',
+            'models': ['magpie/test-a', 'magpie/test-b'],
+            'api': 'openai-completions',
+        },
+        'thinkingLevel': 'high',
+    }), encoding='utf-8')
     base_env = {
         'CHRIX_HOME': str(work_dir / 'home-plan'),
         'CHRIX_RUNTIME': str(rt / 'worker'),
         'CHRIX_ASSETS': str(assets),
+        'LOCALAPPDATA': str(fake_localappdata),
         'F04_PASS_TOKEN': 'tok-allow-123',
         'F04_UNLISTED_HOST': 'should-never-leak',
         'WT_SESSION': 'wt-plan-session-uuid',
@@ -478,8 +492,15 @@ def test_security_guards_and_plan(rt: Path, assets: Path, work_dir: Path) -> dic
     assert plan['proxy'] == 'http://host.chrix.internal:2081', plan
     assert 'host.chrix.internal' in plan['noProxy'], plan
     keys = set(plan['sessionEnvKeys'])
-    assert {'WT_SESSION', 'TERM_PROGRAM', 'CHRIX_WORKSPACE', 'CHRIX_SHARE_MODE', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'F04_PASS_TOKEN', 'FUI_GRAPHICS', 'FUI_THEME'}.issubset(keys), keys
+    assert {'WT_SESSION', 'TERM_PROGRAM', 'CHRIX_GUEST', 'CHRIX_WORKSPACE', 'CHRIX_SHARE_MODE', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'F04_PASS_TOKEN', 'FUI_GRAPHICS', 'FUI_THEME'}.issubset(keys), keys
     assert 'F04_UNLISTED_HOST' not in keys, f'unlisted host var leaked: {keys}'
+    assert plan['magpieSync']['enabled'] is True and plan['magpieSync']['connected'] is True, plan['magpieSync']
+    assert plan['magpieSync']['baseUrl'] == 'http://host.chrix.internal:3425/v1', plan['magpieSync']
+    assert plan['magpieSync']['source'].endswith('chrix-magpie-sync.json'), plan['magpieSync']
+    rp_nomagpie = run_pwsh(['-EnvName', 'plan-env', '-Runtime', str(rt), '-Assets', str(assets), '-NoMagpieSync', '-PrintPlan'], base_env)
+    assert rp_nomagpie.returncode == 0, rp_nomagpie.stderr
+    plan_nomagpie = json.loads(rp_nomagpie.stdout)
+    assert plan_nomagpie['magpieSync']['enabled'] is False, plan_nomagpie['magpieSync']
     results['print_plan'] = plan
 
     # 5. -InstallProfile preserves existing settings.json + rejects secret -Env
@@ -578,12 +599,13 @@ def test_conpty_thin_launch(rt: Path, assets: Path, work_dir: Path) -> dict:
     fwd_guest_port = 18765
 
     guest_probe = r"""
-import os, socket, sys, urllib.request
+import json, os, socket, stat, sys, urllib.request
 
 checks = {}
 checks['user'] = os.environ.get('USER', '')
 checks['host'] = socket.gethostname()
 checks['cwd'] = os.getcwd()
+checks['chrix_guest'] = os.environ.get('CHRIX_GUEST', '')
 checks['ws_env'] = os.environ.get('CHRIX_WORKSPACE', '')
 checks['share_mode'] = os.environ.get('CHRIX_SHARE_MODE', '')
 checks['wt_session'] = os.environ.get('WT_SESSION', '')
@@ -596,6 +618,21 @@ checks['fui_graphics'] = os.environ.get('FUI_GRAPHICS', '')
 checks['http_proxy'] = os.environ.get('HTTP_PROXY', '')
 checks['no_proxy'] = os.environ.get('NO_PROXY', '')
 checks['next_sh_unlinked'] = (not os.path.exists('/run/chrix-session/next.sh'))
+
+# 0. Verify Magpie sync merged into guest ~/.local/share/FuFuCode/settings.json (0600) and cleaned up temp staging
+fufu_settings_path = os.path.expanduser('~/.local/share/FuFuCode/settings.json')
+st_fufu = os.stat(fufu_settings_path)
+fufu_cfg = json.loads(open(fufu_settings_path, 'r', encoding='utf-8').read())
+checks['magpie_mode_0600'] = (stat.S_IMODE(st_fufu.st_mode) == 0o600)
+checks['magpie_provider'] = (fufu_cfg.get('endpoint') or {}).get('providerName', '')
+checks['magpie_base_url'] = (fufu_cfg.get('endpoint') or {}).get('baseUrl', '')
+checks['magpie_models'] = (fufu_cfg.get('endpoint') or {}).get('models', [])
+checks['magpie_thinking'] = fufu_cfg.get('thinkingLevel', '')
+checks['magpie_stage_cleaned'] = (not any(n.startswith('magpie-') for n in os.listdir('/run/chrix-session')))
+# Simulate user picking a model inside guest FUI; next launch re-sync must preserve it!
+fufu_cfg['selectedModel'] = 'guest-picked-model'
+fufu_cfg['endpoint']['modelId'] = 'guest-picked-model'
+open(fufu_settings_path, 'w', encoding='utf-8').write(json.dumps(fufu_cfg, indent=2) + '\n')
 
 # 1. Workspace 9P read/write check
 seed = open(os.path.join(checks['ws_env'], 'host-seed.txt'), 'r', encoding='utf-8').read().strip()
@@ -647,8 +684,22 @@ print('F04_JSON_BEGIN:' + json.dumps(checks) + ':F04_JSON_END', flush=True)
         f'-Proxy "http://127.0.0.1:{px_port}" '
         f'-Command "python3 probe.py" -NoPauseOnError'
     )
+    fake_localappdata = work_dir / 'localappdata-smoke'
+    (fake_localappdata / 'FuFuCode').mkdir(parents=True, exist_ok=True)
+    (fake_localappdata / 'FuFuCode' / 'chrix-magpie-sync.json').write_text(json.dumps({
+        'schemaVersion': 1,
+        'endpoint': {
+            'providerName': 'Magpie',
+            'baseUrl': f'http://127.0.0.1:{gw_port}/v1',
+            'apiKeyEnvironmentVariable': 'MAGPIE_API_KEY',
+            'models': ['f04-mock-model', 'f04-extra-model'],
+            'api': 'openai-completions',
+        },
+        'thinkingLevel': 'high',
+    }), encoding='utf-8')
     child_env = os.environ.copy()
     child_env['CHRIX_HOME'] = str(home_dir)
+    child_env['LOCALAPPDATA'] = str(fake_localappdata)
     child_env['F04_TEST_API_KEY'] = api_key
     child_env['F04_UNLISTED_SECRET'] = 'must-not-leak-into-guest'
     child_env['WT_SESSION'] = 'f04-conpty-wt-guid'
@@ -681,6 +732,11 @@ print('F04_JSON_BEGIN:' + json.dumps(checks) + ':F04_JSON_END', flush=True)
     checks = json.loads(m.group(1))
 
     assert checks['user'] == 'mio' and checks['host'] == 'NaiLoong', checks
+    assert checks['chrix_guest'] == '1', checks
+    assert checks['magpie_mode_0600'] is True and checks['magpie_provider'] == 'Magpie', checks
+    assert checks['magpie_base_url'] == f'http://host.chrix.internal:{gw_port}/v1', checks
+    assert checks['magpie_models'] == ['f04-mock-model', 'f04-extra-model'] and checks['magpie_thinking'] == 'high', checks
+    assert checks['magpie_stage_cleaned'] is True, checks
     assert checks['cwd'] == checks['ws_env'] and checks['ws_env'].startswith('/mnt/'), checks
     assert checks['share_mode'] == 'rw', checks
     assert checks['wt_session'] == 'f04-conpty-wt-guid' and checks['term_program'] == 'Windows_Terminal', checks
@@ -714,13 +770,16 @@ print('F04_JSON_BEGIN:' + json.dumps(checks) + ':F04_JSON_END', flush=True)
     st = next((e['state'] for e in envs if e['Name'] == 'f04-smoke'), None)
     assert st == 'stopped', f'expected stopped after exit, got {st}'
 
-    # Re-launch the SAME stopped environment with `-ShareRo` to verify stopped-env `configure` rebind
-    # and strict read-only enforcement for interactive `mio`.
+    # Re-launch the SAME stopped environment with `-ShareRo` to verify stopped-env `configure` rebind,
+    # strict read-only enforcement for interactive `mio`, and preservation of guest model selection across Magpie re-sync.
     ro_cmd = (
         f'"{pwsh}" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "{SCRIPT}" '
         f'-EnvName f04-smoke -Runtime "{rt}" -Assets "{assets}" '
-        f'-ShareRo "{ws_dir}" -Command "python3 -c \\"import os; '
+        f'-ShareRo "{ws_dir}" -Command "python3 -c \\"import json, os; '
         f'assert os.environ.get(\'CHRIX_SHARE_MODE\')==\'ro\'; '
+        f'cfg=json.load(open(os.path.expanduser(\'~/.local/share/FuFuCode/settings.json\'))); '
+        f'assert cfg.get(\'selectedModel\')==\'guest-picked-model\'; '
+        f'assert cfg[\'endpoint\'].get(\'modelId\')==\'guest-picked-model\'; '
         f'open(\'/mnt/c/host-seed.txt\').read(); '
         f'ok=False; '
         f'exec(\'try:\\n open(\\\\\\"/mnt/c/ro-denied.txt\\\\\\", \\\\\\"w\\\\\\")\\nexcept OSError:\\n ok=True\'); '
