@@ -1009,6 +1009,18 @@ fi
 CHRIX_EOF
 fi
 '@
+if (-not $effectiveOffline) {
+    $prepCmd += "`n" + @'
+if [ -L /etc/resolv.conf ] && [ ! -e /etc/resolv.conf ] || [ ! -s /etc/resolv.conf ] || ! grep -qE '^[[:space:]]*nameserver[[:space:]]+' /etc/resolv.conf 2>/dev/null; then
+  rm -f /etc/resolv.conf
+  printf '# Chrix resolver\nnameserver 192.168.127.1\n' > /etc/resolv.conf
+  chmod 0644 /etc/resolv.conf
+fi
+if ! grep -qE '(^|[[:space:]])host\.chrix\.internal([[:space:]]|$)' /etc/hosts 2>/dev/null; then
+  printf '192.168.127.254 host.chrix.internal\n' >> /etc/hosts
+fi
+'@
+}
 & $chrixExe exec $EnvName $prepCmd --timeout 10 *> $null
 if ($LASTEXITCODE -eq 0) {
     $tmpLocal = Join-Path ([System.IO.Path]::GetTempPath()) "chrix-sess-$sessionScriptId.sh"
