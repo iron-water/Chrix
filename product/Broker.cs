@@ -43,7 +43,8 @@ internal sealed record BootPlan(
     string? SharedAotName = null,
     bool GcLargePages = false,
     bool WinTun = false,
-    bool UnsafeDiskCache = false);
+    bool UnsafeDiskCache = false,
+    bool AllowNonLoopbackForward = false);
 
 internal static class Broker
 {
@@ -311,7 +312,7 @@ internal static class Broker
                 {
                     winTunDll = AdminNetworkScope.RequireSignedWinTun(p.AdminOptIn);
                 }
-                using var adminFw = p.Network ? AdminNetworkScope.Activate(netSessionId, netExe, p.Forwards, p.AdminFirewall, p.AdminOptIn, winTunDll != null) : null;
+                using var adminFw = p.Network ? AdminNetworkScope.Activate(netSessionId, netExe, p.Forwards, p.AdminFirewall, p.AdminOptIn, winTunDll != null, p.AllowNonLoopbackForward) : null;
                 bool fastNet = p.FastNetwork || winTunDll != null || (brokerElevated && p.AdminOptIn);
                 Action? onNetRxReady = workerNetWake != null ? () => { try { workerNetWake.Set(); } catch (ObjectDisposedException) { } } : null;
                 using var net = p.Network ? new NetworkBackend(netExe, p.Forwards, fastNet, winTunDll, adminFw?.WinTunAdapterName, onNetRxReady) : null;

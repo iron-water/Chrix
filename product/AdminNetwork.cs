@@ -42,20 +42,29 @@ internal sealed class AdminNetworkScope : IDisposable
             || !ushort.TryParse(m.Groups[2].Value, out ushort hp) || hp == 0
             || !ushort.TryParse(m.Groups[3].Value, out ushort gp) || gp == 0)
             throw new ArgumentException("invalid IPv4 port mapping: " + spec);
+        Span<byte> octets = stackalloc byte[4];
+        if (!ip.TryWriteBytes(octets, out int written) || written != 4
+            || octets[0] == 0
+            || ip.Equals(IPAddress.Broadcast)
+            || (octets[0] & 0xF0) == 0xE0)
+            throw new ArgumentException("wildcard, broadcast, or multicast listen address is disallowed: " + spec);
         bool isLoopback = IPAddress.IsLoopback(ip);
         return new ForwardSpec(isUdp ? "UDP" : "TCP", ip.ToString(), hp, gp, hp < 1024, !isLoopback);
     }
 
-    internal static object Inspect(string[] forwards, bool fastMode, bool adminFirewall, bool adminOptIn, bool winTun = false)
+    internal static object Inspect(string[] forwards, bool fastMode, bool adminFirewall, bool adminOptIn, bool winTun = false, bool allowNonLoopbackForward = false)
     {
         var parsed = forwards.Select(ParseForward).ToArray();
         var caps = HostCapabilities.Probe();
+        bool hasNonLoopback = parsed.Any(f => f.IsNonLoopback);
         bool needsAdmin = adminFirewall || winTun || parsed.Any(f => f.IsPrivilegedPort);
-        bool permitted = (!needsAdmin || (caps.IsElevated && adminOptIn)) && (!winTun || caps.HasSignedWinTun);
+        bool permitted = (!needsAdmin || (caps.IsElevated && adminOptIn)) && (!winTun || caps.HasSignedWinTun) && (!hasNonLoopback || allowNonLoopbackForward);
         return new
         {
             isElevated = caps.IsElevated,
             adminOptIn,
+            allowNonLoopbackForward,
+            hasNonLoopback,
             fastMode,
             shmDualRingAvailable = true,
             adminFirewall,
@@ -80,11 +89,14 @@ internal sealed class AdminNetworkScope : IDisposable
         };
     }
 
-    internal static AdminNetworkScope? Activate(Guid sessionId, string netHelperExe, string[] forwards, bool adminFirewall, bool adminOptIn, bool enableWinTun = false)
+    internal static AdminNetworkScope? Activate(Guid sessionId, string netHelperExe, string[] forwards, bool adminFirewall, bool adminOptIn, bool enableWinTun = false, bool allowNonLoopbackForward = false)
     {
         if (forwards.Length == 0 && !enableWinTun) return null;
         var parsed = forwards.Select(ParseForward).ToArray();
         var (elevated, _) = HostCapabilities.QueryElevation();
+
+        if (parsed.Any(f => f.IsNonLoopback) && !allowNonLoopbackForward)
+            throw new UnauthorizedAccessException("binding non-loopback host interfaces requires explicit --allow-non-loopback-forward");
 
         if (parsed.Any(f => f.IsPrivilegedPort) && (!elevated || !adminOptIn))
             throw new UnauthorizedAccessException("binding privileged host ports (<1024) requires an elevated session with explicit --admin-opt-in");

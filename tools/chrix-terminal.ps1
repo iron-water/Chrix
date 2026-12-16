@@ -156,8 +156,9 @@ function Resolve-ControlledForwards {
             $ipObj.ToString() -ne $ipStr) {
             throw "Invalid IPv4 host address in -Forward '$spec'."
         }
-        if ($ipObj.Equals([System.Net.IPAddress]::Any) -or $ipObj.Equals([System.Net.IPAddress]::Broadcast)) {
-            throw "Wildcard/broadcast listen address '$ipStr' in -Forward '$spec' is disallowed. Bind an explicit IPv4 address such as 127.0.0.1."
+        $ipBytes = $ipObj.GetAddressBytes()
+        if ($ipBytes.Length -ne 4 -or $ipBytes[0] -eq 0 -or $ipObj.Equals([System.Net.IPAddress]::Broadcast) -or (($ipBytes[0] -band 0xF0) -eq 0xE0)) {
+            throw "Wildcard/broadcast/multicast listen address '$ipStr' in -Forward '$spec' is disallowed. Bind an explicit unicast IPv4 address such as 127.0.0.1."
         }
         [uint16]$hp = 0
         [uint16]$gp = 0
@@ -261,7 +262,14 @@ function Get-HostConfiguredProxy {
                 return $ps
             }
         }
-    } catch { }
+        if ($reg) {
+            if (-not [string]::IsNullOrWhiteSpace($reg.AutoConfigURL) -or [int]$reg.AutoDetect -eq 1) {
+                throw "Host proxy uses PAC/WPAD (AutoConfigURL/AutoDetect); -UseHostProxy refuses silent direct fallback. Pass an explicit -Proxy URL or resolve via tools/chrix-host-proxy.py."
+            }
+        }
+    } catch {
+        if ($_.Exception.Message -like "*refuses silent direct fallback*") { throw }
+    }
     return ""
 }
 
@@ -657,6 +665,7 @@ if ($useAdminOptIn) { $startArgsPreview += "--admin-opt-in" }
 if ($hostInfo.HasLargePagePrivilege) { $startArgsPreview += "--large-pages" }
 if ($hostInfo.HasIncreaseBasePriorityPrivilege -or $hostInfo.IsElevated) { $startArgsPreview += @("--priority", "above-normal") }
 if (-not $effectiveOffline) { $startArgsPreview += "--net-fast" }
+if ($AllowNonLoopbackForward) { $startArgsPreview += "--allow-non-loopback-forward" }
 
 $shellArgs = @("shell", $EnvName)
 if ($detachKeyResolved -ne "none") {

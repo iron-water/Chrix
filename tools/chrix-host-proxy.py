@@ -2,16 +2,32 @@
 Reads the current user's proxy configuration; never changes it, carries host credentials, runs WPAD
 discovery implicitly, or falls back to a direct connection if a configured policy cannot resolve.
 """
-import argparse,ctypes as C,ctypes.wintypes as W,ipaddress,shlex,subprocess,sys,urllib.parse
+import argparse,ctypes as C,ctypes.wintypes as W,ipaddress,shlex,subprocess,sys,threading,urllib.parse
 from pathlib import Path
 R=Path(__file__).resolve().parents[1]
 class IE(C.Structure):_fields_=[('detect',W.BOOL),('pac',C.c_void_p),('proxy',C.c_void_p),('bypass',C.c_void_p)]
 class Auto(C.Structure):_fields_=[('flags',W.DWORD),('detect',W.DWORD),('url',W.LPCWSTR),('reserved',C.c_void_p),('dwReserved',W.DWORD),('autoLogon',W.BOOL)]
-class Info(C.Structure):_fields_=[('type',W.DWORD),('proxy',C.c_void_p),('bypass',C.c_void_p)]
+class ProxyEntry(C.Structure):_fields_=[('useProxy',W.BOOL),('bypass',W.BOOL),('scheme',W.DWORD),('proxy',W.LPWSTR),('port',W.WORD)]
+class ProxyResult(C.Structure):_fields_=[('count',W.DWORD),('entries',C.POINTER(ProxyEntry))]
+class AsyncResult(C.Structure):_fields_=[('result',C.c_size_t),('error',W.DWORD)]
+STATUS_CB=C.WINFUNCTYPE(None,W.HANDLE,C.c_void_p,W.DWORD,C.c_void_p,W.DWORD)
+WINHTTP_FLAG_ASYNC=0x10000000
+CB_COMPLETE=0x01000000
+CB_ERROR=0x00200000
 def lib():
     h=C.WinDLL('winhttp',use_last_error=True);k=C.WinDLL('kernel32',use_last_error=True)
     def define(module,name,args,ret):f=getattr(module,name);f.argtypes=args;f.restype=ret
-    define(h,'WinHttpGetIEProxyConfigForCurrentUser',[C.POINTER(IE)],W.BOOL);define(h,'WinHttpOpen',[W.LPCWSTR,W.DWORD,W.LPCWSTR,W.LPCWSTR,W.DWORD],W.HANDLE);define(h,'WinHttpGetProxyForUrl',[W.HANDLE,W.LPCWSTR,C.POINTER(Auto),C.POINTER(Info)],W.BOOL);define(h,'WinHttpCloseHandle',[W.HANDLE],W.BOOL);define(h,'WinHttpSetTimeouts',[W.HANDLE,C.c_int,C.c_int,C.c_int,C.c_int],W.BOOL);define(k,'GlobalFree',[C.c_void_p],C.c_void_p);return h,k
+    define(h,'WinHttpGetIEProxyConfigForCurrentUser',[C.POINTER(IE)],W.BOOL)
+    define(h,'WinHttpOpen',[W.LPCWSTR,W.DWORD,W.LPCWSTR,W.LPCWSTR,W.DWORD],W.HANDLE)
+    define(h,'WinHttpCreateProxyResolver',[W.HANDLE,C.POINTER(W.HANDLE)],W.DWORD)
+    define(h,'WinHttpGetProxyForUrlEx',[W.HANDLE,W.LPCWSTR,C.POINTER(Auto),C.c_void_p],W.DWORD)
+    define(h,'WinHttpGetProxyResult',[W.HANDLE,C.POINTER(ProxyResult)],W.DWORD)
+    define(h,'WinHttpFreeProxyResult',[C.POINTER(ProxyResult)],None)
+    define(h,'WinHttpSetStatusCallback',[W.HANDLE,C.c_void_p,W.DWORD,C.c_void_p],C.c_void_p)
+    define(h,'WinHttpCloseHandle',[W.HANDLE],W.BOOL)
+    define(h,'WinHttpSetTimeouts',[W.HANDLE,C.c_int,C.c_int,C.c_int,C.c_int],W.BOOL)
+    define(k,'GlobalFree',[C.c_void_p],C.c_void_p)
+    return h,k
 def consume(k,p):
     if not p:return ''
     try:return C.wstring_at(p)
@@ -20,14 +36,7 @@ def url(s):
     u=urllib.parse.urlsplit(s)
     if len(s)>2048 or u.scheme not in ('http','https') or not u.hostname or u.port==0 or u.username is not None or u.password is not None or any(ord(c)<33 or ord(c)==127 or c=='\\' for c in s):raise ValueError('require a credential-free HTTP(S) URL')
     return u
-def endpoint(spec,scheme):
-    chosen=None;default=None
-    for item in spec.split(';'):
-        if '=' in item:
-            proto,addr=item.strip().split('=',1)
-            if proto.lower()==scheme:chosen=addr;break
-        else:default=default or item.strip()
-    addr=chosen or default
+def normalize_endpoint(addr):
     if not addr or any(c.isspace() for c in addr):raise ValueError('unsupported proxy list; direct fallback refused')
     p=url(addr if '://' in addr else 'http://'+addr)
     if p.path not in ('','/') or p.query or p.fragment or p.scheme!='http':raise ValueError('only an ordinary HTTP CONNECT-capable proxy endpoint is supported')
@@ -37,6 +46,21 @@ def endpoint(spec,scheme):
     if local:name='host.chrix.internal'
     elif ':' in name:raise ValueError('IPv6 proxy is not supported by this guest network')
     return f'http://{name}:{p.port or 80}'
+def endpoint(spec,scheme):
+    by_scheme={};unkeyed=[]
+    for raw in spec.split(';'):
+        item=raw.strip()
+        if not item:continue
+        if '=' in item:
+            proto,addr=item.split('=',1)
+            k=proto.strip().lower()
+            if not k or k in by_scheme:raise ValueError('unsupported proxy list; direct fallback refused')
+            by_scheme[k]=addr.strip()
+        else:
+            unkeyed.append(item)
+    if len(unkeyed)>1 or (unkeyed and by_scheme):raise ValueError('unsupported proxy list; direct fallback refused')
+    addr=by_scheme.get(scheme) if by_scheme else (unkeyed[0] if unkeyed else None)
+    return normalize_endpoint(addr)
 def resolve(target,explicit=None):
     targetUrl=url(target);h,k=lib();pac=explicit
     if pac is None:
@@ -47,16 +71,47 @@ def resolve(target,explicit=None):
             if conf.detect:raise ValueError('WPAD discovery not enabled by this adapter; provide a permitted PAC URL')
             if proxy and bypass:raise ValueError('static bypass rules require per-domain policy support; no direct fallback')
             return endpoint(proxy,targetUrl.scheme) if proxy else 'DIRECT'
-    url(pac);session=h.WinHttpOpen('Chrix explicit proxy/1',1,None,None,0)
+    url(pac);session=h.WinHttpOpen('Chrix explicit proxy/1',1,None,None,WINHTTP_FLAG_ASYNC)
     if not session:raise OSError(C.get_last_error(),'WinHTTP session')
+    res_h=W.HANDLE()
+    done=threading.Event();state=[0,0]
+    @STATUS_CB
+    def on_status(handle,ctx,status,info,infolen):
+        if status==CB_COMPLETE:
+            state[0]=CB_COMPLETE;state[1]=0;done.set()
+        elif status==CB_ERROR:
+            err=C.cast(info,C.POINTER(AsyncResult)).contents.error if (info and infolen>=C.sizeof(AsyncResult)) else 0
+            state[0]=CB_ERROR;state[1]=int(err);done.set()
+    cb_ptr=C.cast(on_status,C.c_void_p)
     try:
         if not h.WinHttpSetTimeouts(session,4000,4000,4000,4000):raise OSError(C.get_last_error(),'WinHTTP timeouts')
-        opt=Auto(2,0,pac,None,0,False);result=Info();ok=h.WinHttpGetProxyForUrl(session,target,C.byref(opt),C.byref(result));err=C.get_last_error();proxy,bypass=consume(k,result.proxy),consume(k,result.bypass)
-        if not ok:raise OSError(err,'PAC unavailable: no direct fallback')
-        if result.type==1 and not proxy:return 'DIRECT'
-        if result.type!=3 or not proxy or bypass:raise ValueError('ambiguous PAC result: no direct fallback')
-        return endpoint(proxy,targetUrl.scheme)
-    finally:h.WinHttpCloseHandle(session)
+        if h.WinHttpSetStatusCallback(session,cb_ptr,CB_COMPLETE|CB_ERROR,None)==C.c_void_p(-1).value:
+            raise OSError(C.get_last_error(),'WinHTTP callback')
+        rc=h.WinHttpCreateProxyResolver(session,C.byref(res_h))
+        if rc!=0:raise OSError(rc,'PAC resolver unavailable: no direct fallback')
+        opt=Auto(2,0,pac,None,0,False)
+        rc=h.WinHttpGetProxyForUrlEx(res_h,target,C.byref(opt),None)
+        if rc!=997:raise OSError(rc,'PAC unavailable: no direct fallback')
+        if not done.wait(8.0):raise OSError(12002,'PAC unavailable: no direct fallback')
+        if state[0]!=CB_COMPLETE:raise OSError(state[1],'PAC unavailable: no direct fallback')
+        pr=ProxyResult()
+        rc=h.WinHttpGetProxyResult(res_h,C.byref(pr))
+        if rc!=0:raise OSError(rc,'PAC unavailable: no direct fallback')
+        try:
+            if pr.count==0:raise ValueError('invalid or unsupported PAC result: no direct fallback')
+            if pr.count!=1:raise ValueError('ambiguous or multi-hop PAC result: no direct fallback')
+            e=pr.entries[0]
+            if not e.useProxy and e.bypass and not e.proxy:return 'DIRECT'
+            if not e.useProxy:raise ValueError('ambiguous PAC result: no direct fallback')
+            if e.scheme!=1:raise ValueError('only an ordinary HTTP CONNECT-capable proxy endpoint is supported')
+            if not e.proxy or e.port==0:raise ValueError('invalid PAC proxy endpoint: no direct fallback')
+            return normalize_endpoint(f'http://{e.proxy}:{e.port}')
+        finally:
+            h.WinHttpFreeProxyResult(C.byref(pr))
+    finally:
+        if res_h.value:h.WinHttpCloseHandle(res_h)
+        h.WinHttpSetStatusCallback(session,None,0,None)
+        h.WinHttpCloseHandle(session)
 GUEST="""import http.client,sys,urllib.parse
 target,proxy,cafile=sys.argv[1:]
 u=urllib.parse.urlsplit(target)

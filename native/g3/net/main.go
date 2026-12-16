@@ -58,12 +58,15 @@ func run() error {
 	}
 doneFlags:
 	fw:=map[string]string{}
-	for _,s:=range args { // hostIP:hostPort=guestPort; an explicit binding, never an implicit wildcard
+	for _,s:=range args { // hostIP:hostPort=guestPort; an explicit unicast binding, never a wildcard/broadcast/multicast
 		proto:="";if strings.HasPrefix(s,"udp:"){proto="udp:";s=strings.TrimPrefix(s,"udp:")}
 		parts:=strings.SplitN(s,"=",2);if len(parts)!=2{return fmt.Errorf("invalid port publication")}
-		h,p,e:=net.SplitHostPort(parts[0]);if e!=nil||net.ParseIP(h).To4()==nil{return fmt.Errorf("IPv4 listen address required")}
+		h,p,e:=net.SplitHostPort(parts[0])
+		ip4:=net.ParseIP(h).To4()
+		if e!=nil||ip4==nil{return fmt.Errorf("IPv4 listen address required")}
+		if ip4.IsUnspecified()||ip4[0]==0||ip4.Equal(net.IPv4bcast)||ip4.IsMulticast(){return fmt.Errorf("wildcard, broadcast, or multicast listen address is disallowed: %s",h)}
 		hp,e:=strconv.ParseUint(p,10,16);gp,f:=strconv.ParseUint(parts[1],10,16);if e!=nil||f!=nil||hp==0||gp==0{return fmt.Errorf("invalid port")}
-		fw[proto+net.JoinHostPort(h,strconv.Itoa(int(hp)))]=net.JoinHostPort("192.168.127.2",strconv.Itoa(int(gp)))
+		fw[proto+net.JoinHostPort(ip4.String(),strconv.Itoa(int(hp)))]=net.JoinHostPort("192.168.127.2",strconv.Itoa(int(gp)))
 	}
 	var transport net.Conn
 	if shmTag != "" {
@@ -73,14 +76,15 @@ doneFlags:
 		}
 		defer ring.Close()
 		transport = ring
-		// Signal Broker that SHM dual-ring is mapped and ready.
-		fmt.Fprintln(os.Stdout, "SHM_READY")
 	} else if fast {
 		transport = pipe{r: bufio.NewReaderSize(os.Stdin, 256*1024), w: os.Stdout}
 	} else {
 		transport = pipe{r: os.Stdin, w: os.Stdout}
 	}
 	if winTunDll != "" {
+		if shmTag != "" {
+			fmt.Fprintln(os.Stdout, "SHM_READY")
+		}
 		if winTunAdapter == "" {
 			winTunAdapter = "ChrixTun"
 		}
@@ -93,6 +97,10 @@ doneFlags:
 	config:=types.Configuration{MTU:1500,Subnet:"192.168.127.0/24",GatewayIP:"192.168.127.1",GatewayMacAddress:"5a:94:ef:e4:0c:dd",DHCPStaticLeases:map[string]string{"192.168.127.2":"02:00:00:00:03:01"},GatewayVirtualIPs:[]string{"192.168.127.254"},NAT:map[string]string{"192.168.127.254":"127.0.0.1"},Forwards:fw,TCPMaxInFlight:inFlight,TCPConnectTimeout:10}
 	config.DNS=[]types.Zone{{Name:"chrix.internal.",Protected:true,Records:[]types.Record{{Name:"host",IP:net.IPv4(192,168,127,254)}}}}
 	v,err:=virtualnetwork.New(&config);if err!=nil{return err};defer v.Close()
+	if shmTag != "" {
+		// Signal Broker only after virtualnetwork + all explicit forward listeners are bound cleanly (fail-closed on bind error).
+		fmt.Fprintln(os.Stdout, "SHM_READY")
+	}
 	if err := v.AcceptQemu(context.Background(), transport); err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
