@@ -388,6 +388,7 @@ function Resolve-ChrixAssets {
     if ($env:CHRIX_ASSETS) { $candidates += $env:CHRIX_ASSETS }
     $candidates += @(
         (Join-Path $RtRoot "assets\amd64\manifest.json"),
+        (Join-Path $RepoRoot ".work\f12-assets\manifest.json"),
         (Join-Path $RepoRoot ".work\f01-assets\manifest.json"),
         (Join-Path $RepoRoot ".work\w13-aot\amd64-assets-git\manifest.json"),
         (Join-Path $RepoRoot ".work\w13-aot\bundle-v7\assets\amd64\manifest.json"),
