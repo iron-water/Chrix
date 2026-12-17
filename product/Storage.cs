@@ -118,6 +118,15 @@ internal static class Storage
 
     internal static void MarkPending(string name, long target) => Write(name, new StorageRecord(RecordVersion, name, target, DateTime.UtcNow.ToString("O"), true));
 
+    internal static void ClearPending(string name)
+    {
+        string path = RecordPath(name);
+        if (!File.Exists(path) || File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint)) return;
+        var rec = Read(name);
+        if (rec is { Pending: true })
+            Write(name, rec with { Pending = false, RequestedUtc = DateTime.UtcNow.ToString("O") });
+    }
+
     internal static long? PendingTarget(string name) => Read(name) is { Pending: true } record ? record.TargetBytes : null;
 
     static StorageRecord? Read(string name)

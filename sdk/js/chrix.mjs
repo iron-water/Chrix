@@ -237,6 +237,61 @@ export class Runtime {
     return JSON.parse((await this.cli(args)).stdout.toString('utf8'));
   }
 
+  async kernelVerify(kernelPath, { arch, configPath } = {}) {
+    const args = ['kernel', 'verify', resolve(kernelPath)];
+    if (arch) args.push('--arch', arch);
+    if (configPath) args.push('--config', resolve(configPath));
+    return JSON.parse((await this.cli(args)).stdout.toString('utf8'));
+  }
+
+  async kernelExperiment(name, kernelPath, {
+    rebuild = false, profile = 'standard', ioUring = 'auto', xfp4 = true, smp = true,
+    configEntries = [], configFrag, patchPath, buildSlot, cmdlineExtra, cpus, mode = 'jit',
+    verifyCmd, timeout = 60, label, commit = false,
+  } = {}) {
+    const args = ['kernel', 'experiment', name];
+    if (kernelPath) args.push(resolve(kernelPath));
+    if (rebuild) args.push('--rebuild');
+    args.push('--profile', profile, '--io-uring', ioUring, '--xfp4', xfp4 ? '1' : '0', '--smp', smp ? '1' : '0');
+    for (const c of configEntries) args.push('--config', c);
+    if (configFrag) args.push('--config-frag', resolve(configFrag));
+    if (patchPath) args.push('--patch', resolve(patchPath));
+    if (buildSlot) args.push('--slot', buildSlot);
+    if (cmdlineExtra) args.push('--cmdline', cmdlineExtra);
+    if (cpus != null) args.push('--cpus', String(cpus));
+    if (mode) args.push('--mode', mode);
+    if (verifyCmd) args.push('--verify-cmd', verifyCmd);
+    if (timeout != null) args.push('--timeout', String(timeout));
+    if (label) args.push('--label', label);
+    args.push(commit ? '--commit' : '--no-commit');
+    const r = await this.cli(args, { allowFailure: true, timeout: (timeout + 240) * 1000 });
+    return { code: r.code, ...JSON.parse(r.stdout.toString('utf8')) };
+  }
+
+  async kernelDiagnostics(name, bundleId) {
+    const args = ['kernel', 'diagnostics', name];
+    if (bundleId) args.push(bundleId);
+    return JSON.parse((await this.cli(args)).stdout.toString('utf8'));
+  }
+
+  async auditElf(elfPath, { targetArgs = [], timeout = 25, guestTimeout, ram = 256, mode = 'jit', kernelPath, outJson } = {}) {
+    const args = ['audit', 'elf', resolve(elfPath), '--timeout', String(timeout), '--ram', String(ram), '--mode', mode];
+    if (guestTimeout != null) args.push('--guest-timeout', String(guestTimeout));
+    if (kernelPath) args.push('--kernel', resolve(kernelPath));
+    if (outJson) args.push('--out', resolve(outJson));
+    for (const a of targetArgs) args.push('--arg', String(a));
+    const r = await this.cli(args, { allowFailure: true, timeout: (timeout + 60) * 1000 });
+    return { code: r.code, ...JSON.parse(r.stdout.toString('utf8')) };
+  }
+
+  async auditImage(imagePath, { fsType = 'auto', timeout = 30, ram = 256, mode = 'jit', kernelPath, outJson } = {}) {
+    const args = ['audit', 'image', resolve(imagePath), '--fstype', fsType, '--timeout', String(timeout), '--ram', String(ram), '--mode', mode];
+    if (kernelPath) args.push('--kernel', resolve(kernelPath));
+    if (outJson) args.push('--out', resolve(outJson));
+    const r = await this.cli(args, { allowFailure: true, timeout: (timeout + 60) * 1000 });
+    return { code: r.code, ...JSON.parse(r.stdout.toString('utf8')) };
+  }
+
   async saveTemplate(sourceEnv, templateName, { label } = {}) {
     const args = ['template', 'save', sourceEnv, templateName];
     if (label) args.push('--label', label);
@@ -255,6 +310,108 @@ export class Runtime {
 
   async deleteTemplate(templateName) {
     return JSON.parse((await this.cli(['template', 'delete', templateName])).stdout.toString('utf8'));
+  }
+
+  async checkpoint(name, label) {
+    return JSON.parse((await this.cli(['branch', 'checkpoint', name, label])).stdout.toString('utf8'));
+  }
+
+  async listCheckpoints(name) {
+    return JSON.parse((await this.cli(['branch', 'checkpoints', name])).stdout.toString('utf8'));
+  }
+
+  async rollback(name, label, { keepBackup = false } = {}) {
+    const args = ['rollback', name, label];
+    if (keepBackup) args.push('--keep-backup');
+    return JSON.parse((await this.cli(args)).stdout.toString('utf8'));
+  }
+
+  async branchCreate(source, branch, {
+    fromSnapshot,
+    fromTemplate,
+    group,
+    profile = 'restricted',
+    offline = true,
+    lightweight = false,
+    ram,
+    cpus,
+    cache,
+    verifyHash = false,
+  } = {}) {
+    const args = ['branch', 'create', source, branch, '--profile', profile];
+    if (fromSnapshot != null) args.push('--from-snapshot', fromSnapshot);
+    if (fromTemplate != null) args.push('--from-template', fromTemplate);
+    if (group != null) args.push('--group', group);
+    args.push(offline ? '--offline' : '--network');
+    if (lightweight) args.push('--lightweight');
+    if (ram != null) args.push('--ram', String(ram));
+    if (cpus != null) args.push('--cpus', String(cpus));
+    if (cache) args.push('--cache', resolve(cache));
+    if (verifyHash) args.push('--verify-hash');
+    return JSON.parse((await this.cli(args)).stdout.toString('utf8'));
+  }
+
+  async branchFanout(source, countOrOpts = {}, maybeOpts = {}) {
+    const opts = typeof countOrOpts === 'number' ? { ...maybeOpts, count: countOrOpts } : (countOrOpts ?? {});
+    const {
+      count,
+      names,
+      prefix,
+      fromSnapshot,
+      fromTemplate,
+      group,
+      profile = 'restricted',
+      offline = true,
+      lightweight = false,
+      ram,
+      cpus,
+      cache,
+      verifyHash = false,
+    } = opts;
+    const args = ['branch', 'fanout', source];
+    if (count != null) args.push(String(count));
+    if (Array.isArray(names) && names.length > 0) args.push('--names', names.join(','));
+    if (prefix != null) args.push('--prefix', prefix);
+    if (fromSnapshot != null) args.push('--from-snapshot', fromSnapshot);
+    if (fromTemplate != null) args.push('--from-template', fromTemplate);
+    if (group != null) args.push('--group', group);
+    args.push('--profile', profile, offline ? '--offline' : '--network');
+    if (lightweight) args.push('--lightweight');
+    if (ram != null) args.push('--ram', String(ram));
+    if (cpus != null) args.push('--cpus', String(cpus));
+    if (cache) args.push('--cache', resolve(cache));
+    if (verifyHash) args.push('--verify-hash');
+    return JSON.parse((await this.cli(args)).stdout.toString('utf8'));
+  }
+
+  async branchList({ parent, group } = {}) {
+    const args = ['branch', 'list'];
+    if (parent != null) args.push(parent);
+    if (group != null) args.push('--group', group);
+    return JSON.parse((await this.cli(args)).stdout.toString('utf8'));
+  }
+
+  async branchPromote(branch, { target, backupLabel, discardSiblings = false, keepBranch = false } = {}) {
+    const args = ['branch', 'promote', branch];
+    if (target != null) args.push('--target', target);
+    if (backupLabel != null) args.push('--backup-label', backupLabel);
+    if (discardSiblings) args.push('--discard-siblings');
+    if (keepBranch) args.push('--keep-branch');
+    return JSON.parse((await this.cli(args)).stdout.toString('utf8'));
+  }
+
+  async branchDiscard(branch, { forceStop = false } = {}) {
+    const args = ['branch', 'discard', branch];
+    if (forceStop) args.push('--force-stop');
+    return JSON.parse((await this.cli(args)).stdout.toString('utf8'));
+  }
+
+  async branchPrune({ parent, group, forceStop = false } = {}) {
+    const args = ['branch', 'prune'];
+    if (parent != null) args.push(parent);
+    if (group != null) args.push('--group', group);
+    if (forceStop) args.push('--force-stop');
+    return JSON.parse((await this.cli(args)).stdout.toString('utf8'));
   }
 
   async buildRangeIndex(imagePath, { name = 'custom', arch = 'arm64', format = 'erofs', chunkSize = 262144, outPath }) {
@@ -395,6 +552,7 @@ export class Runtime {
       createFile: (path, data) => channel.createFile(path, data),
       fetch: (port, path, opts) => channel.fetch(port, path, opts),
       shm: channel.shm,
+      branch: (action, params, opts) => channel.branch(action, params, opts),
       revoke: cap => rt.cli(['revoke', name, cap]).then(() => {}),
       slots: {
         status: async () => JSON.parse((await rt.cli(['slot', 'status', name])).stdout.toString('utf8')),
@@ -563,6 +721,11 @@ export class Session {
 
   async read(path) { const { error, value } = await this.call('guest_read', { path }); check(!error, 'guest file read refused'); return decode(value.Base64); }
   async createFile(path, data) { check(data instanceof Uint8Array && data.byteLength <= 65536, 'one file frame is at most 64 KiB'); const { error } = await this.call('guest_create_file', { path, base64: Buffer.from(data).toString('base64') }); check(!error, 'guest file creation refused'); }
+  async branch(action, params = {}, options) {
+    const { error, value } = await this.call('guest_branch', { action, ...params }, options);
+    check(!error, value?.error || 'guest_branch refused');
+    return value;
+  }
 
   async openExecSession({ persistentShell = true } = {}) {
     await this.call('guest_session', { action: 'open', persistentShell: Boolean(persistentShell) });

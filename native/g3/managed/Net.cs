@@ -160,7 +160,7 @@ internal sealed class NetworkBackend:IDisposable
     internal const int DefaultRxBatchFrames=96,DefaultRxBatchBytes=144*1024;
     internal bool FastMode{get;}
     internal string TransportMode{get;}
-    internal NetworkBackend(string exe,IEnumerable<string> forwards,bool fastMode=false,string? winTunDll=null,string? winTunAdapter=null,Action? onRxReady=null){
+    internal NetworkBackend(string exe,IEnumerable<string> forwards,bool fastMode=false,string? winTunDll=null,string? winTunAdapter=null,Action? onRxReady=null,int egressProxyPort=0,bool egressBlockDirect=false){
         FastMode=fastMode;
         rxWakeCallback=onRxReady;
         bool useShm=fastMode&&OperatingSystem.IsWindows()&&Path.GetFileName(exe).Equals("chrix-net.exe",StringComparison.OrdinalIgnoreCase);
@@ -183,6 +183,10 @@ internal sealed class NetworkBackend:IDisposable
         if(!string.IsNullOrWhiteSpace(winTunDll)){
             start.ArgumentList.Add("--wintun-dll");start.ArgumentList.Add(Path.GetFullPath(winTunDll));
             if(!string.IsNullOrWhiteSpace(winTunAdapter)){start.ArgumentList.Add("--wintun-adapter");start.ArgumentList.Add(winTunAdapter);}
+        }
+        if(egressProxyPort>0){
+            start.ArgumentList.Add("--egress-proxy-port");start.ArgumentList.Add(egressProxyPort.ToString());
+            if(egressBlockDirect)start.ArgumentList.Add("--egress-block-direct");
         }
         foreach(string f in forwards)start.ArgumentList.Add(f);
         try{

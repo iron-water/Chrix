@@ -87,6 +87,7 @@ $BB mkdir -p /newroot/dev/pts /newroot/dev/shm
 $BB mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /newroot/dev/pts
 $BB mount -t tmpfs -o mode=755,nosuid,nodev,size=32m tmpfs /newroot/run
 $BB mount -t tmpfs -o mode=1777,nosuid,nodev,size=32m tmpfs /newroot/dev/shm
+[ -d /newroot/sys/fs/cgroup ] && $BB mount -t cgroup2 -o nosuid,nodev,noexec cgroup2 /newroot/sys/fs/cgroup 2>/dev/null || true
 
 if [ -n "$SAFE_REASON" ]; then
     $BB mkdir -p /newroot/mnt/persist /newroot/mnt/old-upper

@@ -44,7 +44,11 @@ internal sealed record BootPlan(
     bool GcLargePages = false,
     bool WinTun = false,
     bool UnsafeDiskCache = false,
-    bool AllowNonLoopbackForward = false);
+    bool AllowNonLoopbackForward = false,
+    EgressPolicyOptions? EgressPolicy = null,
+    ComputeBridgeOptions? ComputeBridge = null,
+    bool Headless = false,
+    Action<long, long, long, bool>? OnRangeStats = null);
 
 internal static class Broker
 {
@@ -133,6 +137,8 @@ internal static class Broker
     {
         if (p.Mode is not ("interp" or "jit") || p.Ram is < 48 or > 1536 || p.Cpus is < 1 or > 8 || p.Timeout is < 1 or > 86400 || p.Cmdline.Length > 450 || p.Cmdline.Any(c => c < ' ' || c > '~' || c == '"' || c == '\\') || p.Digest.Length != 64)
             throw new ArgumentException("invalid launch parameters");
+        if (!p.Network && p.EgressPolicy != null)
+            throw new ArgumentException("contradictory resource grants: offline environment cannot enable egress policy");
         if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
             throw new PlatformNotSupportedException("requires Windows x64");
 
@@ -312,14 +318,19 @@ internal static class Broker
                 {
                     winTunDll = AdminNetworkScope.RequireSignedWinTun(p.AdminOptIn);
                 }
+                using var secretProxy = (p.Network && p.EgressPolicy != null) ? SecretEgressProxy.Start(p.EgressPolicy) : null;
+                if (winTunDll != null && secretProxy != null && secretProxy.BlockDirectEgress)
+                    throw new ArgumentException("--egress-block-direct cannot be combined with --net-wintun");
                 using var adminFw = p.Network ? AdminNetworkScope.Activate(netSessionId, netExe, p.Forwards, p.AdminFirewall, p.AdminOptIn, winTunDll != null, p.AllowNonLoopbackForward) : null;
                 bool fastNet = p.FastNetwork || winTunDll != null || (brokerElevated && p.AdminOptIn);
                 Action? onNetRxReady = workerNetWake != null ? () => { try { workerNetWake.Set(); } catch (ObjectDisposedException) { } } : null;
-                using var net = p.Network ? new NetworkBackend(netExe, p.Forwards, fastNet, winTunDll, adminFw?.WinTunAdapterName, onNetRxReady) : null;
+                using var net = p.Network ? new NetworkBackend(netExe, p.Forwards, fastNet, winTunDll, adminFw?.WinTunAdapterName, onNetRxReady, secretProxy?.Port ?? 0, secretProxy?.BlockDirectEgress ?? false) : null;
 
                 using var hostCmd = p.AllowHostCmds != null ? new HostCommandBroker() : null;
                 if (hostCmd != null) foreach (var spec in p.AllowHostCmds!) hostCmd.RegisterSpec(spec);
-                using var shm = p.AllowShm ? new ShmStore() : null;
+                bool needShm = p.AllowShm || (p.ComputeBridge != null && p.ComputeBridge.EnableShm);
+                using var shm = needShm ? new ShmStore() : null;
+                using var computeBridge = p.ComputeBridge != null ? new HostComputeBridge(p.ComputeBridge, shm) : null;
                 using var etw = !string.IsNullOrWhiteSpace(p.EtwDir) ? AdminEtwSession.Start(p.EtwDir, p.InstanceId ?? netSessionId.ToString("N")[..8]) : null;
 
                 using var cin = warmCin ?? new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable);
@@ -328,17 +339,30 @@ internal static class Broker
                 using var rsp = warmRsp ?? new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable, 1024 * 1024);
                 warmCin = warmCout = warmReq = warmRsp = null;
 
-                var session = new ResourceSession(roBlock, rw == null ? null : new FileBlock(rw, false, durable: !p.UnsafeDiskCache), share, epoch, control != null ? control.Service : b => b.AsSpan().SequenceEqual("G3-CONTROL-PING"u8) ? b : "DENY"u8.ToArray(), net, hostCmd != null ? hostCmd.DispatchGuest : null, shm != null ? b => shm.Handle(b, fromGuest: true) : null, p.Cpus);
+                var session = new ResourceSession(roBlock, rw == null ? null : new FileBlock(rw, false, durable: !p.UnsafeDiskCache), share, epoch, control != null ? control.Service : b => b.AsSpan().SequenceEqual("G3-CONTROL-PING"u8) ? b : "DENY"u8.ToArray(), net, hostCmd != null ? hostCmd.DispatchGuest : null, shm != null ? b => shm.Handle(b, fromGuest: true) : null, p.Cpus, computeBridge != null ? computeBridge.DispatchGuest : null);
                 if (hostCmd != null) session.OnRevokeHostCmd = hostCmd.RevokeAll;
                 if (shm != null) session.OnRevokeShm = shm.Revoke;
+                if (computeBridge != null) session.OnRevokeCompute = computeBridge.Revoke;
                 if (control != null)
                 {
-                    control.Revoke = kind => { if (kind == "network") adminFw?.Dispose(); session.Revoke(kind); };
+                    control.Revoke = kind =>
+                    {
+                        if (kind == "egress") { secretProxy?.Revoke(); return; }
+                        if (kind == "network") { secretProxy?.Revoke(); adminFw?.Dispose(); }
+                        session.Revoke(kind);
+                        if (kind == "compute" && shm != null) session.Revoke("shm");
+                    };
                     control.Resize = session.Resize; control.HostCmd = hostCmd; control.Shm = shm;
+                    control.EgressStatus = secretProxy != null ? secretProxy.StatusJsonBytes : null;
+                    control.ComputeStatus = computeBridge != null ? computeBridge.StatusJsonBytes : null;
                 }
                 if (control != null && p.Observe)
                 {
-                    string kernel = Program.Hash(Path.Combine(p.Runtime, "chrix-kernel.dll"));
+                    string obsKernelPath = p.KernelPath ?? (p.Arch == "amd64"
+                        ? Path.Combine(Path.GetDirectoryName(Path.GetFullPath(p.Runtime)) ?? p.Runtime, "x64", "chrix-kernel.dll")
+                        : Path.Combine(p.Runtime, "chrix-kernel.dll"));
+                    if (!File.Exists(obsKernelPath)) obsKernelPath = Path.Combine(p.Runtime, "chrix-kernel.dll");
+                    string kernel = p.KernelSha256 ?? Program.Hash(obsKernelPath);
                     byte[]? sample = null; session.Observe = z => Volatile.Write(ref sample, z);
                     control.Observation = () => { var z = Volatile.Read(ref sample); return session.Observe == null || z == null ? null : System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { kernelSha256 = kernel, executionExits = BinaryPrimitives.ReadUInt64LittleEndian(z), syscalls = BinaryPrimitives.ReadUInt64LittleEndian(z.AsSpan(8)), pageFaults = BinaryPrimitives.ReadUInt64LittleEndian(z.AsSpan(16)) }); };
                 }
@@ -387,7 +411,7 @@ internal static class Broker
                     new Thread(() => { try { session.Serve(req, rsp); rpcDone.TrySetResult(); } catch (Exception ex) { rpcDone.TrySetException(ex); } })
                     { Name = "chrix-broker-rpc", IsBackground = true, Priority = ThreadPriority.AboveNormal }.Start();
                     reader = Task.Run(() => cout.CopyTo(output));
-                    bool keys = !Console.IsInputRedirected; bool old = false;
+                    bool keys = !p.Headless && !Console.IsInputRedirected; bool old = false;
                     if (keys) { old = Console.TreatControlCAsInput; Console.TreatControlCAsInput = true; }
                     try
                     {
@@ -425,7 +449,11 @@ internal static class Broker
                                 if (result == 0) break;
                             }
                             if (result != 258) throw new IOException("wait failed");
-                            if (Environment.TickCount64 >= deadline) throw new TimeoutException("guest deadline");
+                            if (Environment.TickCount64 >= deadline)
+                            {
+                                Console.Error.WriteLine($"[broker-timeout] appContainer=true capabilities=0 workerElevated={workerElev != 0} jobLimit=1 killedByJob=true timeoutSec={p.Timeout}");
+                                throw new TimeoutException("guest deadline");
+                            }
                         }
                     }
                     finally { if (keys) Console.TreatControlCAsInput = old; }
@@ -446,14 +474,21 @@ internal static class Broker
                     if (etw != null) etw.StopAndWriteRedactedSummary(new { workerPid, cpus = p.Cpus, ramMiB = p.Ram, mode = p.Mode, exit });
                 }
 
-                if (rangeBlock != null) Console.Error.WriteLine($"[range] fetchedChunks={rangeBlock.FetchedChunks} cacheHits={rangeBlock.CacheHitChunks} fetchedBytes={rangeBlock.FetchedBytes} sparse={rangeBlock.IsSparseFile}");
+                if (rangeBlock != null)
+                {
+                    p.OnRangeStats?.Invoke(rangeBlock.FetchedChunks, rangeBlock.CacheHitChunks, rangeBlock.FetchedBytes, rangeBlock.IsSparseFile);
+                    Console.Error.WriteLine($"[range] fetchedChunks={rangeBlock.FetchedChunks} cacheHits={rangeBlock.CacheHitChunks} fetchedBytes={rangeBlock.FetchedBytes} sparse={rangeBlock.IsSparseFile}");
+                }
                 if (hostCmd != null || shm != null) Console.Error.WriteLine($"[ipc] hostCmdAllowed={hostCmd?.AllowedCalls ?? 0} hostCmdDenied={hostCmd?.DeniedCalls ?? 0} shmOps={shm?.GuestOps ?? 0} shmDenied={shm?.DeniedOps ?? 0}");
+                if (computeBridge != null) Console.Error.WriteLine($"[compute] endpoints={computeBridge.Endpoints.Length} streams={computeBridge.TotalStreams} shmJobs={computeBridge.TotalShmJobs} denied={computeBridge.DeniedCalls} timeouts={computeBridge.TimeoutCalls} tx={computeBridge.TotalTxBytes} rx={computeBridge.TotalRxBytes} revoked={computeBridge.Revoked}");
                 string tier = (brokerElevated && p.AdminOptIn)
                     ? "admin-accelerated"
                     : ((largePageBacked || sharedAotPath != null || !string.IsNullOrWhiteSpace(p.CpuAffinity) || warmClaim != null || hasPrioPriv) ? "userspace-with-1a-prep" : "userspace-baseline");
                 string netMode = net == null ? "none" : net.TransportMode;
                 string diskCache = p.UnsafeDiskCache ? "unsafe" : "durable";
-                Console.Error.WriteLine($"[broker] appContainer=true capabilities=0 workerElevated={workerElev != 0} jobLimit=1 tier={tier} largePages={largePageBacked} affinity=0x{appliedAff:x} priority=0x{appliedPrio:x} cpuCapPct={sched.CpuRateCapPct} netFast={fastNet} fwRules={adminFw?.ActiveRules ?? 0} sharedAot={sharedAotPath != null} calls={session.Calls} denied={session.Denied} blkCalls={session.BlkCalls} blkAvgUs={(session.BlkCalls==0?0:session.BlkTicks*1000000.0/System.Diagnostics.Stopwatch.Frequency/session.BlkCalls):F1} blkIoUs={(session.BlkCalls==0?0:session.BlkIoTicks*1000000.0/System.Diagnostics.Stopwatch.Frequency/session.BlkCalls):F1} exit={exit} ioPrio={appliedIoPrio} wsBoost={wsBoosted != 0} warmPool={warmClaim != null} gcLargePages={gcLargePages} fastVerify={fastVerifyAny} netMode={netMode} diskCache={diskCache}");
+                Console.Error.WriteLine($"[broker] appContainer=true capabilities=0 workerElevated={workerElev != 0} jobLimit=1 tier={tier} largePages={largePageBacked} affinity=0x{appliedAff:x} priority=0x{appliedPrio:x} cpuCapPct={sched.CpuRateCapPct} netFast={fastNet} fwRules={adminFw?.ActiveRules ?? 0} sharedAot={sharedAotPath != null} calls={session.Calls} denied={session.Denied} blkCalls={session.BlkCalls} blkAvgUs={(session.BlkCalls==0?0:session.BlkTicks*1000000.0/System.Diagnostics.Stopwatch.Frequency/session.BlkCalls):F1} blkIoUs={(session.BlkCalls==0?0:session.BlkIoTicks*1000000.0/System.Diagnostics.Stopwatch.Frequency/session.BlkCalls):F1} exit={exit} ioPrio={appliedIoPrio} wsBoost={wsBoosted != 0} warmPool={warmClaim != null} gcLargePages={gcLargePages} fastVerify={fastVerifyAny} netMode={netMode} diskCache={diskCache} egressProxy={secretProxy != null} egressInjected={secretProxy?.InjectedRequests ?? 0} egressBlocked={secretProxy?.BlockedRequests ?? 0}");
+                if (rangeBlock?.IntegrityFailure != null)
+                    throw new InvalidDataException("range block integrity check failed: " + rangeBlock.IntegrityFailure.Message, rangeBlock.IntegrityFailure);
                 if (session.BlkCalls > 0 && (p.Cmdline.Contains("chrix.x64-stats=1", StringComparison.Ordinal) || string.Equals(Environment.GetEnvironmentVariable("CHRIX_BLK_STATS"), "1", StringComparison.Ordinal)))
                 {
                     double ms(long t) => t * 1000.0 / System.Diagnostics.Stopwatch.Frequency;

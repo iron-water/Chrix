@@ -109,9 +109,9 @@ internal sealed class RemoteBlock(ResourceClient client,int disk,long length):IB
     public byte[] Batch(ReadOnlySpan<byte> payload)=>client.Begin(15,0,(uint)payload.Length,payload).WaitBody();
     public int BatchInto(ReadOnlySpan<byte> payload,byte[] dst,int maxLen)=>client.CallIntoVariable(15,payload,dst,maxLen);
 }
-internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Guid session,Func<byte[],byte[]> control,NetworkBackend? network=null,Func<byte[],byte[]>? hostCmd=null,Func<byte[],byte[]>? shm=null,uint cpus=1)
+internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Guid session,Func<byte[],byte[]> control,NetworkBackend? network=null,Func<byte[],byte[]>? hostCmd=null,Func<byte[],byte[]>? shm=null,uint cpus=1,Func<byte[],byte[]>? compute=null)
 {
-    const int Max=2*1024*1024;uint seq;internal long Calls,Denied;readonly object grants=new();bool shareRevoked,hostCmdRevoked,shmRevoked;
+    const int Max=2*1024*1024;uint seq;internal long Calls,Denied;readonly object grants=new();bool shareRevoked,hostCmdRevoked,shmRevoked,computeRevoked;
     internal long BlkCalls,BlkTicks,BlkIoTicks;
     internal long BlkRoReadCnt,BlkRoReadTicks,BlkRoReadBytes;
     internal long BlkRwReadCnt,BlkRwReadTicks,BlkRwReadBytes;
@@ -130,7 +130,8 @@ internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Gu
     internal Action<byte[]>? Observe;
     internal Action? OnRevokeHostCmd{get;set;}
     internal Action? OnRevokeShm{get;set;}
-    internal void Revoke(string kind){if(kind=="network"){network?.Dispose();return;}lock(grants){if(kind=="share"){Volatile.Write(ref shareRevoked,true);share?.Dispose();}else if(kind=="observe")Observe=null;else if(kind=="hostcmd"){hostCmdRevoked=true;OnRevokeHostCmd?.Invoke();}else if(kind=="shm"){shmRevoked=true;OnRevokeShm?.Invoke();}else throw new ArgumentException("unknown revocation");}}
+    internal Action? OnRevokeCompute{get;set;}
+    internal void Revoke(string kind){if(kind=="network"){network?.Dispose();return;}lock(grants){if(kind=="share"){Volatile.Write(ref shareRevoked,true);share?.Dispose();}else if(kind=="observe")Observe=null;else if(kind=="hostcmd"){hostCmdRevoked=true;OnRevokeHostCmd?.Invoke();}else if(kind=="shm"){shmRevoked=true;OnRevokeShm?.Invoke();}else if(kind=="compute"){computeRevoked=true;OnRevokeCompute?.Invoke();}else throw new ArgumentException("unknown revocation");}}
     struct BlockWork{internal byte[] Header;internal ushort Op;internal ulong Off;internal uint Size;internal int Len;internal byte[]? Payload;}
     internal void Serve(Stream input,Stream output){
         // Block frames stay on the reader thread: an extra thread hop costs more than the pipe
@@ -329,12 +330,13 @@ internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Gu
     byte[] DispatchLocked(ushort op,ulong off,uint size,byte[] bytes){
         if(op==10&&off==0&&size==0&&bytes.Length==0){var r=new byte[4];BinaryPrimitives.WriteInt32LittleEndian(r,Volatile.Read(ref geometry));return r;}
         if(op==11&&off==0&&size==0&&bytes.Length==24){var sink=Observe;if(sink==null)return [0];sink(bytes);return [1];}
-        if(op==1&&bytes.Length==0&&off==0&&size==0){var r=new byte[24];BinaryPrimitives.WriteInt64LittleEndian(r,ro?.Length??0);BinaryPrimitives.WriteInt64LittleEndian(r.AsSpan(8),rw?.Length??0);r[16]=(byte)(share==null||shareRevoked?0:1);r[17]=(byte)(network?.Enabled==true?1:0);r[18]=(byte)(Observe==null?0:1);r[19]=(byte)(hostCmd==null||hostCmdRevoked?0:1);r[20]=(byte)(shm==null||shmRevoked?0:1);r[21]=(byte)Math.Clamp(cpus,1U,8U);return r;}
+        if(op==1&&bytes.Length==0&&off==0&&size==0){var r=new byte[24];BinaryPrimitives.WriteInt64LittleEndian(r,ro?.Length??0);BinaryPrimitives.WriteInt64LittleEndian(r.AsSpan(8),rw?.Length??0);r[16]=(byte)(share==null||shareRevoked?0:1);r[17]=(byte)(network?.Enabled==true?1:0);r[18]=(byte)(Observe==null?0:1);r[19]=(byte)(hostCmd==null||hostCmdRevoked?0:1);r[20]=(byte)(shm==null||shmRevoked?0:1);r[21]=(byte)Math.Clamp(cpus,1U,8U);r[22]=(byte)(compute==null||computeRevoked?0:1);return r;}
         if(op is 2 or 3 or 4){IBlock d=(op==2?ro:rw)??throw new UnauthorizedAccessException();if(off>(ulong)d.Length||size>(ulong)d.Length-off||off%512!=0||size%512!=0||size>Max||bytes.Length!=(op==4?size:0))throw new UnauthorizedAccessException();if(op==4){d.Write((long)off,bytes);return [];}var r=new byte[size];d.Read((long)off,r);return r;}
         if(op==5&&rw!=null&&bytes.Length==0&&off==0&&size==0){rw.Flush();return [];}
         if(op==7&&off==0&&size==0&&bytes.Length<=256*1024)return control(bytes);
         if(op==12&&off==0&&size==0&&bytes.Length<=256*1024){if(hostCmd==null||hostCmdRevoked){Interlocked.Increment(ref Denied);throw new UnauthorizedAccessException();}return hostCmd(bytes);}
         if(op==13&&off==0&&size==0&&bytes.Length<=256*1024){if(shm==null||shmRevoked){Interlocked.Increment(ref Denied);throw new UnauthorizedAccessException();}return shm(bytes);}
+        if(op==17&&off==0&&size==0&&bytes.Length<=256*1024){if(compute==null||computeRevoked){Interlocked.Increment(ref Denied);throw new UnauthorizedAccessException();}return compute(bytes);}
         throw new UnauthorizedAccessException();
     }
 }

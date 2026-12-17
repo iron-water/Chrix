@@ -287,6 +287,7 @@ int main(void){if(getpid()!=1)return 126;dir("/dev");mountfs("devtmpfs","/dev","
     ensure_mio_user();
     if(access("/chrix-host",R_OK)==0){dir("/newroot/usr/local/bin");copy("/chrix-host","/newroot/usr/local/bin/chrix-host",0755);}
     if(access("/chrix-shm",R_OK)==0){dir("/newroot/usr/local/bin");copy("/chrix-shm","/newroot/usr/local/bin/chrix-shm",0755);}
+    if(access("/chrix-compute",R_OK)==0){dir("/newroot/usr/local/bin");copy("/chrix-compute","/newroot/usr/local/bin/chrix-compute",0755);}
     if(job)copy("/job","/newroot/usr/local/lib/chrix/job",0600);
     if(sysinit)local_policy();
     if(sysinit&&!safe_reason){dir("/newroot/etc/systemd/system/multi-user.target.wants");enable("chrix-agent");enable("chrix-services");}
@@ -304,7 +305,7 @@ int main(void){if(getpid()!=1)return 126;dir("/dev");mountfs("devtmpfs","/dev","
         if(mount("/newroot/mnt/persist/upper","/newroot/mnt/old-upper",NULL,MS_BIND,NULL)==0)
             (void)mount(NULL,"/newroot/mnt/old-upper",NULL,MS_REMOUNT|MS_BIND|MS_RDONLY,NULL);
     }
-    mountfs("/dev","/newroot/dev",NULL,MS_MOVE,NULL);mountfs("/proc","/newroot/proc",NULL,MS_MOVE,NULL);mountfs("/sys","/newroot/sys",NULL,MS_MOVE,NULL);if(chdir("/newroot")||mount(".","/",NULL,MS_MOVE,NULL)||chroot(".")||chdir("/"))fail("switch root");dir("/dev/pts");mountfs("devpts","/dev/pts","devpts",MS_NOSUID|MS_NOEXEC,"gid=5,mode=620,ptmxmode=666");dir("/run");mountfs("tmpfs","/run","tmpfs",MS_NOSUID|MS_NODEV,"mode=755,size=32m");dir("/dev/shm");mountfs("tmpfs","/dev/shm","tmpfs",MS_NOSUID|MS_NODEV,"mode=1777,size=32m");
+    mountfs("/dev","/newroot/dev",NULL,MS_MOVE,NULL);mountfs("/proc","/newroot/proc",NULL,MS_MOVE,NULL);mountfs("/sys","/newroot/sys",NULL,MS_MOVE,NULL);if(chdir("/newroot")||mount(".","/",NULL,MS_MOVE,NULL)||chroot(".")||chdir("/"))fail("switch root");dir("/dev/pts");mountfs("devpts","/dev/pts","devpts",MS_NOSUID|MS_NOEXEC,"gid=5,mode=620,ptmxmode=666");dir("/run");mountfs("tmpfs","/run","tmpfs",MS_NOSUID|MS_NODEV,"mode=755,size=32m");dir("/dev/shm");mountfs("tmpfs","/dev/shm","tmpfs",MS_NOSUID|MS_NODEV,"mode=1777,size=32m");if(!sysinit&&access("/sys/fs/cgroup",F_OK)==0)(void)mount("cgroup2","/sys/fs/cgroup","cgroup2",MS_NOSUID|MS_NODEV|MS_NOEXEC,NULL);
     if(safe_reason){
         FILE *sf=fopen("/run/chrix-safe-mode","w");
         if(sf){fprintf(sf,"mode=safe\nreason=%s\nold_upper=/mnt/old-upper\npersist=/mnt/persist\n",safe_reason);fclose(sf);}

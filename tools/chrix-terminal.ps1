@@ -47,6 +47,20 @@ param(
     [string]$Proxy = "",
     [switch]$UseHostProxy,
     [string]$NoProxy = "",
+    [string]$EgressPolicy = "",
+    [ValidateSet("", "strict", "inject-only")]
+    [string]$EgressMode = "",
+    [string[]]$EgressAllow = @(),
+    [string[]]$EgressSecret = @(),
+    [string]$EgressUpstreamCa = "",
+    [switch]$EgressBlockDirect,
+    [string[]]$ComputeBridge = @(),
+    [int]$ComputeMaxConcurrency = 0,
+    [int]$ComputeMaxRps = 0,
+    [int]$ComputeMaxReqBytes = 0,
+    [int]$ComputeMaxRespBytes = 0,
+    [int]$ComputeTimeoutSec = 0,
+    [switch]$ComputeNoShm,
     [string]$Workdir = "",
     [string]$Command = "",
     [switch]$StayInShell,
@@ -177,6 +191,134 @@ function Resolve-ControlledForwards {
     return [pscustomobject]@{
         Specs              = @($normalized | Select-Object -Unique)
         HasPrivilegedPorts = $hasPrivileged
+    }
+}
+
+function Resolve-ComputeBridgeSpecs {
+    param(
+        [string[]]$Specs,
+        [int]$MaxConcurrency,
+        [int]$MaxRps,
+        [int]$MaxReqBytes,
+        [int]$MaxRespBytes,
+        [int]$TimeoutSec,
+        [bool]$NoShm
+    )
+    $rawList = @()
+    foreach ($item in $Specs) {
+        if ([string]::IsNullOrWhiteSpace($item)) { continue }
+        foreach ($tok in $item.Split(',', [System.StringSplitOptions]::RemoveEmptyEntries)) {
+            $t = $tok.Trim()
+            if ($t) { $rawList += $t }
+        }
+    }
+    $anyLimit = ($MaxConcurrency -gt 0 -or $MaxRps -gt 0 -or $MaxReqBytes -gt 0 -or $MaxRespBytes -gt 0 -or $TimeoutSec -gt 0 -or $NoShm)
+    if ($rawList.Count -eq 0) {
+        if ($anyLimit) {
+            throw "Compute bridge limits (-ComputeMax*/-ComputeTimeoutSec/-ComputeNoShm) require at least one explicit -ComputeBridge [NAME=]http://127.0.0.1:PORT[/PREFIX][@GUESTPORT] specification."
+        }
+        return [pscustomobject]@{
+            Enabled   = $false
+            RawSpecs  = @()
+            Endpoints = @()
+        }
+    }
+    if ($rawList.Count -gt 8) {
+        throw "Compute bridge supports at most 8 authorized endpoints."
+    }
+    if ($MaxConcurrency -ne 0 -and ($MaxConcurrency -lt 1 -or $MaxConcurrency -gt 16)) { throw "-ComputeMaxConcurrency must be 1..16." }
+    if ($MaxRps -ne 0 -and ($MaxRps -lt 1 -or $MaxRps -gt 1000)) { throw "-ComputeMaxRps must be 1..1000." }
+    if ($MaxReqBytes -ne 0 -and ($MaxReqBytes -lt 1024 -or $MaxReqBytes -gt 16777216)) { throw "-ComputeMaxReqBytes must be 1024..16777216." }
+    if ($MaxRespBytes -ne 0 -and ($MaxRespBytes -lt 1024 -or $MaxRespBytes -gt 67108864)) { throw "-ComputeMaxRespBytes must be 1024..67108864." }
+    if ($TimeoutSec -ne 0 -and ($TimeoutSec -lt 1 -or $TimeoutSec -gt 300)) { throw "-ComputeTimeoutSec must be 1..300." }
+
+    $seenNames = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::Ordinal)
+    $seenGuestPorts = New-Object System.Collections.Generic.HashSet[int]
+    $nextGuestPort = 18080
+    $parsed = @()
+
+    foreach ($raw in $rawList) {
+        $s = $raw.Trim()
+        $name = "default"
+        $rest = $s
+        $eq = $s.IndexOf('=')
+        if ($eq -gt 0) {
+            $left = $s.Substring(0, $eq)
+            if ($left -notmatch '://' ) {
+                $name = $left.Trim()
+                $rest = $s.Substring($eq + 1).Trim()
+            }
+        }
+        if ($name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$') {
+            throw "Invalid compute bridge endpoint name '$name' in -ComputeBridge '$raw'."
+        }
+        if (-not $seenNames.Add($name)) {
+            throw "Duplicate compute bridge endpoint name '$name'."
+        }
+        $guestPort = 0
+        $atIdx = $rest.LastIndexOf('@')
+        if ($atIdx -gt 0) {
+            $gpStr = $rest.Substring($atIdx + 1)
+            $rest = $rest.Substring(0, $atIdx)
+            if (-not [int]::TryParse($gpStr, [ref]$guestPort) -or $guestPort -lt 1024 -or $guestPort -gt 65535) {
+                throw "Invalid guest relay port '@$gpStr' in -ComputeBridge '$raw' (expected 1024..65535)."
+            }
+        }
+        if ($rest.Contains('..') -or $rest.Contains('\')) {
+            throw "-ComputeBridge target '$raw' must not contain path traversal or backslashes."
+        }
+        if ($rest -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://') {
+            $rest = "http://$rest"
+        }
+        [System.Uri]$uri = $null
+        if (-not [System.Uri]::TryCreate($rest, [System.UriKind]::Absolute, [ref]$uri)) {
+            throw "Invalid -ComputeBridge target '$raw'."
+        }
+        $scheme = $uri.Scheme.ToLowerInvariant()
+        if ($scheme -notin @("http", "tcp")) {
+            throw "Unsupported -ComputeBridge scheme '$scheme' in '$raw' (expected http or tcp)."
+        }
+        if (-not [string]::IsNullOrEmpty($uri.UserInfo) -or -not [string]::IsNullOrEmpty($uri.Query) -or -not [string]::IsNullOrEmpty($uri.Fragment)) {
+            throw "-ComputeBridge target '$raw' must not contain userinfo, query, or fragment."
+        }
+        if ($uri.Host -cne "127.0.0.1") {
+            throw "Refusing non-loopback -ComputeBridge target '$raw': only explicit 127.0.0.1:<port> host loopback endpoints are permitted (0.0.0.0, LAN, external IPs, and hostnames are rejected)."
+        }
+        if ($uri.Port -lt 1 -or $uri.Port -gt 65535 -or -not $rest.Contains(":$($uri.Port)")) {
+            throw "-ComputeBridge target '$raw' must specify an explicit port 1..65535."
+        }
+        $prefix = $uri.AbsolutePath
+        if ($prefix -eq "/") { $prefix = "" }
+        if ($prefix) {
+            if ($scheme -ne "http") {
+                throw "tcp -ComputeBridge target '$raw' cannot include a path prefix."
+            }
+            $prefix = $prefix.TrimEnd('/')
+            if ($prefix -notmatch '^/(?!/)[!-~]{0,2047}$' -or $prefix.Contains('..') -or $prefix.Contains('\')) {
+                throw "Invalid path prefix '$prefix' in -ComputeBridge '$raw'."
+            }
+        }
+        if ($guestPort -eq 0) {
+            while ($seenGuestPorts.Contains($nextGuestPort)) { $nextGuestPort++ }
+            $guestPort = $nextGuestPort++
+        }
+        if (-not $seenGuestPorts.Add($guestPort)) {
+            throw "Duplicate compute bridge guest port $guestPort."
+        }
+        $parsed += [pscustomobject]@{
+            name         = $name
+            scheme       = $scheme
+            hostTarget   = "127.0.0.1:$($uri.Port)"
+            pathPrefix   = $prefix
+            guestPort    = $guestPort
+            guestSocket  = "/run/chrix-compute/$name.sock"
+            guestBaseUrl = if ($scheme -eq "http") { "http://127.0.0.1:${guestPort}${prefix}" } else { "tcp://127.0.0.1:${guestPort}" }
+        }
+    }
+    return [pscustomobject]@{
+        Enabled   = $true
+        RawSpecs  = @($rawList)
+        Endpoints = @($parsed)
     }
 }
 
@@ -522,13 +664,43 @@ function Set-JsonProperty {
     }
 }
 
-# Validate all controlled F0.4 arguments upfront (applies to -InstallProfile, -PrintPlan, and live launch).
+# Validate all controlled F0.4 / F2.2 arguments upfront (applies to -InstallProfile, -PrintPlan, and live launch).
 $shareSpec = Resolve-ControlledShare -RwPath $ShareRw -RoPath $ShareRo
 $forwardSpec = Resolve-ControlledForwards -Specs $Forward -AllowNonLoopback ([bool]$AllowNonLoopbackForward) -IsOffline ([bool]$Offline)
 $detachKeyResolved = Resolve-DetachKeySpec -Spec $DetachKey
 $explicitEnvMap = Parse-ExplicitEnvPairs -Pairs $Env
 $passEnvList = Validate-PassEnvNames -Names $PassEnv
 $proxySpec = Resolve-ProxyConfiguration -ExplicitProxy $Proxy -FromHostProxy ([bool]$UseHostProxy) -ExplicitNoProxy $NoProxy -IsOffline ([bool]$Offline)
+$computeSpec = Resolve-ComputeBridgeSpecs -Specs $ComputeBridge -MaxConcurrency $ComputeMaxConcurrency -MaxRps $ComputeMaxRps -MaxReqBytes $ComputeMaxReqBytes -MaxRespBytes $ComputeMaxRespBytes -TimeoutSec $ComputeTimeoutSec -NoShm ([bool]$ComputeNoShm)
+
+$egressAllowList = @($EgressAllow | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
+$egressSecretList = @($EgressSecret | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
+$egressPolicyFull = ""
+if ($EgressPolicy) {
+    if (-not (Test-Path -LiteralPath $EgressPolicy -PathType Leaf)) {
+        throw "Egress policy file not found: $EgressPolicy"
+    }
+    $egressPolicyFull = (Resolve-Path -LiteralPath $EgressPolicy).Path
+}
+$egressUpstreamCaFull = ""
+if ($EgressUpstreamCa) {
+    if (-not (Test-Path -LiteralPath $EgressUpstreamCa -PathType Leaf)) {
+        throw "Egress upstream CA file not found: $EgressUpstreamCa"
+    }
+    $egressUpstreamCaFull = (Resolve-Path -LiteralPath $EgressUpstreamCa).Path
+}
+foreach ($secSpec in $egressSecretList) {
+    if ($secSpec -notmatch '^[A-Za-z0-9._-]+=(vault|env):') {
+        throw "Invalid -EgressSecret '$secSpec': secret source must use 'vault:NAME' or 'env:VAR' (plaintext secrets are disallowed)."
+    }
+}
+$egressRequested = [bool]($egressPolicyFull -or $EgressMode -or ($egressAllowList.Count -gt 0) -or ($egressSecretList.Count -gt 0) -or $egressUpstreamCaFull -or $EgressBlockDirect)
+if ($Offline -and $egressRequested) {
+    throw "Cannot combine -Offline with -Egress* options."
+}
+if (($Proxy -or $UseHostProxy) -and $egressRequested) {
+    throw "Cannot combine -Proxy/-UseHostProxy with -Egress* options; use -Egress* for the host Secret-Injecting Egress Proxy."
+}
 
 if ($Workdir) {
     if (-not $Workdir.StartsWith("/") -or $Workdir -match '[\r\n\x00]') {
@@ -590,6 +762,19 @@ if ($InstallProfile) {
     if ($Proxy) { $cmdParts += @("-Proxy", (ConvertTo-Win32ArgQuoted $Proxy)) }
     if ($UseHostProxy) { $cmdParts += "-UseHostProxy" }
     if ($NoProxy) { $cmdParts += @("-NoProxy", (ConvertTo-Win32ArgQuoted $NoProxy)) }
+    if ($egressPolicyFull) { $cmdParts += @("-EgressPolicy", (ConvertTo-Win32ArgQuoted $egressPolicyFull)) }
+    if ($EgressMode) { $cmdParts += @("-EgressMode", $EgressMode) }
+    foreach ($ea in $egressAllowList) { $cmdParts += @("-EgressAllow", (ConvertTo-Win32ArgQuoted $ea)) }
+    foreach ($es in $egressSecretList) { $cmdParts += @("-EgressSecret", (ConvertTo-Win32ArgQuoted $es)) }
+    if ($egressUpstreamCaFull) { $cmdParts += @("-EgressUpstreamCa", (ConvertTo-Win32ArgQuoted $egressUpstreamCaFull)) }
+    if ($EgressBlockDirect) { $cmdParts += "-EgressBlockDirect" }
+    foreach ($cb in $computeSpec.RawSpecs) { $cmdParts += @("-ComputeBridge", (ConvertTo-Win32ArgQuoted $cb)) }
+    if ($ComputeMaxConcurrency -gt 0) { $cmdParts += @("-ComputeMaxConcurrency", "$ComputeMaxConcurrency") }
+    if ($ComputeMaxRps -gt 0) { $cmdParts += @("-ComputeMaxRps", "$ComputeMaxRps") }
+    if ($ComputeMaxReqBytes -gt 0) { $cmdParts += @("-ComputeMaxReqBytes", "$ComputeMaxReqBytes") }
+    if ($ComputeMaxRespBytes -gt 0) { $cmdParts += @("-ComputeMaxRespBytes", "$ComputeMaxRespBytes") }
+    if ($ComputeTimeoutSec -gt 0) { $cmdParts += @("-ComputeTimeoutSec", "$ComputeTimeoutSec") }
+    if ($ComputeNoShm) { $cmdParts += "-ComputeNoShm" }
     if ($Workdir) { $cmdParts += @("-Workdir", (ConvertTo-Win32ArgQuoted $Workdir)) }
     if ($Command) { $cmdParts += @("-Command", (ConvertTo-Win32ArgQuoted $Command)) }
     if ($StayInShell) { $cmdParts += "-StayInShell" }
@@ -748,6 +933,12 @@ $effectiveForwards = if ($forwardBound) {
 if ($effectiveOffline -and ($Proxy -or $UseHostProxy)) {
     throw "Environment '$EnvName' is offline; cannot configure -Proxy/-UseHostProxy."
 }
+$savedEgressPolicy = if ($savedMeta -and $savedMeta.PSObject.Properties.Match("EgressPolicy").Count -gt 0 -and $savedMeta.EgressPolicy) { [string]$savedMeta.EgressPolicy } else { "" }
+$effectiveEgressPolicy = if ($egressPolicyFull) { $egressPolicyFull } else { $savedEgressPolicy }
+$egressEnabled = [bool]($egressRequested -or $effectiveEgressPolicy)
+if ($effectiveOffline -and $egressEnabled) {
+    throw "Environment '$EnvName' is offline; cannot enable egress policy."
+}
 if (-not $shareBound -and $effectiveShare) {
     $shareSpec = [pscustomobject]@{
         Path      = $effectiveShare
@@ -763,6 +954,19 @@ if ($hostInfo.HasLargePagePrivilege) { $startArgsPreview += "--large-pages" }
 if ($hostInfo.HasIncreaseBasePriorityPrivilege -or $hostInfo.IsElevated) { $startArgsPreview += @("--priority", "above-normal") }
 if (-not $effectiveOffline) { $startArgsPreview += "--net-fast" }
 if ($AllowNonLoopbackForward) { $startArgsPreview += "--allow-non-loopback-forward" }
+if ($egressPolicyFull) { $startArgsPreview += @("--egress-policy", $egressPolicyFull) }
+if ($EgressMode) { $startArgsPreview += @("--egress-mode", $EgressMode) }
+foreach ($ea in $egressAllowList) { $startArgsPreview += @("--egress-allow", $ea) }
+foreach ($es in $egressSecretList) { $startArgsPreview += @("--egress-secret", $es) }
+if ($egressUpstreamCaFull) { $startArgsPreview += @("--egress-upstream-ca", $egressUpstreamCaFull) }
+if ($EgressBlockDirect) { $startArgsPreview += "--egress-block-direct" }
+foreach ($cb in $computeSpec.RawSpecs) { $startArgsPreview += @("--compute-bridge", $cb) }
+if ($ComputeMaxConcurrency -gt 0) { $startArgsPreview += @("--compute-max-concurrency", "$ComputeMaxConcurrency") }
+if ($ComputeMaxRps -gt 0) { $startArgsPreview += @("--compute-max-rps", "$ComputeMaxRps") }
+if ($ComputeMaxReqBytes -gt 0) { $startArgsPreview += @("--compute-max-req-bytes", "$ComputeMaxReqBytes") }
+if ($ComputeMaxRespBytes -gt 0) { $startArgsPreview += @("--compute-max-resp-bytes", "$ComputeMaxRespBytes") }
+if ($ComputeTimeoutSec -gt 0) { $startArgsPreview += @("--compute-timeout", "$ComputeTimeoutSec") }
+if ($ComputeNoShm) { $startArgsPreview += "--compute-no-shm" }
 
 $shellArgs = @("shell", $EnvName)
 if ($detachKeyResolved -ne "none") {
@@ -801,6 +1005,18 @@ if ($proxySpec.NoProxy) {
     $sessionEnv["NO_PROXY"] = $proxySpec.NoProxy
     $sessionEnv["no_proxy"] = $proxySpec.NoProxy
 }
+if ($computeSpec.Enabled) {
+    $httpEp = $computeSpec.Endpoints | Where-Object { $_.scheme -eq "http" } | Select-Object -First 1
+    $firstEp = $computeSpec.Endpoints | Select-Object -First 1
+    if ($httpEp) { $sessionEnv["CHRIX_LOCAL_LLM_BASE_URL"] = $httpEp.guestBaseUrl }
+    if ($firstEp) { $sessionEnv["CHRIX_COMPUTE_SOCKET"] = $firstEp.guestSocket }
+    $sessionEnv["CHRIX_COMPUTE_ENDPOINTS"] = (@($computeSpec.Endpoints | ForEach-Object { $_.name }) -join ",")
+    foreach ($cep in $computeSpec.Endpoints) {
+        $tag = ($cep.name -replace '[^A-Za-z0-9]', '_').ToUpperInvariant()
+        if ($cep.scheme -eq "http") { $sessionEnv["CHRIX_COMPUTE_${tag}_URL"] = $cep.guestBaseUrl }
+        $sessionEnv["CHRIX_COMPUTE_${tag}_SOCKET"] = $cep.guestSocket
+    }
+}
 foreach ($name in $passEnvList) {
     $val = [Environment]::GetEnvironmentVariable($name)
     if (-not [string]::IsNullOrEmpty($val)) {
@@ -836,6 +1052,25 @@ if ($PrintPlan) {
         forwards         = @($effectiveForwards)
         proxy            = (Get-RedactedUrlForDisplay -Url $proxySpec.GuestProxy)
         noProxy          = $proxySpec.NoProxy
+        egress           = [pscustomobject]@{
+            enabled        = $egressEnabled
+            policyFile     = $effectiveEgressPolicy
+            mode           = if ($EgressMode) { $EgressMode } elseif ($egressEnabled) { "default" } else { "disabled" }
+            allowRules     = @($egressAllowList)
+            secretSpecs    = @($egressSecretList)
+            upstreamCaFile = $egressUpstreamCaFull
+            blockDirect    = [bool]$EgressBlockDirect
+        }
+        computeBridge    = [pscustomobject]@{
+            enabled        = $computeSpec.Enabled
+            shmEnabled     = ($computeSpec.Enabled -and -not $ComputeNoShm)
+            endpoints      = @($computeSpec.Endpoints)
+            maxConcurrency = $ComputeMaxConcurrency
+            maxRps         = $ComputeMaxRps
+            maxReqBytes    = $ComputeMaxReqBytes
+            maxRespBytes   = $ComputeMaxRespBytes
+            timeoutSec     = $ComputeTimeoutSec
+        }
         magpieSync       = [pscustomobject]@{
             enabled   = $magpieSync.Enabled
             connected = $magpieSync.Connected
@@ -963,6 +1198,72 @@ if ($proxySpec.GuestProxy) {
     Write-Host "[chrix] -UseHostProxy: no host proxy configured; leaving guest proxy unset." -ForegroundColor DarkGray
 }
 
+$egressStatus = $null
+if ($egressEnabled) {
+    $egRaw = & $chrixExe egress status $EnvName 2>$null
+    if ($LASTEXITCODE -eq 0 -and $egRaw) {
+        $egressStatus = ($egRaw | Out-String | ConvertFrom-Json -Depth 8)
+    } elseif ($weStarted) {
+        throw "Host Secret-Injecting Egress Proxy failed to report status for '$EnvName'."
+    }
+}
+if ($egressStatus -and $egressStatus.enabled -and $egressStatus.proxyUrl) {
+    $epUrl = [string]$egressStatus.proxyUrl
+    $sessionEnv["HTTP_PROXY"] = $epUrl
+    $sessionEnv["HTTPS_PROXY"] = $epUrl
+    $sessionEnv["http_proxy"] = $epUrl
+    $sessionEnv["https_proxy"] = $epUrl
+    $egNoProxy = if ($NoProxy) { "localhost,127.0.0.1,$NoProxy" } else { "localhost,127.0.0.1" }
+    $sessionEnv["NO_PROXY"] = $egNoProxy
+    $sessionEnv["no_proxy"] = $egNoProxy
+    if ($egressStatus.caPem) {
+        $sessionEnv["SSL_CERT_FILE"] = "/run/chrix-session/ca-bundle.pem"
+        $sessionEnv["CURL_CA_BUNDLE"] = "/run/chrix-session/ca-bundle.pem"
+        $sessionEnv["REQUESTS_CA_BUNDLE"] = "/run/chrix-session/ca-bundle.pem"
+        $sessionEnv["NODE_EXTRA_CA_CERTS"] = "/run/chrix-session/egress-ca.pem"
+    }
+    if ($egressStatus.rules) {
+        foreach ($r in @($egressStatus.rules)) {
+            $ge = if ($r.PSObject.Properties.Match("guestEnv").Count -gt 0) { [string]$r.guestEnv } else { "" }
+            $ph = if ($r.PSObject.Properties.Match("placeholder").Count -gt 0) { [string]$r.placeholder } else { "" }
+            if ($ge -and $ph -and (Test-ValidEnvVarName -Name $ge)) {
+                $sessionEnv[$ge] = $ph
+            }
+        }
+    }
+    Write-Host "[chrix] secret-egress-proxy -> $epUrl (mode=$($egressStatus.mode), rules=$(@($egressStatus.rules).Count), blockDirect=$($egressStatus.blockDirectEgress))" -ForegroundColor DarkGray
+}
+
+$computeStatus = $null
+if ($computeSpec.Enabled) {
+    $cbRaw = & $chrixExe compute status $EnvName 2>$null
+    if ($LASTEXITCODE -eq 0 -and $cbRaw) {
+        $computeStatus = ($cbRaw | Out-String | ConvertFrom-Json -Depth 8)
+    } elseif ($weStarted) {
+        throw "Host Compute Bridge failed to report status for '$EnvName'."
+    }
+}
+if ($computeStatus -and $computeStatus.enabled -and $computeStatus.endpoints) {
+    $brokerEps = @($computeStatus.endpoints)
+    $httpBrokerEp = $brokerEps | Where-Object { $_.scheme -eq "http" } | Select-Object -First 1
+    $firstBrokerEp = $brokerEps | Select-Object -First 1
+    if ($httpBrokerEp) { $sessionEnv["CHRIX_LOCAL_LLM_BASE_URL"] = [string]$httpBrokerEp.guestBaseUrl }
+    if ($firstBrokerEp) { $sessionEnv["CHRIX_COMPUTE_SOCKET"] = [string]$firstBrokerEp.guestSocket }
+    $sessionEnv["CHRIX_COMPUTE_ENDPOINTS"] = (@($brokerEps | ForEach-Object { [string]$_.name }) -join ",")
+    foreach ($bep in $brokerEps) {
+        $bName = [string]$bep.name
+        $bPort = [int]$bep.guestPort
+        $bSock = [string]$bep.guestSocket
+        $tag = ($bName -replace '[^A-Za-z0-9]', '_').ToUpperInvariant()
+        if ([string]$bep.scheme -eq "http") { $sessionEnv["CHRIX_COMPUTE_${tag}_URL"] = [string]$bep.guestBaseUrl }
+        $sessionEnv["CHRIX_COMPUTE_${tag}_SOCKET"] = $bSock
+        $relayCmd = "mkdir -p /run/chrix-compute && chmod 0755 /run/chrix-compute && if [ -x /usr/local/bin/chrix-compute ]; then pidf=/run/chrix-compute/${bName}.pid; if [ ! -s `"`$pidf`" ] || ! kill -0 `$(cat `"`$pidf`" 2>/dev/null) 2>/dev/null; then rm -f /run/chrix-compute/${bName}.ready; nohup /usr/local/bin/chrix-compute relay --endpoint $(ConvertTo-PosixSingleQuoted -Value $bName) --listen 127.0.0.1:${bPort} --unix $(ConvertTo-PosixSingleQuoted -Value $bSock) --ready-file /run/chrix-compute/${bName}.ready >/run/chrix-compute/${bName}.log 2>&1 </dev/null & echo `$! > `"`$pidf`"; for _ in 1 2 3 4 5 6 7 8 9 10; do [ -f /run/chrix-compute/${bName}.ready ] && break; sleep 0.05; done; fi; fi"
+        & $chrixExe exec $EnvName $relayCmd --timeout 10 *> $null
+    }
+    $epSummary = (@($brokerEps | ForEach-Object { "$($_.name)=$($_.guestBaseUrl) ($($_.guestSocket))" })) -join ", "
+    Write-Host "[chrix] compute-bridge -> $epSummary (shm=$($computeStatus.shmEnabled))" -ForegroundColor DarkGray
+}
+
 # Stage RAM-only session bootstrap in /run/chrix-session/next.sh via existing `chrix put` + `chrix exec`.
 # Never passes secret values on Windows or Linux command lines, never writes them to overlay.ext4,
 # and unlinks next.sh on the very first line when bash -i sources it.
@@ -1034,6 +1335,22 @@ if ($LASTEXITCODE -eq 0) {
         }
     } finally {
         if (Test-Path -LiteralPath $tmpLocal) { Remove-Item -LiteralPath $tmpLocal -Force -ErrorAction SilentlyContinue }
+    }
+
+    if ($egressStatus -and $egressStatus.enabled -and $egressStatus.caPem) {
+        $tmpCa = Join-Path ([System.IO.Path]::GetTempPath()) "chrix-egress-ca-$sessionScriptId.pem"
+        $stagedCa = "/run/chrix-session/ca-$sessionScriptId.pem"
+        try {
+            $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+            [System.IO.File]::WriteAllText($tmpCa, ([string]$egressStatus.caPem).TrimEnd() + "`n", $utf8NoBom)
+            & $chrixExe put $EnvName $tmpCa $stagedCa *> $null
+            if ($LASTEXITCODE -eq 0) {
+                $caCmd = "chown mio:mio $stagedCa && chmod 0644 $stagedCa && mv -f $stagedCa /run/chrix-session/egress-ca.pem && (cat /etc/ssl/certs/ca-certificates.crt /run/chrix-session/egress-ca.pem 2>/dev/null || cp /run/chrix-session/egress-ca.pem /run/chrix-session/ca-bundle.pem) > /run/chrix-session/ca-bundle.pem && chown mio:mio /run/chrix-session/ca-bundle.pem && chmod 0644 /run/chrix-session/ca-bundle.pem"
+                & $chrixExe exec $EnvName $caCmd --timeout 10 *> $null
+            }
+        } finally {
+            if (Test-Path -LiteralPath $tmpCa) { Remove-Item -LiteralPath $tmpCa -Force -ErrorAction SilentlyContinue }
+        }
     }
 
     if ($magpieSync.Enabled -and $magpieSync.PayloadJson) {

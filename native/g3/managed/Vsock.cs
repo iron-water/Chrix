@@ -7,7 +7,7 @@ namespace Chrix.Devices;
 // Packet counters use modulo-2^32 credit arithmetic; queues and frames are bounded.
 internal sealed class VsockDevice:Virtio
 {
-    internal const uint ControlPort=4040,HostCmdPort=4041,ShmPort=4042;
+    internal const uint ControlPort=4040,HostCmdPort=4041,ShmPort=4042,ComputePort=4043;
     const uint Window=256*1024;const int Header=44,Chunk=4096;
     readonly Dictionary<uint,Func<byte[],byte[]>> ports=[];
     sealed class Flow(uint dst,uint peer) {
@@ -19,10 +19,11 @@ internal sealed class VsockDevice:Virtio
     readonly LinkedList<Flow> sending=[]; // one entry per flow with pending stream bytes
     internal long Frames,Denials,Messages;
 
-    internal VsockDevice(Func<byte[],byte[]> service,Func<byte[],byte[]>? hostCmd=null,Func<byte[],byte[]>? shm=null):base(19,3,0){
+    internal VsockDevice(Func<byte[],byte[]> service,Func<byte[],byte[]>? hostCmd=null,Func<byte[],byte[]>? shm=null,Func<byte[],byte[]>? compute=null):base(19,3,0){
         ports[ControlPort]=service;
         if(hostCmd!=null)ports[HostCmdPort]=hostCmd;
         if(shm!=null)ports[ShmPort]=shm;
+        if(compute!=null)ports[ComputePort]=compute;
     }
 
     protected override uint Config(uint off,int size)=>off==0?3U:0;

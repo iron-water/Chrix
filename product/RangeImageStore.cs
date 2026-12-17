@@ -237,6 +237,179 @@ internal static class RangeImageStore
         return new RangeBlock(m, dir);
     }
 
+    internal static RangeManifest EnsureCachedManifest(RangeManifest manifest, string? urlOverride = null)
+    {
+        string? url = urlOverride ?? manifest.SourceUrl;
+        var pinned = url != null ? manifest with { SourceUrl = ValidateUrl(url).AbsoluteUri } : manifest;
+        ValidateManifest(pinned);
+        Directory.CreateDirectory(Workspace.Home); NotLink(Workspace.Home);
+        Directory.CreateDirectory(CacheRoot); NotLink(CacheRoot);
+        string dir = EntryDir(pinned.Sha256);
+        Directory.CreateDirectory(dir); NotLink(dir);
+        string metaPath = Path.Combine(dir, "manifest.json");
+        string sparsePath = Path.Combine(dir, "image.sparse");
+        string bmpPath = Path.Combine(dir, "chunks.bitmap");
+        NotLink(metaPath); NotLink(sparsePath); NotLink(bmpPath);
+
+        if (File.Exists(metaPath))
+        {
+            var existing = JsonSerializer.Deserialize<RangeManifest>(File.ReadAllBytes(metaPath))
+                ?? throw new InvalidDataException("corrupt cached range manifest");
+            ValidateManifest(existing);
+            if (!existing.Sha256.Equals(pinned.Sha256, StringComparison.OrdinalIgnoreCase)
+                || existing.Bytes != pinned.Bytes
+                || existing.ChunkSize != pinned.ChunkSize
+                || existing.Architecture != pinned.Architecture
+                || existing.Format != pinned.Format
+                || existing.Chunks.Length != pinned.Chunks.Length
+                || !existing.Chunks.SequenceEqual(pinned.Chunks, StringComparer.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException("cached range manifest digest mismatch for " + pinned.Sha256);
+            }
+            if (pinned.SourceUrl == null && existing.SourceUrl != null)
+                pinned = pinned with { SourceUrl = ValidateUrl(existing.SourceUrl).AbsoluteUri };
+        }
+
+        if (!File.Exists(sparsePath))
+        {
+            using var sparse = new FileStream(sparsePath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+            if (OperatingSystem.IsWindows())
+                DeviceIoControl(sparse.SafeFileHandle, FsctlSetSparse, 0, 0, 0, 0, out _, 0);
+            sparse.SetLength(pinned.Bytes);
+            sparse.Flush(true);
+        }
+        else if (new FileInfo(sparsePath).Length != pinned.Bytes)
+        {
+            throw new InvalidDataException("cached sparse image length mismatch");
+        }
+        if (!File.Exists(bmpPath))
+        {
+            int bmpLen = (pinned.Chunks.Length + 7) / 8;
+            File.WriteAllBytes(bmpPath, new byte[bmpLen]);
+        }
+        else if (new FileInfo(bmpPath).Length != (pinned.Chunks.Length + 7) / 8)
+        {
+            throw new InvalidDataException("cached chunk bitmap length mismatch");
+        }
+
+        string tmp = metaPath + "." + Guid.NewGuid().ToString("N") + ".part";
+        try
+        {
+            File.WriteAllBytes(tmp, JsonSerializer.SerializeToUtf8Bytes(pinned, Workspace.Json));
+            File.Move(tmp, metaPath, true);
+        }
+        finally { if (File.Exists(tmp)) File.Delete(tmp); }
+        return pinned;
+    }
+
+    internal static (bool Exists, bool Sparse, int CachedChunks, int TotalChunks, string CacheDir) GetCacheEntryStats(RangeManifest manifest)
+    {
+        ValidateManifest(manifest);
+        string dir = EntryDir(manifest.Sha256);
+        string sparsePath = Path.Combine(dir, "image.sparse");
+        string bmpPath = Path.Combine(dir, "chunks.bitmap");
+        if (!Directory.Exists(dir) || !File.Exists(sparsePath) || !File.Exists(bmpPath))
+            return (false, false, 0, manifest.Chunks.Length, dir);
+        NotLink(CacheRoot); NotLink(dir); NotLink(sparsePath); NotLink(bmpPath);
+        byte[] bmp = File.ReadAllBytes(bmpPath);
+        if (bmp.Length != (manifest.Chunks.Length + 7) / 8)
+            throw new InvalidDataException("cached chunk bitmap length mismatch");
+        int cached = 0;
+        for (int i = 0; i < manifest.Chunks.Length; i++)
+            if ((bmp[i >> 3] & (1 << (i & 7))) != 0) cached++;
+        return (true, IsSparse(sparsePath), cached, manifest.Chunks.Length, dir);
+    }
+
+    internal static int VerifyCachedChunksOnDisk(RangeManifest manifest)
+    {
+        ValidateManifest(manifest);
+        string dir = EntryDir(manifest.Sha256);
+        string sparsePath = Path.Combine(dir, "image.sparse");
+        string bmpPath = Path.Combine(dir, "chunks.bitmap");
+        if (!Directory.Exists(dir) || !File.Exists(sparsePath) || !File.Exists(bmpPath))
+            return 0;
+        NotLink(CacheRoot); NotLink(dir); NotLink(sparsePath); NotLink(bmpPath);
+        byte[] bmp = File.ReadAllBytes(bmpPath);
+        if (bmp.Length != (manifest.Chunks.Length + 7) / 8)
+            throw new InvalidDataException("cached chunk bitmap length mismatch");
+        using var fs = new FileStream(sparsePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (fs.Length != manifest.Bytes)
+            throw new InvalidDataException("cached sparse image length mismatch");
+        byte[] buf = new byte[manifest.ChunkSize];
+        int verified = 0;
+        for (int i = 0; i < manifest.Chunks.Length; i++)
+        {
+            if ((bmp[i >> 3] & (1 << (i & 7))) == 0) continue;
+            long start = (long)i * manifest.ChunkSize;
+            int want = (int)Math.Min(manifest.ChunkSize, manifest.Bytes - start);
+            fs.Position = start;
+            fs.ReadExactly(buf.AsSpan(0, want));
+            string actual = Convert.ToHexStringLower(SHA256.HashData(buf.AsSpan(0, want)));
+            if (!actual.Equals(manifest.Chunks[i], StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"cached sparse chunk {i} SHA-256 mismatch: expected {manifest.Chunks[i]}, got {actual}");
+            verified++;
+        }
+        return verified;
+    }
+
+    internal static string FetchVerifiedBlob(string url, string expectedSha256, long expectedBytes, string subdir = "blobs")
+    {
+        var uri = ValidateUrl(url);
+        if (!Hex64.IsMatch(expectedSha256)) throw new InvalidDataException("invalid expected blob SHA-256");
+        if (expectedBytes is <= 0 or > 128L << 20) throw new InvalidDataException("expected blob size out of bounds");
+        Directory.CreateDirectory(Workspace.Home); NotLink(Workspace.Home);
+        Directory.CreateDirectory(CacheRoot); NotLink(CacheRoot);
+        string dir = Path.Combine(CacheRoot, subdir);
+        Directory.CreateDirectory(dir); NotLink(dir);
+        string dst = Path.Combine(dir, expectedSha256.ToLowerInvariant() + ".bin");
+        NotLink(dst);
+        if (File.Exists(dst))
+        {
+            using var existing = new FileStream(dst, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (existing.Length == expectedBytes && Convert.ToHexStringLower(SHA256.HashData(existing)).Equals(expectedSha256, StringComparison.OrdinalIgnoreCase))
+                return dst;
+            throw new InvalidDataException("cached blob digest or length mismatch: " + dst);
+        }
+        using var handler = new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, ConnectTimeout = TimeSpan.FromSeconds(15) };
+        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(60) };
+        using var req = new HttpRequestMessage(HttpMethod.Get, uri);
+        using var rsp = client.Send(req, HttpCompletionOption.ResponseHeadersRead);
+        if (rsp.StatusCode != HttpStatusCode.OK)
+            throw new IOException($"HTTP blob fetch refused: status {(int)rsp.StatusCode}");
+        if (rsp.Content.Headers.ContentLength is long cl && cl != expectedBytes)
+            throw new InvalidDataException($"HTTP blob Content-Length mismatch: expected {expectedBytes}, got {cl}");
+
+        string tmp = dst + "." + Guid.NewGuid().ToString("N") + ".part";
+        try
+        {
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            using (var s = rsp.Content.ReadAsStream())
+            using (var f = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                byte[] buf = new byte[65536];
+                long gotTotal = 0;
+                while (gotTotal < expectedBytes)
+                {
+                    int want = (int)Math.Min(buf.Length, expectedBytes - gotTotal);
+                    int n = s.Read(buf, 0, want);
+                    if (n <= 0) throw new InvalidDataException($"truncated HTTP blob: expected {expectedBytes}, got {gotTotal}");
+                    f.Write(buf, 0, n);
+                    hash.AppendData(buf, 0, n);
+                    gotTotal += n;
+                }
+                if (s.ReadByte() != -1)
+                    throw new InvalidDataException("oversized HTTP blob exceeds expected length");
+                f.Flush(true);
+            }
+            string actual = Convert.ToHexStringLower(hash.GetHashAndReset());
+            if (!actual.Equals(expectedSha256, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"HTTP blob SHA-256 mismatch: expected {expectedSha256}, got {actual}");
+            File.Move(tmp, dst, true);
+            return dst;
+        }
+        finally { if (File.Exists(tmp)) File.Delete(tmp); }
+    }
+
     internal static RangeBlock OpenBlockFromManifest(string manifestPath, string url, string cacheDir)
     {
         var uri = ValidateUrl(url);
@@ -267,20 +440,23 @@ internal sealed class RangeBlock : IBlock
     readonly FileStream sparse;
     readonly FileStream bitmapFile;
     readonly byte[] bitmap;
-    readonly HttpClient http;
-    readonly Uri sourceUri;
+    readonly bool[] verifiedInSession;
+    readonly HttpClient? http;
+    readonly Uri? sourceUri;
     readonly object gate = new();
 
     internal long FetchedChunks { get; private set; }
     internal long CacheHitChunks { get; private set; }
     internal long FetchedBytes { get; private set; }
+    internal int TotalChunks => manifest.Chunks.Length;
+    internal Exception? IntegrityFailure { get; private set; }
     internal bool IsSparseFile => RangeImageStore.IsSparse(sparse.Name);
 
     internal RangeBlock(RangeManifest manifest, string cacheDir)
     {
         RangeImageStore.ValidateManifest(manifest);
         this.manifest = manifest;
-        sourceUri = RangeImageStore.ValidateUrl(manifest.SourceUrl ?? throw new InvalidDataException("range manifest has no pinned URL"));
+        sourceUri = manifest.SourceUrl != null ? RangeImageStore.ValidateUrl(manifest.SourceUrl) : null;
         string sparsePath = Path.Combine(cacheDir, "image.sparse");
         string bmpPath = Path.Combine(cacheDir, "chunks.bitmap");
         if (File.GetAttributes(sparsePath).HasFlag(FileAttributes.ReparsePoint) ||
@@ -301,15 +477,19 @@ internal sealed class RangeBlock : IBlock
         }
         bitmap = new byte[expectedBmp];
         bitmapFile.ReadExactly(bitmap);
+        verifiedInSession = new bool[manifest.Chunks.Length];
         // Strictly no automatic redirects (prevents origin/scheme downgrade); no proxy bypass surprises.
-        var handler = new SocketsHttpHandler
+        if (sourceUri != null)
         {
-            AllowAutoRedirect = false,
-            UseCookies = false,
-            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-            ConnectTimeout = TimeSpan.FromSeconds(15),
-        };
-        http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
+            var handler = new SocketsHttpHandler
+            {
+                AllowAutoRedirect = false,
+                UseCookies = false,
+                PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+                ConnectTimeout = TimeSpan.FromSeconds(15),
+            };
+            http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
+        }
     }
 
     public long Length => manifest.Bytes;
@@ -327,6 +507,8 @@ internal sealed class RangeBlock : IBlock
 
     void FetchAndVerifyChunk(int idx)
     {
+        if (sourceUri == null || http == null)
+            throw new IOException($"range manifest has no pinned URL; cannot fetch uncached chunk {idx}");
         long start = (long)idx * manifest.ChunkSize;
         int want = (int)Math.Min(manifest.ChunkSize, manifest.Bytes - start);
         long end = start + want - 1;
@@ -338,7 +520,7 @@ internal sealed class RangeBlock : IBlock
         if (rsp.StatusCode == HttpStatusCode.PartialContent)
         {
             var cr = rsp.Content.Headers.ContentRange;
-            if (cr == null || cr.Unit != "bytes" || cr.From != start || cr.To != end || (cr.Length.HasValue && cr.Length.Value != manifest.Bytes))
+            if (cr == null || cr.Unit != "bytes" || cr.From != start || cr.To != end || !cr.Length.HasValue || cr.Length.Value != manifest.Bytes)
                 throw new InvalidDataException($"HTTP Content-Range mismatch for chunk {idx}");
         }
         else if (rsp.StatusCode == HttpStatusCode.OK && start == 0 && want == manifest.Bytes)
@@ -375,8 +557,22 @@ internal sealed class RangeBlock : IBlock
         sparse.Write(chunk, 0, want);
         sparse.Flush(true);
         MarkChunk(idx);
+        verifiedInSession[idx] = true;
         FetchedChunks++;
         FetchedBytes += want;
+    }
+
+    void VerifyCachedChunk(int idx)
+    {
+        long start = (long)idx * manifest.ChunkSize;
+        int want = (int)Math.Min(manifest.ChunkSize, manifest.Bytes - start);
+        byte[] chunk = new byte[want];
+        sparse.Position = start;
+        sparse.ReadExactly(chunk);
+        string actualHash = Convert.ToHexStringLower(SHA256.HashData(chunk));
+        if (!actualHash.Equals(manifest.Chunks[idx], StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException($"cached sparse chunk {idx} SHA-256 mismatch: expected {manifest.Chunks[idx]}, got {actualHash}");
+        verifiedInSession[idx] = true;
     }
 
     public void Read(long at, Span<byte> b)
@@ -393,8 +589,21 @@ internal sealed class RangeBlock : IBlock
                 int idx = (int)(pos / manifest.ChunkSize);
                 int inChunk = (int)(pos % manifest.ChunkSize);
                 int take = (int)Math.Min(b.Length - offset, manifest.ChunkSize - inChunk);
-                if (!HasChunk(idx)) FetchAndVerifyChunk(idx);
-                else CacheHitChunks++;
+                try
+                {
+                    if (!HasChunk(idx)) FetchAndVerifyChunk(idx);
+                    else
+                    {
+                        if (!verifiedInSession[idx]) VerifyCachedChunk(idx);
+                        CacheHitChunks++;
+                    }
+                }
+                catch (Exception ex) when (ex is InvalidDataException or IOException or HttpRequestException or TaskCanceledException)
+                {
+                    IntegrityFailure ??= ex;
+                    Console.Error.WriteLine($"[range] integrity/fetch failure at chunk {idx}: {ex.Message}");
+                    throw;
+                }
                 sparse.Position = pos;
                 sparse.ReadExactly(b.Slice(offset, take));
                 offset += take;
@@ -407,7 +616,7 @@ internal sealed class RangeBlock : IBlock
 
     public void Dispose()
     {
-        http.Dispose();
+        http?.Dispose();
         bitmapFile.Dispose();
         sparse.Dispose();
     }

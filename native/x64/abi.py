@@ -20,6 +20,25 @@ sub('arch/wasm/include/asm/processor.h',('<< 48','<< 47'))
 sub('arch/wasm/include/asm/processor.h',('struct thread_struct {','struct thread_struct {\n\tunsigned int chrix_simd_fault; /* synchronous SIMD signal frame */\n\tu64 chrix_xcr0;\n\tu64 chrix_ymmh[16][2]; /* XFP4: YMM0..15 high 128-bit state for XSAVE */'),prepared=True)
 sub('arch/wasm/include/asm/elf.h',('EM_AARCH64','EM_X86_64'),('("aarch64")','("x86_64")'),('(kw_elf_hwcap)','(0UL)'))
 sub('arch/wasm/include/asm/syscall.h',('AUDIT_ARCH_AARCH64','AUDIT_ARCH_X86_64'))
+# x86-64 seccomp native arch, bitmap cache, and SECCOMP_MODE_STRICT syscall numbers
+# (read=0, write=1, exit=60, rt_sigreturn=15) instead of arm64's (63, 64, 93, 139).
+put('arch/wasm/include/asm/seccomp.h', '''/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef _ASM_WASM_SECCOMP_H
+#define _ASM_WASM_SECCOMP_H
+
+#include <linux/unistd.h>
+
+#define __NR_seccomp_read\t\t0
+#define __NR_seccomp_write\t\t1
+#define __NR_seccomp_exit\t\t60
+#define __NR_seccomp_sigreturn\t\t15
+
+#define SECCOMP_ARCH_NATIVE\t\tAUDIT_ARCH_X86_64
+#define SECCOMP_ARCH_NATIVE_NR\t\tNR_syscalls
+#define SECCOMP_ARCH_NATIVE_NAME\t"x86_64"
+
+#endif /* _ASM_WASM_SECCOMP_H */
+''')
 sub('arch/wasm/kernel/process.c',('regs->user.pc = pc;','regs->user.nzcv = 0x202; regs->user.fpcr = 0x1f80; regs->user.v[16][0] = 0x37f; current->thread.chrix_xcr0 = 7; memset(current->thread.chrix_ymmh, 0, sizeof(current->thread.chrix_ymmh)); regs->user.pc = pc;'))
 sub('arch/wasm/kernel/traps.c',('do_user_trap(regs, SIGBUS, BUS_ADRALN, cpu->ev.addr);','do_user_trap(regs, SIGSEGV, SI_KERNEL, 0);'), # x64 #GP
     ('ev = kw_run(cpu, &regs->user);',f'regs->user._pad = {"0x58465034 /* XFP4: XSAVE/YMM_Hi128 + x86-64-v3 */" if xfp4 else "0x58465033 /* XFP3: tagged x87 #MF, #AC, #SS, SIMD #XM */"};\n\t\t{"chrix_bind_ymmh(&current->thread.chrix_xcr0, &current->thread.chrix_ymmh[0][0]);" if xfp4 else ""}\n\t\tev = kw_run(cpu, &regs->user);\n\t\t{"chrix_bind_ymmh(NULL, NULL);" if xfp4 else ""}'),
@@ -110,7 +129,8 @@ calls.update({40:'sendfile',85:'creat',103:'syslog',133:'mknod',135:'personality
  311:'process_vm_writev',322:'execveat',327:'preadv2',328:'pwritev2',438:'pidfd_getfd',462:'mseal',
  300:'fanotify_init',301:'fanotify_mark',303:'name_to_handle_at',304:'open_by_handle_at',308:'setns',312:'kcmp',
  314:'sched_setattr',315:'sched_getattr',317:'seccomp',321:'bpf',325:'mlock2',444:'landlock_create_ruleset',
- 445:'landlock_add_rule',457:'statmount',458:'listmount'})
+ 445:'landlock_add_rule',457:'statmount',458:'listmount',
+ 425:'chrix_io_uring_setup',426:'chrix_io_uring_enter',427:'chrix_io_uring_register'})
 # Keep the normal Linux file lookup, LSM checks and fd table operations. Only
 # admit commands whose argument/result ABI we actually translate; not struct flock.
 # Translate x86-64 O_DIRECT/O_LARGEFILE/O_DIRECTORY/O_NOFOLLOW bits in openat2(2)
@@ -189,6 +209,208 @@ SYSCALL_DEFINE2(chrix_pipe2, int __user *, fildes, int, flags)
                  (flags & 0200 ? O_NOTIFICATION_PIPE : 0));
 }
 '''+anchor))
+# Controlled io_uring (425/426/427): boot-time policy switch (chrix.io_uring=off|unpriv|on),
+# strict unknown-bit rejection (-EINVAL), explicit soft-MMU/Fiber/hardware-poll boundary
+# enforcement (-EOPNOTSUPP), and x86-64 O_* flag translation in openat/openat2/pipe SQEs.
+# Also disable hardware NIC zero-copy RX queues (IO_URING_ZCRX) at Kconfig level.
+sub('io_uring/Kconfig', ('config IO_URING_ZCRX\n\tdef_bool y', 'config IO_URING_ZCRX\n\tdef_bool n'))
+f='io_uring/io_uring.c';s=orig(f)
+anchor_ctl='static int __read_mostly sysctl_io_uring_disabled;'
+if s.count(anchor_ctl)!=1:raise ValueError('unexpected io_uring sysctl anchor')
+s=s.replace(anchor_ctl, anchor_ctl+'''
+static int __init chrix_io_uring_param(char *str)
+{
+\tif (!str || !strcmp(str, "off") || !strcmp(str, "2")) {
+\t\tsysctl_io_uring_disabled = 2;
+\t} else if (!strcmp(str, "unpriv") || !strcmp(str, "1")) {
+\t\tsysctl_io_uring_disabled = 1;
+\t} else if (!strcmp(str, "on") || !strcmp(str, "0")) {
+\t\tsysctl_io_uring_disabled = 0;
+\t} else {
+\t\tpr_warn("chrix: unknown chrix.io_uring=%s, disabling io_uring\\n", str);
+\t\tsysctl_io_uring_disabled = 2;
+\t}
+\treturn 1;
+}
+__setup("chrix.io_uring=", chrix_io_uring_param);''')
+anchor_enter='''SYSCALL_DEFINE6(io_uring_enter, unsigned int, fd, u32, to_submit,
+\t\tu32, min_complete, u32, flags, const void __user *, argp,
+\t\tsize_t, argsz)'''
+end_enter='\nstatic const struct file_operations io_uring_fops'
+if s.count(anchor_enter)!=1 or end_enter not in s[s.index(anchor_enter):]:
+    raise ValueError('unexpected io_uring_enter implementation')
+i=s.index(anchor_enter);j=s.index(end_enter,i)
+enter_impl=s[i:j].replace(anchor_enter,'''static long chrix_native_io_uring_enter(unsigned int fd, u32 to_submit,
+\t\tu32 min_complete, u32 flags, const void __user *argp,
+\t\tsize_t argsz)''',1)
+s=s[:i]+enter_impl+'\n'+anchor_enter+'''
+{
+\treturn chrix_native_io_uring_enter(fd, to_submit, min_complete, flags, argp, argsz);
+}
+SYSCALL_DEFINE6(chrix_io_uring_enter, unsigned int, fd, u32, to_submit,
+\t\tu32, min_complete, u32, flags, const void __user *, argp,
+\t\tsize_t, argsz)
+{
+\tif (unlikely(flags & ~IORING_ENTER_FLAGS))
+\t\treturn -EINVAL;
+\t/* SQPOLL/registered-ext-arg modes are explicitly disallowed on Chrix soft-MMU/Fibers. */
+\tif (unlikely(flags & (IORING_ENTER_SQ_WAKEUP | IORING_ENTER_SQ_WAIT |
+\t\t\t      IORING_ENTER_EXT_ARG_REG)))
+\t\treturn -EOPNOTSUPP;
+\treturn chrix_native_io_uring_enter(fd, to_submit, min_complete, flags, argp, argsz);
+}
+'''+s[j:]
+anchor_setup='''SYSCALL_DEFINE2(io_uring_setup, u32, entries,
+\t\tstruct io_uring_params __user *, params)'''
+if s.count(anchor_setup)!=1:raise ValueError('unexpected io_uring_setup anchor')
+s=s.replace(anchor_setup,'''SYSCALL_DEFINE2(chrix_io_uring_setup, u32, entries,
+\t\tstruct io_uring_params __user *, params)
+{
+\tstruct io_ctx_config config;
+\tint ret;
+
+\tret = io_uring_allowed();
+\tif (ret)
+\t\treturn ret;
+
+\tmemset(&config, 0, sizeof(config));
+\tif (copy_from_user(&config.p, params, sizeof(config.p)))
+\t\treturn -EFAULT;
+\tif (!mem_is_zero(&config.p.resv, sizeof(config.p.resv)))
+\t\treturn -EINVAL;
+\tif (config.p.flags & ~IORING_SETUP_FLAGS)
+\t\treturn -EINVAL;
+\t/*
+\t * Reject features that bypass syscall SMC boundaries (SQPOLL), pin arbitrary
+\t * user VAs into long-term vmap rings outside io_uring_mmap VMAs (NO_MMAP /
+\t * REGISTERED_FD_ONLY), or require hardware polling queues (IOPOLL).
+\t */
+\tif (config.p.flags & (IORING_SETUP_IOPOLL | IORING_SETUP_HYBRID_IOPOLL |
+\t\t\t      IORING_SETUP_SQPOLL | IORING_SETUP_SQ_AFF |
+\t\t\t      IORING_SETUP_NO_MMAP | IORING_SETUP_REGISTERED_FD_ONLY))
+\t\treturn -EOPNOTSUPP;
+
+\tconfig.p.sq_entries = entries;
+\tconfig.uptr = params;
+\treturn io_uring_create(&config);
+}
+'''+anchor_setup,1)
+put(f,s)
+f='io_uring/register.c';s=orig(f)
+anchor_reg='''SYSCALL_DEFINE4(io_uring_register, unsigned int, fd, unsigned int, opcode,
+\t\tvoid __user *, arg, unsigned int, nr_args)'''
+if s.count(anchor_reg)!=1:raise ValueError('unexpected io_uring_register anchor')
+i=s.index(anchor_reg)
+reg_impl=s[i:].replace(anchor_reg,'''static long chrix_native_io_uring_register(unsigned int fd, unsigned int opcode,
+\t\tvoid __user *arg, unsigned int nr_args)''',1)
+put(f,s[:i]+reg_impl+'\n'+anchor_reg+'''
+{
+\treturn chrix_native_io_uring_register(fd, opcode, arg, nr_args);
+}
+SYSCALL_DEFINE4(chrix_io_uring_register, unsigned int, fd, unsigned int, opcode,
+\t\tvoid __user *, arg, unsigned int, nr_args)
+{
+\tunsigned int op = opcode & ~IORING_REGISTER_USE_REGISTERED_RING;
+
+\tif (op >= IORING_REGISTER_LAST)
+\t\treturn -EINVAL;
+\t/* Reject user-provided vmap buffer rings and physical NIC/ZCRX DMA queues. */
+\tswitch (op) {
+\tcase IORING_REGISTER_PBUF_RING:
+\tcase IORING_UNREGISTER_PBUF_RING:
+\tcase IORING_REGISTER_PBUF_STATUS:
+\tcase IORING_REGISTER_MEM_REGION:
+\tcase IORING_REGISTER_ZCRX_IFQ:
+\tcase IORING_REGISTER_ZCRX_CTRL:
+\tcase IORING_REGISTER_NAPI:
+\tcase IORING_UNREGISTER_NAPI:
+\t\treturn -EOPNOTSUPP;
+\t}
+\treturn chrix_native_io_uring_register(fd, opcode, arg, nr_args);
+}
+''')
+f='io_uring/openclose.c';s=orig(f)
+anchor_oa='''int io_openat_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
+{
+\tstruct io_open *open = io_kiocb_to_cmd(req, struct io_open);
+\tu64 mode = READ_ONCE(sqe->len);
+\tu64 flags = READ_ONCE(sqe->open_flags);
+
+\topen->how = build_open_how(flags, mode);
+\treturn __io_openat_prep(req, sqe);
+}
+
+int io_openat2_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
+{
+\tstruct io_open *open = io_kiocb_to_cmd(req, struct io_open);
+\tstruct open_how __user *how;
+\tsize_t len;
+\tint ret;
+
+\thow = u64_to_user_ptr(READ_ONCE(sqe->addr2));
+\tlen = READ_ONCE(sqe->len);
+\tif (len < OPEN_HOW_SIZE_VER0)
+\t\treturn -EINVAL;
+
+\tret = copy_struct_from_user(&open->how, sizeof(open->how), how, len);
+\tif (ret)
+\t\treturn ret;
+
+\treturn __io_openat_prep(req, sqe);
+}'''
+anchor_pipe='''\tp->flags = READ_ONCE(sqe->pipe_flags);
+\tif (p->flags & ~(O_CLOEXEC | O_NONBLOCK | O_DIRECT | O_NOTIFICATION_PIPE))
+\t\treturn -EINVAL;'''
+if s.count(anchor_oa)!=1 or s.count(anchor_pipe)!=1:
+    raise ValueError('unexpected io_uring openclose implementation')
+s=s.replace(anchor_oa,'''static inline u64 chrix_x64_open_flags(u64 xflags)
+{
+\treturn (xflags & ~(u64)(040000 | 0100000 | 0200000 | 0400000)) |
+\t       ((xflags & 040000)  ? (u64)O_DIRECT    : 0) |
+\t       ((xflags & 0100000) ? (u64)O_LARGEFILE : 0) |
+\t       ((xflags & 0200000) ? (u64)O_DIRECTORY : 0) |
+\t       ((xflags & 0400000) ? (u64)O_NOFOLLOW  : 0);
+}
+
+int io_openat_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
+{
+\tstruct io_open *open = io_kiocb_to_cmd(req, struct io_open);
+\tu64 mode = READ_ONCE(sqe->len);
+\tu64 flags = chrix_x64_open_flags(READ_ONCE(sqe->open_flags));
+
+\topen->how = build_open_how(flags, mode);
+\treturn __io_openat_prep(req, sqe);
+}
+
+int io_openat2_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
+{
+\tstruct io_open *open = io_kiocb_to_cmd(req, struct io_open);
+\tstruct open_how __user *how;
+\tsize_t len;
+\tint ret;
+
+\thow = u64_to_user_ptr(READ_ONCE(sqe->addr2));
+\tlen = READ_ONCE(sqe->len);
+\tif (len < OPEN_HOW_SIZE_VER0)
+\t\treturn -EINVAL;
+
+\tret = copy_struct_from_user(&open->how, sizeof(open->how), how, len);
+\tif (ret)
+\t\treturn ret;
+
+\topen->how.flags = chrix_x64_open_flags(open->how.flags);
+\treturn __io_openat_prep(req, sqe);
+}''',1)
+s=s.replace(anchor_pipe,'''\t{
+\t\tint xflags = READ_ONCE(sqe->pipe_flags);
+\t\tif (xflags & ~(02000000 | 04000 | 040000 | 0200))
+\t\t\treturn -EINVAL;
+\t\tp->flags = (xflags & 02000000 ? O_CLOEXEC : 0) |
+\t\t\t   (xflags & 04000 ? O_NONBLOCK : 0) |
+\t\t\t   (xflags & 040000 ? O_DIRECT : 0) |
+\t\t\t   (xflags & 0200 ? O_NOTIFICATION_PIPE : 0);
+\t}''',1)
+put(f,s)
 f='arch/wasm/kernel/syscall_table.c';put(f,'// SPDX-License-Identifier: GPL-2.0-only\n#include <linux/syscalls.h>\n#include <asm/syscall.h>\n'+''.join('asmlinkage long __wasm_sys_'+n+'(const struct pt_regs *);\n' for n in calls.values())+'void * const sys_call_table[__NR_syscalls] = {\n [0 ... __NR_syscalls - 1] = __wasm_sys_ni_syscall,\n'+''.join(f' [{i}]=__wasm_sys_{n},\n' for i,n in calls.items())+'};\n')
 f='arch/wasm/kernel/sys.c';put(f,orig(f)+'''
 #include <linux/uaccess.h>
@@ -205,6 +427,12 @@ f='arch/wasm/kernel/sys.c';put(f,orig(f)+'''
 #include <linux/user_namespace.h>
 #include <linux/uio.h>
 #include <linux/futex.h>
+#include <uapi/linux/sched.h>
+#include <uapi/linux/landlock.h>
+#include <uapi/linux/seccomp.h>
+#include <uapi/linux/filter.h>
+#include <uapi/linux/bpf.h>
+#include <uapi/linux/io_uring.h>
 #include <asm/ptrace.h>
 static_assert(sizeof(struct iovec)==16 && offsetof(struct iovec,iov_len)==8);
 static_assert(sizeof(struct statfs)==120 && offsetof(struct statfs,f_fsid)==56 && offsetof(struct statfs,f_flags)==80);
@@ -215,6 +443,29 @@ static_assert(sizeof(struct rlimit64)==16 && sizeof(struct user_msghdr)==56 && o
 static_assert(sizeof(struct robust_list_head)==24 && offsetof(struct robust_list_head,futex_offset)==8 && offsetof(struct robust_list_head,list_op_pending)==16);
 static_assert(sizeof(struct statx)==256 && offsetof(struct statx,stx_size)==40 && offsetof(struct statx,stx_mtime)==112);
 static_assert(sizeof(struct __kernel_timex)==208 && offsetof(struct __kernel_timex,status)==40 && offsetof(struct __kernel_timex,time)==72 && offsetof(struct __kernel_timex,tai)==160);
+/* F2.4: Containers, micro-jail (Landlock/seccomp/BPF), and io_uring x86-64 LP64 UAPI assertions. */
+static_assert(sizeof(struct clone_args)==88 && offsetof(struct clone_args,tls)==56 && offsetof(struct clone_args,cgroup)==80);
+static_assert(sizeof(struct landlock_ruleset_attr)==48 && offsetof(struct landlock_ruleset_attr,handled_access_net)==8 && offsetof(struct landlock_ruleset_attr,scoped)==16 && offsetof(struct landlock_ruleset_attr,quiet_access_fs)==24);
+static_assert(sizeof(struct landlock_path_beneath_attr)==12 && offsetof(struct landlock_path_beneath_attr,parent_fd)==8);
+static_assert(sizeof(struct landlock_net_port_attr)==16 && offsetof(struct landlock_net_port_attr,port)==8);
+static_assert(sizeof(struct seccomp_data)==64 && offsetof(struct seccomp_data,arch)==4 && offsetof(struct seccomp_data,instruction_pointer)==8 && offsetof(struct seccomp_data,args)==16);
+static_assert(sizeof(struct seccomp_notif_sizes)==6);
+static_assert(sizeof(struct seccomp_notif)==80 && offsetof(struct seccomp_notif,pid)==8 && offsetof(struct seccomp_notif,flags)==12 && offsetof(struct seccomp_notif,data)==16);
+static_assert(sizeof(struct seccomp_notif_resp)==24 && offsetof(struct seccomp_notif_resp,val)==8 && offsetof(struct seccomp_notif_resp,error)==16 && offsetof(struct seccomp_notif_resp,flags)==20);
+static_assert(sizeof(struct seccomp_notif_addfd)==24 && offsetof(struct seccomp_notif_addfd,srcfd)==12 && offsetof(struct seccomp_notif_addfd,newfd)==16 && offsetof(struct seccomp_notif_addfd,newfd_flags)==20);
+static_assert(sizeof(struct sock_filter)==8 && sizeof(struct sock_fprog)==16 && offsetof(struct sock_fprog,filter)==8);
+static_assert(sizeof(struct bpf_insn)==8 && offsetof(struct bpf_map_info,name)==24 && offsetof(struct bpf_prog_info,name)==64);
+static_assert(sizeof(struct io_sqring_offsets)==40 && offsetof(struct io_sqring_offsets,user_addr)==32);
+static_assert(sizeof(struct io_cqring_offsets)==40 && offsetof(struct io_cqring_offsets,user_addr)==32);
+static_assert(sizeof(struct io_uring_params)==120 && offsetof(struct io_uring_params,sq_off)==40 && offsetof(struct io_uring_params,cq_off)==80);
+static_assert(sizeof(struct io_uring_sqe)==64 && offsetof(struct io_uring_sqe,off)==8 && offsetof(struct io_uring_sqe,addr)==16 && offsetof(struct io_uring_sqe,len)==24 && offsetof(struct io_uring_sqe,user_data)==32);
+static_assert(sizeof(struct io_uring_cqe)==16 && offsetof(struct io_uring_cqe,res)==8 && offsetof(struct io_uring_cqe,flags)==12);
+static_assert(sizeof(struct io_uring_getevents_arg)==24 && offsetof(struct io_uring_getevents_arg,ts)==16);
+#ifndef CONFIG_IO_URING
+SYSCALL_DEFINE2(chrix_io_uring_setup, u32, entries, struct io_uring_params __user *, params){return -ENOSYS;}
+SYSCALL_DEFINE6(chrix_io_uring_enter, unsigned int, fd, u32, to_submit, u32, min_complete, u32, flags, const void __user *, argp, size_t, argsz){return -ENOSYS;}
+SYSCALL_DEFINE4(chrix_io_uring_register, unsigned int, fd, unsigned int, opcode, void __user *, arg, unsigned int, nr_args){return -ENOSYS;}
+#endif
 SYSCALL_DEFINE0(chrix_getpgrp){return task_pgrp_vnr(current);}
 /* arch/wasm uses AArch64 fcntl bit assignments; translate the four differing bits. */
 static long chrix_do_open(int dfd, const char __user *path, int flags, umode_t mode)

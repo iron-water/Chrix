@@ -37,6 +37,8 @@ func run() error {
 	shmTag := ""
 	winTunDll := ""
 	winTunAdapter := ""
+	egressProxyPort := uint16(0)
+	egressBlockDirect := false
 	args := os.Args[1:]
 	for len(args) > 0 {
 		switch {
@@ -52,11 +54,24 @@ func run() error {
 		case args[0] == "--wintun-adapter" && len(args) >= 2:
 			winTunAdapter = args[1]
 			args = args[2:]
+		case args[0] == "--egress-proxy-port" && len(args) >= 2:
+			p, err := strconv.ParseUint(args[1], 10, 16)
+			if err != nil || p == 0 {
+				return fmt.Errorf("invalid --egress-proxy-port")
+			}
+			egressProxyPort = uint16(p)
+			args = args[2:]
+		case args[0] == "--egress-block-direct":
+			egressBlockDirect = true
+			args = args[1:]
 		default:
 			goto doneFlags
 		}
 	}
 doneFlags:
+	if egressBlockDirect && egressProxyPort == 0 {
+		return fmt.Errorf("--egress-block-direct requires --egress-proxy-port")
+	}
 	fw:=map[string]string{}
 	for _,s:=range args { // hostIP:hostPort=guestPort; an explicit unicast binding, never a wildcard/broadcast/multicast
 		proto:="";if strings.HasPrefix(s,"udp:"){proto="udp:";s=strings.TrimPrefix(s,"udp:")}
@@ -82,6 +97,9 @@ doneFlags:
 		transport = pipe{r: os.Stdin, w: os.Stdout}
 	}
 	if winTunDll != "" {
+		if egressBlockDirect {
+			return fmt.Errorf("--egress-block-direct cannot be combined with --net-wintun")
+		}
 		if shmTag != "" {
 			fmt.Fprintln(os.Stdout, "SHM_READY")
 		}
@@ -89,6 +107,9 @@ doneFlags:
 			winTunAdapter = "ChrixTun"
 		}
 		return runWinTun(context.Background(), transport, winTunDll, winTunAdapter, fw)
+	}
+	if egressBlockDirect {
+		transport = newEgressFilterConn(transport, egressProxyPort, fw)
 	}
 	inFlight := 32
 	if fast || shmTag != "" {

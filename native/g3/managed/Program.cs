@@ -80,7 +80,7 @@ internal static class Program
         if(!client.TryCallDenied(0xfffe))return 252;
         bool skipIn=g3_stdin_live()==0;
         bool hasNetWake=limits[17]!=0&&netWake!=0&&g3_set_net_wake(netWake)==1;
-        var devs=new Virtio?[]{new ConsoleDevice(cinStream,coutStream,skipInput:skipIn),lo==0?null:new BlockDevice(new RemoteBlock(client,0,lo)),hi==0?null:new BlockDevice(new RemoteBlock(client,1,hi)),new VsockDevice(bytes=>client.Call(7,payload:bytes),limits[19]==0?null:bytes=>client.Call(12,payload:bytes),limits[20]==0?null:bytes=>client.Call(13,payload:bytes)),limits[16]==0?null:new NinePDevice(bytes=>client.Call(6,payload:bytes)),limits[17]==0?null:new EthernetDevice(x=>client.Call(8,payload:x),()=>client.Call(9),()=>client.Call(14),null,s=>client.CallSpanBody(16,s),hasNetWake?g3_net_wake_seq:null,hasNetWake?g3_net_wake_poll:null)};
+        var devs=new Virtio?[]{new ConsoleDevice(cinStream,coutStream,skipInput:skipIn),lo==0?null:new BlockDevice(new RemoteBlock(client,0,lo)),hi==0?null:new BlockDevice(new RemoteBlock(client,1,hi)),new VsockDevice(bytes=>client.Call(7,payload:bytes),limits[19]==0?null:bytes=>client.Call(12,payload:bytes),limits[20]==0?null:bytes=>client.Call(13,payload:bytes),limits[22]==0?null:bytes=>client.Call(17,payload:bytes)),limits[16]==0?null:new NinePDevice(bytes=>client.Call(6,payload:bytes)),limits[17]==0?null:new EthernetDevice(x=>client.Call(8,payload:x),()=>client.Call(9),()=>client.Call(14),null,s=>client.CallSpanBody(16,s),hasNetWake?g3_net_wake_seq:null,hasNetWake?g3_net_wake_poll:null)};
         ((ConsoleDevice)devs[0]!).GetSize=()=>BinaryPrimitives.ReadUInt32LittleEndian(client.Call(10));return Boot(b,initSec,initSz,digest,cmdline,mib,mode,new DeviceBus(devs),devs,machine,limits[18]!=0?z=>client.Call(11,payload:z).AsSpan().SequenceEqual(new byte[]{1}):null,cpus);
     }
     static int FromBroker(string[] a){if(!Guid.TryParseExact(a[5],"N",out var session)||a[4] is not ("interp" or "jit")||!uint.TryParse(a[3],out uint mib)||mib<48||mib>1536||a[2].Length>450||!IsPrintableAscii(a[2]))return 2;
@@ -148,11 +148,12 @@ internal static class Program
         bool decodeDiag=HasCmd(cmdParts,"chrix.x64-decode=1");
         bool syscallDiag=HasCmd(cmdParts,"chrix.x64-syscalls=1");
         bool aotTrace=HasCmd(cmdParts,"chrix.x64-aot-trace=1");
+        bool auditMode=HasCmd(cmdParts,"chrix.x64-audit=1");
         bool refMode=HasCmd(cmdParts,"chrix.x64-reference=1");
         bool noAot=HasCmd(cmdParts,"chrix.x64-noaot=1");
         bool prefetchAot=mib>=256||HasCmd(cmdParts,"chrix.aot-prefetch=1");
         bool verifySec=HasCmd(cmdParts,"chrix.verify-sec=1");
-        var bs=new BootState(mib,cpus,jit,refMode,noAot,prefetchAot,stats,decodeDiag,syscallDiag,hotPages,aotTrace,bus,observe);
+        var bs=new BootState(mib,cpus,jit,refMode,noAot,prefetchAot,stats,decodeDiag,syscallDiag,hotPages,aotTrace,auditMode,bus,observe);
         int RunVcpuLoop(uint vcpuId,int rc)=>machine==62?RunX64Vcpu(bs,vcpuId,rc):RunArm64Vcpu(bs,vcpuId,rc);
         var secThreads=new List<Thread>((int)cpus-1);
         for(uint cid=1U;cid<cpus;cid++){
@@ -179,6 +180,7 @@ internal static class Program
             if(!allSecJoined)Console.Error.WriteLine("[chrix-smp] secondary vCPU thread did not exit before quiesce deadline");
             if(bs.SecError!=null)Console.Error.WriteLine("[chrix-smp] secondary error: "+bs.SecError.Message);
             Console.Error.WriteLine("[devices] "+FormatDevicesJson(rc,machine,cpus,jit,g3_large_pages_active()!=0,(ulong)bs.TotalRetired,(ulong)bs.TotalCompiled,bs.AnyAot,(ulong)bs.TotalAotSteps,bs.AnyHostMath,(ulong)bs.TotalMathSteps,(ulong)bs.TotalHandoffs,bus.Accesses,ds));
+            if(bs.Audit!=null)Console.Error.WriteLine("[audit-summary] "+bs.Audit.ToJson());
             if(stats){double ms(long t)=>Math.Round(t*1000.0/System.Diagnostics.Stopwatch.Frequency,1);Console.Error.WriteLine($"[worker-stats] totalMs={ms(System.Diagnostics.Stopwatch.GetTimestamp()-bs.TBoot)} runMs={ms(bs.RunTicks)} kernelMs={ms(bs.KernelTicks)} ioMs={ms(bs.IoTicks)} copyMs={ms(bs.CopyTicks)} handoffs={bs.TotalHandoffs} csHandoffs={bs.TotalCsHandoffs}");}
             if(bs.Cpu0X64!=null&&stats)Console.Error.WriteLine("[x64-stats] "+bs.Cpu0X64.StatsLine());
             if(bs.Cpu0X64!=null&&hotPages)bs.Cpu0X64.DumpHotPages(Console.Error);
@@ -192,8 +194,9 @@ internal static class Program
     sealed class BootState
     {
         internal readonly uint Mib,Cpus;
-        internal readonly bool Jit,RefMode,NoAot,PrefetchAot,Stats,DecodeDiag,SyscallDiag,HotPages,AotTrace;
+        internal readonly bool Jit,RefMode,NoAot,PrefetchAot,Stats,DecodeDiag,SyscallDiag,HotPages,AotTrace,AuditMode;
         internal readonly DeviceBus Bus;
+        internal readonly AuditRecorder? Audit;
         internal Func<byte[],bool>? Observe;
         readonly object ramLock=new();
         Physical? sharedRam;
@@ -206,10 +209,10 @@ internal static class Program
         internal long KernelTicks,IoTicks,RunTicks;
         internal long CopyTicks=>0;
         internal Exception? SecError;
-        internal BootState(uint mib,uint cpus,bool jit,bool refMode,bool noAot,bool prefetchAot,bool stats,bool decodeDiag,bool syscallDiag,bool hotPages,bool aotTrace,DeviceBus bus,Func<byte[],bool>? observe){
+        internal BootState(uint mib,uint cpus,bool jit,bool refMode,bool noAot,bool prefetchAot,bool stats,bool decodeDiag,bool syscallDiag,bool hotPages,bool aotTrace,bool auditMode,DeviceBus bus,Func<byte[],bool>? observe){
             Mib=mib;Cpus=cpus;Jit=jit;RefMode=refMode;NoAot=noAot;PrefetchAot=prefetchAot;
-            Stats=stats;DecodeDiag=decodeDiag;SyscallDiag=syscallDiag;HotPages=hotPages;AotTrace=aotTrace;
-            Bus=bus;Observe=observe;TBoot=stats?System.Diagnostics.Stopwatch.GetTimestamp():0;
+            Stats=stats;DecodeDiag=decodeDiag;SyscallDiag=syscallDiag;HotPages=hotPages;AotTrace=aotTrace;AuditMode=auditMode;
+            Bus=bus;Observe=observe;Audit=auditMode?new AuditRecorder():null;TBoot=stats?System.Diagnostics.Stopwatch.GetTimestamp():0;
         }
         internal Physical GetRam(nint origin,uint first,uint end,uint zero){
             var r=Volatile.Read(ref sharedRam);if(r!=null)return r;
@@ -237,10 +240,13 @@ internal static class Program
         }
         internal void Sample(Kind ev){
             var obs=Observe;if(obs==null)return;
-            if(ev==Kind.Syscall)Interlocked.Increment(ref syscalls);
+            bool firstSys=false;
+            if(ev==Kind.Syscall)firstSys=Interlocked.Increment(ref syscalls)==1;
             if(ev==Kind.Fault)Interlocked.Increment(ref faults);
-            long now=Environment.TickCount64;if(now<Volatile.Read(ref nextSample))return;
-            if(Interlocked.Exchange(ref nextSample,now+1000)>now)return;
+            long now=Environment.TickCount64;
+            if(!firstSys&&now<Volatile.Read(ref nextSample))return;
+            if(!firstSys&&Interlocked.Exchange(ref nextSample,now+200)>now)return;
+            if(firstSys)Volatile.Write(ref nextSample,now+200);
             byte[] z=new byte[24];
             BinaryPrimitives.WriteUInt64LittleEndian(z,(ulong)Volatile.Read(ref TotalHandoffs));
             BinaryPrimitives.WriteUInt64LittleEndian(z.AsSpan(8),(ulong)Volatile.Read(ref syscalls));
@@ -311,7 +317,7 @@ internal static class Program
             if(curDma!=lastDmaEpoch){lastDmaEpoch=curDma;aotBumpKe=true;}
             x64.AotBumpKernelEpoch=aotBumpKe;
             x64.AotForceExecRecheck=aotForceRecheck;
-            x64.AllowFastSyscall=bs.Observe==null;
+            x64.AllowFastSyscall=bs.Observe==null&&!bs.AuditMode;
             long tr0=bs.Stats&&vcpuId==0?System.Diagnostics.Stopwatch.GetTimestamp():0;var trap=x64.RunNative(box+120,Field(24),Field(32),Field(48)!=0,Field(88),bumpSlice);
             long tk0=bs.Stats&&vcpuId==0?System.Diagnostics.Stopwatch.GetTimestamp():0;if(bs.Stats&&vcpuId==0)bs.RunTicks+=tk0-tr0;
             if(x64.FastHandoffs!=0){localHandoffs+=x64.FastHandoffs;x64.FastHandoffs=0;}
@@ -337,6 +343,7 @@ internal static class Program
             }
             else{needCodeBump=true;aotBumpKe=true;aotForceRecheck=true;}
             localHandoffs++;csHandoffs++;if(bs.Observe!=null)bs.Sample(trap);
+            if(bs.Audit!=null)bs.Audit.Record(trap,x64,box);
             rc=g2_resume(trap,x64.Direction,x64.Address,x64.Instruction,x64.Left,x64.Count);
             if(bs.Stats&&vcpuId==0)bs.KernelTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-tk0;
         }
@@ -420,5 +427,146 @@ internal static class Program
         }
         sb.Append("]}");
         return sb.ToString();
+    }
+    sealed class AuditRecorder
+    {
+        const int MaxSeqEvents=512,MaxFaultSamples=64,MaxTrapEvents=32,MaxHistogramKeys=512;
+        readonly object sync=new();
+        long vmSyscalls,vmFaults,vmIllegal,vmMisaligned,vmBreakpoint;
+        bool windowActive,sawBegin,sawEnd;
+        long targetSyscalls,targetFaults,targetFaultsRead,targetFaultsWrite,targetFaultsExec,targetIllegal,targetMisaligned,targetBreakpoint;
+        int seq;
+        readonly Dictionary<long,long> targetHistogram=new();
+        readonly List<string> syscallSeq=new(128);
+        readonly List<string> faultSamples=new(32);
+        readonly List<string> trapEvents=new(16);
+
+        static int PeekGuestAscii(Mmu m,ulong va,Span<byte> dst){
+            if(va==0)return 0;
+            bool sf=m.Faulted;ulong sv=m.FaultVa;Access sa=m.FaultAccess;
+            int n=0;
+            try{
+                for(;n<dst.Length;n++){
+                    if(!m.TryTranslateRead(va+(ulong)n,out uint pa))break;
+                    byte b=m.Ram.ReadByteFast(pa);
+                    if(b==0)break;
+                    dst[n]=b;
+                }
+            }finally{m.Faulted=sf;m.FaultVa=sv;m.FaultAccess=sa;}
+            return n;
+        }
+        static string PeekGuestBytesHex(Mmu m,ulong va,int count){
+            if(va==0||count<=0)return "";
+            bool sf=m.Faulted;ulong sv=m.FaultVa;Access sa=m.FaultAccess;
+            Span<byte> tmp=stackalloc byte[Math.Min(count,12)];
+            int n=0;
+            try{
+                for(;n<tmp.Length;n++){
+                    if(!m.TryTranslateExec(va+(ulong)n,out uint pa)&&!m.TryTranslateRead(va+(ulong)n,out pa))break;
+                    tmp[n]=m.Ram.ReadByteFast(pa);
+                }
+            }finally{m.Faulted=sf;m.FaultVa=sv;m.FaultAccess=sa;}
+            return n==0?"":Convert.ToHexStringLower(tmp[..n]);
+        }
+
+        internal void Record(Kind trap,Chrix.X64.Cpu x64,nint box){
+            if(trap is Kind.Budget or Kind.Interrupt)return;
+            var ic=System.Globalization.CultureInfo.InvariantCulture;
+            ulong rip=(ulong)Marshal.ReadInt64(box,120+256);
+            if(trap==Kind.Syscall){
+                long snr=Marshal.ReadInt64(box,120+64);
+                ulong a0=(ulong)Marshal.ReadInt64(box,120+0),a1=(ulong)Marshal.ReadInt64(box,120+8),a2=(ulong)Marshal.ReadInt64(box,120+16);
+                if(snr==257&&a1!=0){
+                    Span<byte> pbuf=stackalloc byte[40];
+                    int plen=PeekGuestAscii(x64.M,a1,pbuf);
+                    if(plen==27&&pbuf[..plen].SequenceEqual("/dev/null#chrix-audit-begin"u8)){lock(sync){windowActive=true;sawBegin=true;}return;}
+                    if(plen==25&&pbuf[..plen].SequenceEqual("/dev/null#chrix-audit-end"u8)){lock(sync){windowActive=false;sawEnd=true;}return;}
+                }
+                lock(sync){
+                    vmSyscalls++;
+                    if(!windowActive)return;
+                    targetSyscalls++;
+                    if(targetHistogram.TryGetValue(snr,out long c))targetHistogram[snr]=c+1;
+                    else if(targetHistogram.Count<MaxHistogramKeys)targetHistogram[snr]=1;
+                    if(syscallSeq.Count<MaxSeqEvents){
+                        int s=++seq;
+                        syscallSeq.Add($"{{\"seq\":{s.ToString(ic)},\"nr\":{snr.ToString(ic)},\"rip\":\"0x{rip:x}\",\"a0\":{a0.ToString(ic)},\"a1\":{a1.ToString(ic)},\"a2\":{a2.ToString(ic)}}}");
+                    }
+                }
+                return;
+            }
+            if(trap==Kind.Fault){
+                uint dir=x64.Direction;ulong addr=x64.Address;
+                lock(sync){
+                    vmFaults++;
+                    if(!windowActive)return;
+                    targetFaults++;
+                    if(dir==0)targetFaultsRead++;else if(dir==1)targetFaultsWrite++;else targetFaultsExec++;
+                    int s=++seq;
+                    string acc=dir==0?"read":dir==1?"write":"exec";
+                    string ev=$"{{\"seq\":{s.ToString(ic)},\"access\":\"{acc}\",\"addr\":\"0x{addr:x}\",\"rip\":\"0x{rip:x}\"}}";
+                    if(faultSamples.Count>=MaxFaultSamples)faultSamples.RemoveAt(0);
+                    faultSamples.Add(ev);
+                    if((addr<0x10000UL||addr>=(1UL<<47))&&trapEvents.Count<MaxTrapEvents){
+                        trapEvents.Add($"{{\"seq\":{s.ToString(ic)},\"inWindow\":true,\"kind\":\"fault-{acc}\",\"rip\":\"0x{rip:x}\",\"addr\":\"0x{addr:x}\",\"insnTag\":\"0x0\",\"bytes\":\"\"}}");
+                    }
+                }
+                return;
+            }
+            if(trap is Kind.Illegal or Kind.Misaligned or Kind.Breakpoint){
+                ulong addr=x64.Address,tag=x64.Instruction;
+                string bytesHex=PeekGuestBytesHex(x64.M,rip,8);
+                string kindStr=trap==Kind.Illegal?"illegal":trap==Kind.Misaligned?"misaligned":"breakpoint";
+                lock(sync){
+                    if(trap==Kind.Illegal)vmIllegal++;else if(trap==Kind.Misaligned)vmMisaligned++;else vmBreakpoint++;
+                    bool inWin=windowActive;
+                    if(inWin){
+                        if(trap==Kind.Illegal)targetIllegal++;else if(trap==Kind.Misaligned)targetMisaligned++;else targetBreakpoint++;
+                    }
+                    if(trapEvents.Count<MaxTrapEvents){
+                        int s=++seq;
+                        trapEvents.Add($"{{\"seq\":{s.ToString(ic)},\"inWindow\":{(inWin?"true":"false")},\"kind\":\"{kindStr}\",\"rip\":\"0x{rip:x}\",\"addr\":\"0x{addr:x}\",\"insnTag\":\"0x{tag:x}\",\"bytes\":\"{bytesHex}\"}}");
+                    }
+                }
+            }
+        }
+
+        internal string ToJson(){
+            var ic=System.Globalization.CultureInfo.InvariantCulture;
+            lock(sync){
+                var sb=new System.Text.StringBuilder(1024);
+                sb.Append("{\"windowSawBegin\":").Append(sawBegin?"true":"false")
+                  .Append(",\"windowSawEnd\":").Append(sawEnd?"true":"false")
+                  .Append(",\"vm\":{\"syscalls\":").Append(vmSyscalls.ToString(ic))
+                  .Append(",\"faults\":").Append(vmFaults.ToString(ic))
+                  .Append(",\"illegal\":").Append(vmIllegal.ToString(ic))
+                  .Append(",\"misaligned\":").Append(vmMisaligned.ToString(ic))
+                  .Append(",\"breakpoint\":").Append(vmBreakpoint.ToString(ic))
+                  .Append("},\"target\":{\"syscalls\":").Append(targetSyscalls.ToString(ic))
+                  .Append(",\"faults\":").Append(targetFaults.ToString(ic))
+                  .Append(",\"faultsRead\":").Append(targetFaultsRead.ToString(ic))
+                  .Append(",\"faultsWrite\":").Append(targetFaultsWrite.ToString(ic))
+                  .Append(",\"faultsExec\":").Append(targetFaultsExec.ToString(ic))
+                  .Append(",\"illegal\":").Append(targetIllegal.ToString(ic))
+                  .Append(",\"misaligned\":").Append(targetMisaligned.ToString(ic))
+                  .Append(",\"breakpoint\":").Append(targetBreakpoint.ToString(ic))
+                  .Append(",\"histogram\":{");
+                bool first=true;
+                var keys=new List<long>(targetHistogram.Keys);
+                keys.Sort();
+                foreach(long k in keys){
+                    if(!first)sb.Append(',');first=false;
+                    sb.Append('"').Append(k.ToString(ic)).Append("\":").Append(targetHistogram[k].ToString(ic));
+                }
+                sb.Append("},\"syscallSeq\":[");
+                for(int i=0;i<syscallSeq.Count;i++){if(i>0)sb.Append(',');sb.Append(syscallSeq[i]);}
+                sb.Append("],\"faultSamples\":[");
+                for(int i=0;i<faultSamples.Count;i++){if(i>0)sb.Append(',');sb.Append(faultSamples[i]);}
+                sb.Append("]},\"trapEvents\":[");
+                for(int i=0;i<trapEvents.Count;i++){if(i>0)sb.Append(',');sb.Append(trapEvents[i]);}
+                sb.Append("]}");
+                return sb.ToString();
+            }
+        }
     }
 }

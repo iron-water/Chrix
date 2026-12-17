@@ -305,6 +305,76 @@ class Runtime:
             args.extend(['--reason', reason])
         return json.loads(self.cli(*args).stdout)
 
+    def kernel_verify(self, kernel_path, *, arch=None, config_path=None):
+        args = ['kernel', 'verify', str(Path(kernel_path).resolve())]
+        if arch:
+            args.extend(['--arch', arch])
+        if config_path is not None:
+            args.extend(['--config', str(Path(config_path).resolve())])
+        return json.loads(self.cli(*args).stdout)
+
+    def kernel_experiment(self, name, kernel_path=None, *, rebuild=False, profile='standard', io_uring='auto',
+                          xfp4=True, smp=True, config_entries=None, config_frag=None, patch_path=None,
+                          build_slot=None, cmdline_extra=None, cpus=None, mode='jit', verify_cmd=None,
+                          timeout=60, label=None, commit=False):
+        args = ['kernel', 'experiment', name]
+        if kernel_path is not None:
+            args.append(str(Path(kernel_path).resolve()))
+        if rebuild:
+            args.append('--rebuild')
+        args.extend(['--profile', profile, '--io-uring', io_uring, '--xfp4', '1' if xfp4 else '0', '--smp', '1' if smp else '0'])
+        for entry in (config_entries or ()):
+            args.extend(['--config', entry])
+        if config_frag is not None:
+            args.extend(['--config-frag', str(Path(config_frag).resolve())])
+        if patch_path is not None:
+            args.extend(['--patch', str(Path(patch_path).resolve())])
+        if build_slot:
+            args.extend(['--slot', build_slot])
+        if cmdline_extra:
+            args.extend(['--cmdline', cmdline_extra])
+        if cpus is not None:
+            args.extend(['--cpus', str(cpus)])
+        if mode:
+            args.extend(['--mode', mode])
+        if verify_cmd:
+            args.extend(['--verify-cmd', verify_cmd])
+        if timeout is not None:
+            args.extend(['--timeout', str(timeout)])
+        if label:
+            args.extend(['--label', label])
+        args.append('--commit' if commit else '--no-commit')
+        r = self.cli(*args, timeout=timeout + 240, check=False)
+        return {'code': r.returncode, **json.loads(r.stdout)}
+
+    def kernel_diagnostics(self, name, bundle_id=None):
+        args = ['kernel', 'diagnostics', name]
+        if bundle_id:
+            args.append(bundle_id)
+        return json.loads(self.cli(*args).stdout)
+
+    def audit_elf(self, elf_path, *, target_args=None, timeout=25, guest_timeout=None, ram=256, mode='jit', kernel_path=None, out_json=None):
+        args = ['audit', 'elf', str(Path(elf_path).resolve()), '--timeout', str(int(timeout)), '--ram', str(int(ram)), '--mode', mode]
+        if guest_timeout is not None:
+            args.extend(['--guest-timeout', str(int(guest_timeout))])
+        if kernel_path is not None:
+            args.extend(['--kernel', str(Path(kernel_path).resolve())])
+        if out_json is not None:
+            args.extend(['--out', str(Path(out_json).resolve())])
+        for a in (target_args or ()):
+            args.extend(['--arg', str(a)])
+        r = self.cli(*args, timeout=int(timeout) + 60, check=False)
+        return {'code': r.returncode, **json.loads(r.stdout)}
+
+    def audit_image(self, image_path, *, fs_type='auto', timeout=30, ram=256, mode='jit', kernel_path=None, out_json=None):
+        args = ['audit', 'image', str(Path(image_path).resolve()), '--fstype', fs_type, '--timeout', str(int(timeout)), '--ram', str(int(ram)), '--mode', mode]
+        if kernel_path is not None:
+            args.extend(['--kernel', str(Path(kernel_path).resolve())])
+        if out_json is not None:
+            args.extend(['--out', str(Path(out_json).resolve())])
+        r = self.cli(*args, timeout=int(timeout) + 60, check=False)
+        return {'code': r.returncode, **json.loads(r.stdout)}
+
     def save_template(self, source_env, template_name, *, label=None):
         args = ['template', 'save', source_env, template_name]
         if label:
@@ -322,6 +392,111 @@ class Runtime:
 
     def delete_template(self, template_name):
         return json.loads(self.cli('template', 'delete', template_name).stdout)
+
+    def environment(self, name):
+        """Return a stopped/attachable Environment handle for an existing environment or branch."""
+        return Environment(self, name)
+
+    def checkpoint(self, name, label):
+        return json.loads(self.cli('branch', 'checkpoint', name, label).stdout)
+
+    def list_checkpoints(self, name):
+        return json.loads(self.cli('branch', 'checkpoints', name).stdout)
+
+    def rollback(self, name, label, *, keep_backup=False):
+        args = ['rollback', name, label]
+        if keep_backup:
+            args.append('--keep-backup')
+        return json.loads(self.cli(*args).stdout)
+
+    def branch_create(self, source, branch, *, from_snapshot=None, from_template=None, group=None,
+                      profile='restricted', offline=True, lightweight=False, ram=None, cpus=None,
+                      cache=None, verify_hash=False):
+        args = ['branch', 'create', source, branch, '--profile', profile]
+        if from_snapshot is not None:
+            args.extend(['--from-snapshot', from_snapshot])
+        if from_template is not None:
+            args.extend(['--from-template', from_template])
+        if group is not None:
+            args.extend(['--group', group])
+        args.append('--offline' if offline else '--network')
+        if lightweight:
+            args.append('--lightweight')
+        if ram is not None:
+            args.extend(['--ram', str(ram)])
+        if cpus is not None:
+            args.extend(['--cpus', str(cpus)])
+        if cache is not None:
+            args.extend(['--cache', str(Path(cache).resolve())])
+        if verify_hash:
+            args.append('--verify-hash')
+        return json.loads(self.cli(*args).stdout)
+
+    def branch_fanout(self, source, count=None, *, names=None, prefix=None, from_snapshot=None,
+                      from_template=None, group=None, profile='restricted', offline=True,
+                      lightweight=False, ram=None, cpus=None, cache=None, verify_hash=False):
+        args = ['branch', 'fanout', source]
+        if count is not None:
+            args.append(str(int(count)))
+        if names:
+            args.extend(['--names', ','.join(names)])
+        if prefix is not None:
+            args.extend(['--prefix', prefix])
+        if from_snapshot is not None:
+            args.extend(['--from-snapshot', from_snapshot])
+        if from_template is not None:
+            args.extend(['--from-template', from_template])
+        if group is not None:
+            args.extend(['--group', group])
+        args.extend(['--profile', profile])
+        args.append('--offline' if offline else '--network')
+        if lightweight:
+            args.append('--lightweight')
+        if ram is not None:
+            args.extend(['--ram', str(ram)])
+        if cpus is not None:
+            args.extend(['--cpus', str(cpus)])
+        if cache is not None:
+            args.extend(['--cache', str(Path(cache).resolve())])
+        if verify_hash:
+            args.append('--verify-hash')
+        return json.loads(self.cli(*args).stdout)
+
+    def branch_list(self, parent=None, *, group=None):
+        args = ['branch', 'list']
+        if parent is not None:
+            args.append(parent)
+        if group is not None:
+            args.extend(['--group', group])
+        return json.loads(self.cli(*args).stdout)
+
+    def branch_promote(self, branch, *, target=None, backup_label=None, discard_siblings=False, keep_branch=False):
+        args = ['branch', 'promote', branch]
+        if target is not None:
+            args.extend(['--target', target])
+        if backup_label is not None:
+            args.extend(['--backup-label', backup_label])
+        if discard_siblings:
+            args.append('--discard-siblings')
+        if keep_branch:
+            args.append('--keep-branch')
+        return json.loads(self.cli(*args).stdout)
+
+    def branch_discard(self, branch, *, force_stop=False):
+        args = ['branch', 'discard', branch]
+        if force_stop:
+            args.append('--force-stop')
+        return json.loads(self.cli(*args).stdout)
+
+    def branch_prune(self, parent=None, *, group=None, force_stop=False):
+        args = ['branch', 'prune']
+        if parent is not None:
+            args.append(parent)
+        if group is not None:
+            args.extend(['--group', group])
+        if force_stop:
+            args.append('--force-stop')
+        return json.loads(self.cli(*args).stdout)
 
     def range_index(self, image_path, *, name='custom', arch='arm64', fmt='erofs', chunk_size=262144, out_path=None):
         args = ['distro', 'index', str(image_path), '--name', name, '--arch', arch, '--format', fmt, '--chunk-size', str(chunk_size)]
@@ -540,6 +715,36 @@ class Environment:
 
     def overlay_status(self):
         return json.loads(self.runtime.cli('overlay', 'status', self.name).stdout)
+
+    def checkpoint(self, label):
+        return self.runtime.checkpoint(self.name, label)
+
+    def list_checkpoints(self):
+        return self.runtime.list_checkpoints(self.name)
+
+    def rollback(self, label, *, keep_backup=False):
+        return self.runtime.rollback(self.name, label, keep_backup=keep_backup)
+
+    def branch_create(self, branch, **kwargs):
+        return self.runtime.branch_create(self.name, branch, **kwargs)
+
+    def branch_fanout(self, count=None, **kwargs):
+        return self.runtime.branch_fanout(self.name, count, **kwargs)
+
+    def branch_list(self, *, group=None):
+        return self.runtime.branch_list(self.name, group=group)
+
+    def branch_promote(self, branch, *, backup_label=None, discard_siblings=False, keep_branch=False):
+        return self.runtime.branch_promote(branch, target=self.name, backup_label=backup_label, discard_siblings=discard_siblings, keep_branch=keep_branch)
+
+    def branch_discard(self, branch, *, force_stop=False):
+        return self.runtime.branch_discard(branch, force_stop=force_stop)
+
+    def branch_prune(self, *, group=None, force_stop=False):
+        return self.runtime.branch_prune(self.name, group=group, force_stop=force_stop)
+
+    def branch_mcp(self, action, *, timeout=130, cancel=None, **params):
+        return self.call('guest_branch', {'action': action, **params}, timeout, cancel)
 
     def create_file(self, path, data):
         if not path.startswith('/') or len(data) > 65536:

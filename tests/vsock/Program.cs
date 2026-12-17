@@ -4,12 +4,13 @@ using Chrix.Devices;
 
 // One real split virtqueue completion at a time, backed only by an owned byte array.
 // No guest process, OS sockets, or changes to the production entry points.
-sealed class Fixture(Func<byte[], byte[]> service)
+sealed class Fixture(Func<byte[], byte[]> service, Func<byte[], byte[]>? compute = null, uint port = 4040)
 {
-    const int Header = 44, Port = 4040;
+    const int Header = 44;
+    readonly uint Port = port;
     const uint Window = 256 * 1024;
     readonly byte[] ram = new byte[160 * 1024];
-    readonly VsockDevice device = new(service);
+    readonly VsockDevice device = new(service, compute: compute);
     readonly ushort[] next = [0, 0];
     uint lastForward;
     Dma mem = null!;
@@ -35,7 +36,9 @@ sealed class Fixture(Func<byte[], byte[]> service)
             if (send!=null) Array.Copy(send,src,ram,data,sizes[i]); src+=sizes[i]; data+=sizes[i]+1;
         }
         uint slot=(uint)(next[q]%4); mem.W16(t+68+2*slot,0); mem.W16(t+66,++next[q]);
-        device.Pump(mem, device.ActiveRings.ToList());
+        var rings = new List<(ulong p, ulong size)>();
+        device.AppendActiveRings(rings);
+        device.Pump(mem, [.. rings]);
         Check(mem.U16(t+98)==next[q], "descriptor did not complete");
         int used=checked((int)mem.U32(t+104+8*slot)); Check(used<=total && (q==0 || used==0), "used length");
         byte[] bytes=new byte[used]; data=1024; int off=0;
@@ -103,5 +106,20 @@ sealed class Fixture(Func<byte[], byte[]> service)
         f.Tx(b,5,Frame([42]));Check(f.Rx(b,5,4096).AsSpan().SequenceEqual(Frame([42])),"service failure leaked to peer");
         Console.WriteLine("PASS split prefixes, coalesced requests, header-only RX, half-close and service failure");
     }
-    static int Main() { try { Sizes(); CreditAndClose(); FramingAndFailure(); return 0; } catch(Exception e) {Console.Error.WriteLine(e.Message);return 1;} }
+    static void ComputePortRouting() {
+        var fOff = new Fixture(b => b, compute: null, port: VsockDevice.ComputePort);
+        fOff.Init();
+        fOff.Tx(5300, 1);
+        fOff.Rx(5300, 3, Header); // default-off ComputePort 4043 must send RST
+        bool revoked = false;
+        var fOn = new Fixture(b => b, compute: req => { if (revoked) throw new IOException("revoked"); return [.. req, 0x7f]; }, port: VsockDevice.ComputePort);
+        fOn.Init(); fOn.Connect(5301);
+        fOn.Tx(5301, 5, Frame([10, 20]));
+        Check(fOn.Rx(5301, 5, 4096).AsSpan().SequenceEqual(Frame([10, 20, 0x7f])), "compute port 4043 round-trip");
+        revoked = true;
+        fOn.Tx(5301, 5, Frame([30]));
+        fOn.Rx(5301, 3, Header); // live revoke must send RST
+        Console.WriteLine("PASS compute port 4043 default-RST, authorized round-trip, and revoke-RST");
+    }
+    static int Main() { try { Sizes(); CreditAndClose(); FramingAndFailure(); ComputePortRouting(); return 0; } catch(Exception e) {Console.Error.WriteLine(e.Message);return 1;} }
 }

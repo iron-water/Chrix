@@ -90,7 +90,15 @@ def build(a):
     deb_records,replaced_paths=_parse_deb_overlay(a.deb_dir.resolve(),a.deb_pins.resolve() if a.deb_pins else None) if a.deb_dir else ([],set())
     with tempfile.TemporaryDirectory(prefix='chrix-ubuntu64-') as tmp:
         work=Path(tmp);items=[(p,0o40755,b'') for p in ('dev','proc','sys','lower','data','newroot')];
-        for n,source in [('init','native/x64/ubuntu-boot.c'),('agent','native/g3/guest/agent.c'),('supervise','native/g3/guest/distro-init.c'),('service','native/g3/guest/service.c')]:
+        for n,source in [
+            ('init','native/x64/ubuntu-boot.c'),
+            ('agent','native/g3/guest/agent.c'),
+            ('supervise','native/g3/guest/distro-init.c'),
+            ('service','native/g3/guest/service.c'),
+            ('chrix-host','native/g3/guest/chrix-host.c'),
+            ('chrix-shm','native/g3/guest/chrix-shm.c'),
+            ('chrix-compute','native/g3/guest/chrix-compute.c'),
+        ]:
             exe=work/n;subprocess.run([a.zig,'cc','-target','x86_64-linux-musl','-mcpu=baseline','-static','-Os','-s','-Wall','-Wextra','-Werror',ROOT/source,'-o',exe],check=True);items.append((n,0o100755,exe.read_bytes()))
         for name,program in [('chrix-agent','agent'),('chrix-services','service --daemon')]:
             unit=f'[Unit]\nDescription={name} on native amd64\nAfter=local-fs.target\n[Service]\nExecStart=/usr/local/lib/chrix/{program}\nEnvironment=PATH=/opt/chrix-node/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin\nRestart=on-failure\nTimeoutStopSec=8s\n[Install]\nWantedBy=multi-user.target\n';items.append((name+'.service',0o100644,unit.encode()))
