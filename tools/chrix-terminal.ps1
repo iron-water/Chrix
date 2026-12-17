@@ -68,6 +68,8 @@ param(
     [switch]$Systemd,
     [switch]$KeepAlive,
     [switch]$NoMagpieSync,
+    [switch]$NoFuiSync,
+    [string]$FuiLinuxRoot = "",
     [switch]$AdminOptIn,
     [switch]$NoPauseOnError,
     [switch]$PrintPlan,
@@ -475,6 +477,51 @@ function Resolve-HostMagpieSync {
     return [pscustomobject]@{ Enabled = $false; Source = ""; Connected = $false; BaseUrl = ""; PayloadJson = $null }
 }
 
+function Resolve-HostFuiLinuxSync {
+    param(
+        [bool]$SkipSync,
+        [string]$RootOverride,
+        [bool]$RootOverrideBound
+    )
+    if ($SkipSync) {
+        return [pscustomobject]@{ Enabled = $false; Root = ""; Source = ""; VersionId = ""; VersionDir = ""; Reason = "disabled" }
+    }
+    $candRoot = ""
+    if ($RootOverrideBound) {
+        $candRoot = $RootOverride
+    } elseif ([Environment]::GetEnvironmentVariables().Contains("CHRIX_FUI_LINUX_ROOT")) {
+        $candRoot = [string]$env:CHRIX_FUI_LINUX_ROOT
+    } else {
+        $candRoot = "C:\CustomPrograms\FuFuCode\fui-linux"
+    }
+    if ([string]::IsNullOrWhiteSpace($candRoot)) {
+        return [pscustomobject]@{ Enabled = $false; Root = ""; Source = ""; VersionId = ""; VersionDir = ""; Reason = "unconfigured" }
+    }
+    $candRoot = $candRoot.Trim()
+    $ptrPath = Join-Path $candRoot "current.txt"
+    if (-not (Test-Path -LiteralPath $ptrPath -PathType Leaf)) {
+        return [pscustomobject]@{ Enabled = $false; Root = $candRoot; Source = ""; VersionId = ""; VersionDir = ""; Reason = "no-current-pointer" }
+    }
+    $verId = ([System.IO.File]::ReadAllText($ptrPath)).Trim()
+    if ([string]::IsNullOrWhiteSpace($verId) -or $verId -notmatch '^[A-Za-z0-9._-]+$') {
+        return [pscustomobject]@{ Enabled = $false; Root = $candRoot; Source = $ptrPath; VersionId = ""; VersionDir = ""; Reason = "invalid-version-id" }
+    }
+    $verDir = Join-Path (Join-Path $candRoot "versions") $verId
+    foreach ($req in @("fui", "fui.dll", "FumoHost", "FumoHost.dll")) {
+        if (-not (Test-Path -LiteralPath (Join-Path $verDir $req) -PathType Leaf)) {
+            return [pscustomobject]@{ Enabled = $false; Root = $candRoot; Source = $ptrPath; VersionId = ""; VersionDir = ""; Reason = "incomplete-version-dir" }
+        }
+    }
+    return [pscustomobject]@{
+        Enabled    = $true
+        Root       = $candRoot
+        Source     = $ptrPath
+        VersionId  = $verId
+        VersionDir = $verDir
+        Reason     = "ready"
+    }
+}
+
 function Get-HostConfiguredProxy {
     foreach ($name in @("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")) {
         $v = [Environment]::GetEnvironmentVariable($name)
@@ -782,6 +829,8 @@ if ($InstallProfile) {
     if ($Systemd) { $cmdParts += "-Systemd" }
     if ($KeepAlive) { $cmdParts += "-KeepAlive" }
     if ($NoMagpieSync) { $cmdParts += "-NoMagpieSync" }
+    if ($NoFuiSync) { $cmdParts += "-NoFuiSync" }
+    if ($PSBoundParameters.ContainsKey("FuiLinuxRoot") -and $FuiLinuxRoot) { $cmdParts += @("-FuiLinuxRoot", (ConvertTo-Win32ArgQuoted $FuiLinuxRoot)) }
     if ($AdminOptIn) { $cmdParts += "-AdminOptIn" }
     $cmdLine = $cmdParts -join " "
 
@@ -1028,6 +1077,7 @@ foreach ($kv in $explicitEnvMap.GetEnumerator()) {
 }
 
 $magpieSync = Resolve-HostMagpieSync -IsOffline $effectiveOffline -SkipSync ([bool]$NoMagpieSync -or $sessionEnv.Contains("FUFUCODE_DATA_ROOT"))
+$fuiSync = Resolve-HostFuiLinuxSync -SkipSync ([bool]$NoFuiSync) -RootOverride $FuiLinuxRoot -RootOverrideBound ($PSBoundParameters.ContainsKey("FuiLinuxRoot"))
 
 if ($PrintPlan) {
     [pscustomobject]@{
@@ -1076,6 +1126,13 @@ if ($PrintPlan) {
             connected = $magpieSync.Connected
             baseUrl   = $magpieSync.BaseUrl
             source    = $magpieSync.Source
+        }
+        fuiSync          = [pscustomobject]@{
+            enabled    = $fuiSync.Enabled
+            versionId  = $fuiSync.VersionId
+            versionDir = $fuiSync.VersionDir
+            source     = $fuiSync.Source
+            reason     = $fuiSync.Reason
         }
         workdir          = $effectiveWorkdir
         command          = $Command
@@ -1322,8 +1379,132 @@ if ! grep -qE '(^|[[:space:]])host\.chrix\.internal([[:space:]]|$)' /etc/hosts 2
 fi
 '@
 }
-& $chrixExe exec $EnvName $prepCmd --timeout 10 *> $null
+if ($fuiSync.Enabled) {
+    $prepCmd += "`n" + @'
+if [ -x /opt/fufucode-fui/current/fui ] && [ -x /opt/fufucode-fui/current/FumoHost ] && [ -f /opt/fufucode-fui/.current ]; then
+  printf '__CHRIX_FUI_VER=%s\n' "$(tr -d ' \t\r\n' < /opt/fufucode-fui/.current 2>/dev/null || true)"
+else
+  printf '__CHRIX_FUI_VER=\n'
+fi
+'@
+}
+$prepOut = & $chrixExe exec $EnvName $prepCmd --timeout 10 2>$null
 if ($LASTEXITCODE -eq 0) {
+    if ($fuiSync.Enabled) {
+        $guestFuiVer = ""
+        foreach ($line in @($prepOut)) {
+            if ($line -match '^__CHRIX_FUI_VER=(.*)$') {
+                $guestFuiVer = $Matches[1].Trim()
+                break
+            }
+        }
+        if ($guestFuiVer -ne $fuiSync.VersionId) {
+            Write-Host "[chrix] syncing FuFuCode FUI ($($fuiSync.VersionId))..." -ForegroundColor DarkGray
+            $tmpFuiTar = Join-Path ([System.IO.Path]::GetTempPath()) "chrix-fui-$sessionScriptId.tar.gz"
+            $guestFuiArchive = "/tmp/chrix-fui-$sessionScriptId.tar.gz"
+            try {
+                try { [void][System.Formats.Tar.TarFile] } catch { Add-Type -AssemblyName System.Formats.Tar }
+                $gzFs = [System.IO.File]::Create($tmpFuiTar)
+                try {
+                    $gzStream = [System.IO.Compression.GZipStream]::new($gzFs, [System.IO.Compression.CompressionLevel]::Fastest)
+                    try {
+                        [System.Formats.Tar.TarFile]::CreateFromDirectory($fuiSync.VersionDir, $gzStream, $false)
+                    } finally {
+                        $gzStream.Dispose()
+                    }
+                } finally {
+                    $gzFs.Dispose()
+                }
+                & $chrixExe upload $EnvName $tmpFuiTar $guestFuiArchive *> $null
+                if ($LASTEXITCODE -eq 0) {
+                    $installFuiSh = @'
+set -e
+FUI_BASE="/opt/fufucode-fui"
+VER="__VER__"
+ARCHIVE="__ARCHIVE__"
+STAGE="$FUI_BASE/versions/.staging-__SID__"
+TARGET="$FUI_BASE/versions/$VER"
+cleanup() { rm -rf "$STAGE" "$ARCHIVE"; }
+trap cleanup EXIT
+
+mkdir -p "$FUI_BASE/versions"
+rm -rf "$STAGE"
+mkdir -p "$STAGE"
+tar --no-same-owner -xzf "$ARCHIVE" -C "$STAGE"
+test -f "$STAGE/fui" -a -f "$STAGE/fui.dll" -a -f "$STAGE/FumoHost" -a -f "$STAGE/FumoHost.dll"
+chmod -R u+rwX,go+rX "$STAGE"
+chmod 0755 "$STAGE/fui" "$STAGE/FumoHost"
+chown -R root:root "$STAGE"
+
+for entry in "$FUI_BASE"/* "$FUI_BASE"/.*; do
+  base="$(basename "$entry")"
+  case "$base" in
+    .|..|versions|current|.current) continue ;;
+    *) rm -rf "$entry" 2>/dev/null || true ;;
+  esac
+done
+
+PREV_VER=""
+if [ -f "$FUI_BASE/.current" ]; then
+  PREV_VER="$(tr -d ' \t\r\n' < "$FUI_BASE/.current" 2>/dev/null || true)"
+fi
+
+if [ -d "$TARGET" ]; then
+  OLD_TARGET="$FUI_BASE/versions/.old-__SID__"
+  rm -rf "$OLD_TARGET"
+  mv "$TARGET" "$OLD_TARGET"
+fi
+mv "$STAGE" "$TARGET"
+
+ln -sfn "versions/$VER" "$FUI_BASE/.current.lnk"
+mv -Tf "$FUI_BASE/.current.lnk" "$FUI_BASE/current"
+
+cat <<'WR_EOF' > "$FUI_BASE/.fui.tmp"
+#!/bin/sh
+exec /opt/fufucode-fui/current/fui "$@"
+WR_EOF
+chmod 0755 "$FUI_BASE/.fui.tmp"
+mv -f "$FUI_BASE/.fui.tmp" "$FUI_BASE/fui"
+
+cat <<'WR_EOF' > "$FUI_BASE/.FumoHost.tmp"
+#!/bin/sh
+exec /opt/fufucode-fui/current/FumoHost "$@"
+WR_EOF
+chmod 0755 "$FUI_BASE/.FumoHost.tmp"
+mv -f "$FUI_BASE/.FumoHost.tmp" "$FUI_BASE/FumoHost"
+
+mkdir -p /usr/local/bin
+ln -sfn /opt/fufucode-fui/fui /usr/local/bin/fui
+ln -sfn /opt/fufucode-fui/FumoHost /usr/local/bin/FumoHost
+
+printf '%s\n' "$VER" > "$FUI_BASE/.current.tmp"
+chmod 0644 "$FUI_BASE/.current.tmp"
+mv -f "$FUI_BASE/.current.tmp" "$FUI_BASE/.current"
+
+for d in "$FUI_BASE/versions"/* "$FUI_BASE/versions"/.old-*; do
+  [ -d "$d" ] || continue
+  dn="$(basename "$d")"
+  case "$dn" in
+    "$VER"|"$PREV_VER"|".staging-"*) continue ;;
+    *) rm -rf "$d" 2>/dev/null || true ;;
+  esac
+done
+'@.Replace("__VER__", $fuiSync.VersionId).Replace("__ARCHIVE__", $guestFuiArchive).Replace("__SID__", $sessionScriptId)
+                    $installFuiB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($installFuiSh))
+                    & $chrixExe exec $EnvName "printf '%s' '$installFuiB64' | base64 -d | sh" --timeout 60 *> $null
+                    if ($LASTEXITCODE -ne 0) {
+                        Write-Warning "[chrix] FuFuCode FUI guest install failed (exit $LASTEXITCODE); continuing with existing version."
+                    }
+                } else {
+                    Write-Warning "[chrix] FuFuCode FUI archive upload failed (exit $LASTEXITCODE); continuing with existing version."
+                }
+            } catch {
+                Write-Warning "[chrix] FuFuCode FUI sync failed: $($_.Exception.Message)"
+            } finally {
+                if (Test-Path -LiteralPath $tmpFuiTar) { Remove-Item -LiteralPath $tmpFuiTar -Force -ErrorAction SilentlyContinue }
+            }
+        }
+    }
     $tmpLocal = Join-Path ([System.IO.Path]::GetTempPath()) "chrix-sess-$sessionScriptId.sh"
     try {
         $utf8NoBom = [System.Text.UTF8Encoding]::new($false)

@@ -427,11 +427,18 @@ def test_security_guards_and_plan(rt: Path, assets: Path, work_dir: Path) -> dic
         },
         'thinkingLevel': 'high',
     }), encoding='utf-8')
+    fake_fui_linux = work_dir / 'fui-linux-plan'
+    fui_ver_dir = fake_fui_linux / 'versions' / '2.4.99-test1234'
+    fui_ver_dir.mkdir(parents=True, exist_ok=True)
+    (fake_fui_linux / 'current.txt').write_text('2.4.99-test1234', encoding='utf-8')
+    for fname in ('fui', 'fui.dll', 'FumoHost', 'FumoHost.dll'):
+        (fui_ver_dir / fname).write_bytes(b'stub')
     base_env = {
         'CHRIX_HOME': str(work_dir / 'home-plan'),
         'CHRIX_RUNTIME': str(rt / 'worker'),
         'CHRIX_ASSETS': str(assets),
         'LOCALAPPDATA': str(fake_localappdata),
+        'CHRIX_FUI_LINUX_ROOT': str(fake_fui_linux),
         'F04_PASS_TOKEN': 'tok-allow-123',
         'F04_UNLISTED_HOST': 'should-never-leak',
         'WT_SESSION': 'wt-plan-session-uuid',
@@ -497,10 +504,12 @@ def test_security_guards_and_plan(rt: Path, assets: Path, work_dir: Path) -> dic
     assert plan['magpieSync']['enabled'] is True and plan['magpieSync']['connected'] is True, plan['magpieSync']
     assert plan['magpieSync']['baseUrl'] == 'http://host.chrix.internal:3425/v1', plan['magpieSync']
     assert plan['magpieSync']['source'].endswith('chrix-magpie-sync.json'), plan['magpieSync']
-    rp_nomagpie = run_pwsh(['-EnvName', 'plan-env', '-Runtime', str(rt), '-Assets', str(assets), '-NoMagpieSync', '-PrintPlan'], base_env)
+    assert plan['fuiSync']['enabled'] is True and plan['fuiSync']['versionId'] == '2.4.99-test1234', plan['fuiSync']
+    rp_nomagpie = run_pwsh(['-EnvName', 'plan-env', '-Runtime', str(rt), '-Assets', str(assets), '-NoMagpieSync', '-NoFuiSync', '-PrintPlan'], base_env)
     assert rp_nomagpie.returncode == 0, rp_nomagpie.stderr
     plan_nomagpie = json.loads(rp_nomagpie.stdout)
     assert plan_nomagpie['magpieSync']['enabled'] is False, plan_nomagpie['magpieSync']
+    assert plan_nomagpie['fuiSync']['enabled'] is False, plan_nomagpie['fuiSync']
     results['print_plan'] = plan
 
     # 5. -InstallProfile preserves existing settings.json + rejects secret -Env
@@ -700,6 +709,7 @@ print('F04_JSON_BEGIN:' + json.dumps(checks) + ':F04_JSON_END', flush=True)
     child_env = os.environ.copy()
     child_env['CHRIX_HOME'] = str(home_dir)
     child_env['LOCALAPPDATA'] = str(fake_localappdata)
+    child_env['CHRIX_FUI_LINUX_ROOT'] = ''
     child_env['F04_TEST_API_KEY'] = api_key
     child_env['F04_UNLISTED_SECRET'] = 'must-not-leak-into-guest'
     child_env['WT_SESSION'] = 'f04-conpty-wt-guid'
@@ -794,11 +804,55 @@ print('F04_JSON_BEGIN:' + json.dumps(checks) + ':F04_JSON_END', flush=True)
     assert rc_ro == 0 and 'F04_RO_PASS' in ro_out, f'RO rebind failed rc={rc_ro}:\n{ro_out}'
     assert not (ws_dir / 'ro-denied.txt').exists(), 'ro share allowed host file write'
 
+    # Exercise live Chrix auto-sync (initial install -> no-op hit -> upgrade + rollback retain/prune)
+    fui_sync_root = work_dir / 'fui-linux-sync'
+    for ver, tag in [('2.4.98-smoke1', 'V1'), ('2.4.99-smoke2', 'V2'), ('2.4.100-smoke3', 'V3')]:
+        vdir = fui_sync_root / 'versions' / ver
+        vdir.mkdir(parents=True, exist_ok=True)
+        (vdir / 'fui').write_text(f'#!/bin/sh\necho FUI_{tag}_OK\n', encoding='utf-8', newline='\n')
+        (vdir / 'fui.dll').write_bytes(tag.encode('ascii'))
+        (vdir / 'FumoHost').write_text(f'#!/bin/sh\necho HOST_{tag}_OK\n', encoding='utf-8', newline='\n')
+        (vdir / 'FumoHost.dll').write_bytes(tag.encode('ascii'))
+
+    sync_env = {**child_env, 'CHRIX_FUI_LINUX_ROOT': str(fui_sync_root)}
+    def _run_sync(check_cmd: str) -> str:
+        c = (
+            f'"{pwsh}" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "{SCRIPT}" '
+            f'-EnvName f04-smoke -Runtime "{rt}" -Assets "{assets}" '
+            f'-Command "{check_cmd}" -NoPauseOnError'
+        )
+        p = ConPtySession(c, str(ROOT), sync_env, cols=100, rows=30)
+        try:
+            rc_s = p.wait(timeout=45.0)
+            out_s = strip_ansi(p.output_text())
+        finally:
+            p.close()
+        assert rc_s == 0, f'fuiSync step failed rc={rc_s}:\n{out_s}'
+        return out_s
+
+    probe_sh = 'fui && FumoHost && printf CUR=%s\\\\n $(cat /opt/fufucode-fui/.current) && ls -1 /opt/fufucode-fui/versions | tr \\\\n ,'
+    (fui_sync_root / 'current.txt').write_text('2.4.98-smoke1', encoding='utf-8')
+    s1 = _run_sync(probe_sh)
+    assert 'syncing FuFuCode FUI (2.4.98-smoke1)' in s1 and 'FUI_V1_OK' in s1 and 'HOST_V1_OK' in s1 and 'CUR=2.4.98-smoke1' in s1, s1
+
+    s1_hit = _run_sync('fui && printf CUR=%s\\\\n $(cat /opt/fufucode-fui/.current)')
+    assert 'syncing FuFuCode FUI' not in s1_hit and 'FUI_V1_OK' in s1_hit and 'CUR=2.4.98-smoke1' in s1_hit, s1_hit
+
+    (fui_sync_root / 'current.txt').write_text('2.4.99-smoke2', encoding='utf-8')
+    s2 = _run_sync(probe_sh)
+    assert 'FUI_V2_OK' in s2 and 'CUR=2.4.99-smoke2' in s2, s2
+
+    (fui_sync_root / 'current.txt').write_text('2.4.100-smoke3', encoding='utf-8')
+    s3 = _run_sync(probe_sh)
+    assert 'FUI_V3_OK' in s3 and 'HOST_V3_OK' in s3 and 'CUR=2.4.100-smoke3' in s3, s3
+    assert '2.4.99-smoke2' in s3 and '2.4.98-smoke1' not in s3, f'expected v2 rollback retained and v1 pruned: {s3}'
+
     return {
         'elapsed_s': elapsed_s,
         'checks': checks,
         'host_verified_guest_write': True,
         'ro_rebind_and_deny_ok': True,
+        'fui_sync_lifecycle_ok': True,
         'host_forward_reply': fwd_reply.decode('utf-8'),
         'gateway_hits': len(gw_hits),
         'proxy_hits': len(px_hits),
@@ -890,18 +944,23 @@ def test_real_fufucode_fui(rt: Path, assets: Path, fui_home: Path, fui_env: str,
     try:
         # 1. Wait for git ownership check + FUI full-screen startup (alt-screen + SGR mouse + UI render)
         assert pty.wait_for(b'F04_GIT_OWNERSHIP_OK', timeout=45.0) >= 0, f'missing git ownership ok:\n{strip_ansi(pty.output_text())}'
-        assert pty.wait_for(b'\x1b[?1049h', timeout=60.0) >= 0, f'FUI did not enter alt-screen:\n{strip_ansi(pty.output_text())}'
+        alt_end = pty.wait_for(b'\x1b[?1049h', timeout=60.0)
+        assert alt_end >= 0, f'FUI did not enter alt-screen:\n{strip_ansi(pty.output_text())}'
+        alt_start = max(0, alt_end - len(b'\x1b[?1049h'))
         t_alt = round(time.monotonic() - t0, 2)
         metrics['alt_screen_s'] = t_alt
 
-        # Give FUI a moment to paint its initial frame (model/welcome/composer)
+        # Give FUI a moment to paint its initial truecolor frame inside alt-screen
         deadline = time.monotonic() + 25.0
+        ready_tok = '就绪'.encode('utf-8')
         while time.monotonic() < deadline:
-            raw = pty.output_bytes()
-            if b'\x1b[?1006h' in raw and (b'f04-mock-model' in raw or b'FUI' in raw or b'FUMO' in raw):
+            after_alt = pty.output_bytes()[alt_start:]
+            if (b'\x1b[?1006h' in after_alt
+                    and (b'\x1b[38;2;' in after_alt or b'\x1b[48;2;' in after_alt)
+                    and (b'f04-mock-model' in after_alt or ready_tok in after_alt or b'FUMO' in after_alt)):
                 break
             time.sleep(0.15)
-        raw_after_start = pty.output_bytes()
+        raw_after_start = pty.output_bytes()[alt_start:]
         metrics['startup_bytes'] = len(raw_after_start)
         metrics['has_alt_screen_enter'] = b'\x1b[?1049h' in raw_after_start
         metrics['has_sgr_mouse_enable'] = b'\x1b[?1006h' in raw_after_start
