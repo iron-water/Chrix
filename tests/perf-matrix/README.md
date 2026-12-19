@@ -39,3 +39,48 @@ python -B -u tests/perf-matrix/run.py --out .work/p41-matrix/report.json
 # Run a single subset during P4.2-P4.6 iteration (e.g., only vector or 9P benchmarks)
 python -B -u tests/perf-matrix/run.py --only vec_fma3,vec_f16c --skip-build
 ```
+
+## Schema 2 reports, states and release gate
+
+`run.py` writes `schema: 2` reports (`schema.v2.json`) with `profile` in
+`diagnostic` (3 rounds) / `candidate` (10) / `release` (20), an `environment`
+snapshot from `host_info.py` (commit, git dirtiness, Windows build, CPU, power
+plan, clang/dotnet, asset manifest, initrd, kernel, AOT DLLs), the fixed
+`workloads` id lists and, per benchmark, four independent states:
+
+| State | Meaning |
+| --- | --- |
+| `cold` | New boot with `CHRIX_NO_JITCACHE=1` |
+| `warm` | Restart using the same jitcache version |
+| `persistent` | Repeated commands in one live guest session |
+| `io-steady` | Repeated command after device/9P/network setup in one session |
+
+Every state keeps all executed pairs in the order they ran (alternating
+`wsl2`/`chrix`), retains failed samples verbatim and computes `pair_stats.py`
+statistics (`validPairs`, `invalidRounds`, `eligible`, `ratioMedian`,
+`ratioP95`, `ratioCI95`). Ratios are only emitted for an eligible sample
+(>= 10 valid pairs, both orders, alternating, one digest). `g5.status` is
+always `unverified`; the report never claims G5.
+
+```powershell
+# Diagnostic / candidate / release matrix runs
+python -B -u tests/perf-matrix/run.py --profile diagnostic --out .work/p41-matrix/diagnostic.json
+python -B -u tests/perf-matrix/run.py --profile candidate --out .work/p41-matrix/candidate.json
+python -B -u tests/perf-matrix/run.py --profile release --out .work/p41-matrix/release.json
+
+# Release gate: five gate classes (functional, proof, performance, security, cache identity).
+# Proof input is the schema-2 manifest (ruleId chrix.dynjit.v2 + four ruleIds,
+# runtimeVerified=false); --cache-identity is the cache identity evidence JSON.
+python -B -u tests/perf-matrix/release_gate.py `
+  --baseline .work/gate/baseline.json --candidate .work/gate/candidate.json `
+  --agent .work/gate/agent/ --io .work/gate/io/ --npm .work/gate/npm/ `
+  --functional .work/gate/functional.json --security .work/gate/security.json `
+  --proof .work/gate/proof-result.json --cache-identity .work/gate/cache-identity.json `
+  --targets vec_fma3_ps --agent-targets grep-tree --out .work/gate/result.json
+
+# Unit tests (stdlib only, no guest/WSL/npm)
+python -B -m unittest discover -s tests/perf-matrix -p "test_*.py" -v
+```
+
+Exit codes: `0` pass, `1` threshold failure, `2` rejected input/missing data
+(including unverified G5 claims or non-release profiles).

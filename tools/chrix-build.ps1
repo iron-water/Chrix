@@ -1,20 +1,215 @@
-param([switch]$WithNetwork,[string]$Out)
+param(
+    [switch]$WithNetwork,
+    [string]$Out,
+    [switch]$Offline,
+    [Alias('PrebuiltAotDll')][string]$AotDll,
+    [string]$ProofManifest,
+    [switch]$IncdecJcc,
+    [switch]$AluJcc,
+    [switch]$SinglePage,
+    [switch]$RuleStats,
+    [string[]]$Elf,
+    [string]$LlvmPrefix,
+    [string]$Kernel,
+    [string]$Arm64Kernel,
+    [string[]]$Assets,
+    [string]$AotWork,
+    [switch]$SkipAot,
+    [switch]$RequireComplete
+)
+# Chrix product build entry (offline-first).
+# Builds CLI + Worker + native DLLs, then assembles kernel, image assets and the
+# AOT/DynJIT DLL into one runtime directory. Missing pieces are listed explicitly;
+# pass -RequireComplete to fail when a required runtime piece is absent.
+# Existing callers that only need the CLI/Worker keep working without -RequireComplete.
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if(!$Out){$Out=Join-Path $root '.work/product'}
 $out=[IO.Directory]::CreateDirectory($Out).FullName
+
+# Offline-first: use only local NuGet/Go caches, never download packages/toolchains.
+$env:DOTNET_CLI_TELEMETRY_OPTOUT='1'
+$env:DOTNET_NOLOGO='1'
+$env:DOTNET_SKIP_FIRST_TIME_EXPERIENCE='1'
+$env:GOPROXY='off'
+$env:GOSUMDB='off'
+$env:GOTOOLCHAIN='local'
+$env:GOWORK='off'
+
+$missing=New-Object System.Collections.Generic.List[object]
+$requestedFailure=$false
+function Add-Missing {
+    param([string]$Component,[string]$Detail,[string]$Hint='',[bool]$Required=$true)
+    $missing.Add([pscustomobject]@{Component=$Component;Detail=$Detail;Hint=$Hint;Required=$Required}) | Out-Null
+}
+function Get-Sha256([string]$Path) {
+    return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
+}
+function Resolve-InputPath([string]$Path,[string]$Base) {
+    if(!$Path){return $null}
+    if([IO.Path]::IsPathRooted($Path)){return [IO.Path]::GetFullPath($Path)}
+    $fromCwd=Join-Path (Get-Location).Path $Path
+    if(Test-Path -LiteralPath $fromCwd){return [IO.Path]::GetFullPath($fromCwd)}
+    $fromRoot=Join-Path $Base $Path
+    if(Test-Path -LiteralPath $fromRoot){return [IO.Path]::GetFullPath($fromRoot)}
+    return [IO.Path]::GetFullPath($fromCwd)
+}
+function Get-PeMachine([string]$Path) {
+    if(-not (Test-Path -LiteralPath $Path -PathType Leaf)){return 0}
+    $fs=$null
+    try{
+        $fs=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+        if($fs.Length -lt 0x40){return 0}
+        $br=New-Object IO.BinaryReader($fs)
+        if($br.ReadUInt16() -ne 0x5A4D){return 0}
+        $fs.Position=0x3C
+        $pe=$br.ReadUInt32()
+        if(($pe+6) -gt $fs.Length){return 0}
+        $fs.Position=$pe
+        if($br.ReadUInt32() -ne 0x00004550){return 0}
+        return [int]$br.ReadUInt16()
+    }catch{return 0}finally{if($fs){$fs.Dispose()}}
+}
+function Test-PeImage([string]$Path) { return ((Get-PeMachine $Path) -ne 0) }
+
+function Copy-AssetSet([string]$ManifestFile,[string]$OutRoot){
+    $srcDir=Split-Path -Parent $ManifestFile
+    try{
+        $m=Get-Content -LiteralPath $ManifestFile -Raw | ConvertFrom-Json
+    }catch{
+        Add-Missing 'assets' "unreadable asset manifest $ManifestFile`: $($_.Exception.Message)" 'pass a valid manifest.json with -Assets' $true
+        return
+    }
+    $arch=''
+    if($m.PSObject.Properties.Name -contains 'Architecture'){$arch=[string]$m.Architecture}
+    $sub=if($arch -eq 'amd64'){'amd64'}else{''}
+    $destDir=if($sub){Join-Path (Join-Path $OutRoot 'assets') $sub}else{Join-Path $OutRoot 'assets'}
+    $null=[IO.Directory]::CreateDirectory($destDir)
+    $label=if($sub){"assets/$sub"}else{'assets'}
+    $destManifest=Join-Path $destDir 'manifest.json'
+    if([IO.Path]::GetFullPath($ManifestFile) -ne [IO.Path]::GetFullPath($destManifest)){
+        Copy-Item -LiteralPath $ManifestFile -Destination $destManifest -Force
+    }
+    foreach($key in @('Initrd','Root','Blank')){
+        if(-not ($m.PSObject.Properties.Name -contains $key)){
+            Add-Missing "$label/manifest.json" "manifest missing $key" 'provide the complete asset manifest (Version, Initrd, Root, Blank and Sha fields)' $true
+            continue
+        }
+        $name=[string]$m.$key
+        if(!$name -or [IO.Path]::GetFileName($name) -ne $name){
+            Add-Missing "$label/$key" "unsafe asset filename '$name'" 'asset names must be plain filenames inside the manifest directory' $true
+            continue
+        }
+        $src=Join-Path $srcDir $name
+        $dst=Join-Path $destDir $name
+        if(-not (Test-Path -LiteralPath $src -PathType Leaf)){
+            if(Test-Path -LiteralPath $dst -PathType Leaf){
+                Write-Host "[chrix-build] asset kept: $dst"
+            }else{
+                Add-Missing "$label/$name" "missing image referenced by $ManifestFile" 'place the image next to its manifest or pass -Assets with the complete asset directory' $true
+            }
+            continue
+        }
+        $shaKey=$key+'Sha'
+        if($m.PSObject.Properties.Name -contains $shaKey){
+            $want=([string]$m.$shaKey).ToLowerInvariant()
+            if($want){
+                $got=Get-Sha256 $src
+                if($got -ne $want){
+                    Add-Missing "$label/$name" "SHA-256 mismatch (manifest $want, file $got)" 'rebuild the assets or pass matching manifest/images' $true
+                    continue
+                }
+            }
+        }
+        if([IO.Path]::GetFullPath($src) -ne [IO.Path]::GetFullPath($dst)){
+            Copy-Item -LiteralPath $src -Destination $dst -Force
+        }
+    }
+    Write-Host "[chrix-build] assets $label <- $ManifestFile"
+}
+
+function Copy-AotArtifacts([string]$SourceDll,[string]$OutRoot){
+    $destX64=Join-Path $OutRoot 'x64/chrix-aot.dll'
+    $destWorker=Join-Path $OutRoot 'worker/chrix-aot.dll'
+    $null=[IO.Directory]::CreateDirectory((Split-Path -Parent $destX64))
+    $null=[IO.Directory]::CreateDirectory((Split-Path -Parent $destWorker))
+    if([IO.Path]::GetFullPath($SourceDll) -ne [IO.Path]::GetFullPath($destX64)){
+        Copy-Item -LiteralPath $SourceDll -Destination $destX64 -Force
+    }
+    if([IO.Path]::GetFullPath($destX64) -ne [IO.Path]::GetFullPath($destWorker)){
+        Copy-Item -LiteralPath $destX64 -Destination $destWorker -Force
+    }
+    $jsonSrc=[IO.Path]::ChangeExtension($SourceDll,'.json')
+    if(Test-Path -LiteralPath $jsonSrc -PathType Leaf){
+        foreach($sub in @('x64','worker')){
+            $dj=Join-Path $OutRoot "$sub/chrix-aot.json"
+            if([IO.Path]::GetFullPath($jsonSrc) -ne [IO.Path]::GetFullPath($dj)){
+                Copy-Item -LiteralPath $jsonSrc -Destination $dj -Force
+            }
+        }
+    }
+}
+
+# ---- 1. Worker + native device/job/bridge DLLs ----
 $worker=Join-Path $out 'worker'
 & "$root/native/g3/build.ps1" -Out $worker
-if($WithNetwork){Push-Location -LiteralPath "$root/native/g3/net";try{& go build -mod=readonly -trimpath -o "$worker/chrix-net.exe" .;if($LASTEXITCODE){throw 'network helper build'}}finally{Pop-Location}}
-$pkgCache="$env:USERPROFILE\.nuget\packages"
-if(Test-Path -LiteralPath "$pkgCache\microsoft.netcore.app.crossgen2.win-x64"){
+
+# ---- 2. Optional Go network helper (offline module cache only) ----
+if($WithNetwork){
+    if(-not (Get-Command go -ErrorAction SilentlyContinue)){
+        Add-Missing 'worker/chrix-net.exe' 'go not found in PATH' 'install Go 1.27 or omit -WithNetwork (offline workloads do not need the network helper)' $true
+        $requestedFailure=$true
+    }else{
+        $goRc=1
+        Push-Location -LiteralPath (Join-Path $root 'native/g3/net')
+        try{
+            & go build -mod=readonly -trimpath -o (Join-Path $worker 'chrix-net.exe') .
+            $goRc=$LASTEXITCODE
+        }finally{Pop-Location}
+        if($goRc){
+            Add-Missing 'worker/chrix-net.exe' "go build failed (exit $goRc) with offline module cache" 'populate GOMODCACHE (e.g. github.com/containers/gvisor-tap-vsock v0.9.1) or build the helper once with network access' $true
+            $requestedFailure=$true
+        }
+    }
+}
+
+# ---- 3. Broker (managed product CLI) ----
+$pkgCache=if($env:NUGET_PACKAGES){$env:NUGET_PACKAGES}else{"$env:USERPROFILE\.nuget\packages"}
+# ReadyToRun is only usable when every exact runtime pack selected by the
+# project is present. A different SDK patch can leave a Crossgen2 directory
+# behind while the requested runtime pack is absent, which makes publish fail
+# during restore even though an ordinary Release build is fully usable.
+$brokerPublishReady=$false
+try{
+    $brokerItems=& dotnet msbuild "$root/product/Chrix.csproj" -nologo '-getProperty:TargetFramework,RuntimeFrameworkVersion' '-getItem:KnownCrossgen2Pack,KnownFrameworkReference'
+    if($LASTEXITCODE -eq 0){
+        $brokerInfo=($brokerItems -join "`n") | ConvertFrom-Json
+        $runtimeVersion=[string]$brokerInfo.Properties.RuntimeFrameworkVersion
+        if(!$runtimeVersion){
+            $runtimeVersion=[string](($brokerInfo.Items.KnownFrameworkReference | Where-Object Identity -eq 'Microsoft.NETCore.App' | Select-Object -First 1).DefaultRuntimeFrameworkVersion)
+        }
+        $crossgenVersion=[string](($brokerInfo.Items.KnownCrossgen2Pack | Where-Object TargetFramework -eq $brokerInfo.Properties.TargetFramework | Select-Object -First 1).Crossgen2PackVersion)
+        $requiredBrokerPacks=@(
+            "microsoft.netcore.app.crossgen2.win-x64/$crossgenVersion",
+            "microsoft.netcore.app.runtime.win-x64/$runtimeVersion",
+            "microsoft.windowsdesktop.app.runtime.win-x64/$runtimeVersion",
+            "microsoft.aspnetcore.app.runtime.win-x64/$runtimeVersion"
+        )
+        $brokerPublishReady=($requiredBrokerPacks | Where-Object { -not (Test-Path -LiteralPath (Join-Path $pkgCache "$_/.nupkg.metadata")) }).Count -eq 0
+        if(!$brokerPublishReady){Write-Host "Broker ReadyToRun disabled: missing exact offline packs $($requiredBrokerPacks -join ', ')"}
+    }
+}catch{Write-Host "Broker ReadyToRun probe failed, using ordinary Release build: $($_.Exception.Message)"}
+if($brokerPublishReady){
     & dotnet publish "$root/product/Chrix.csproj" -c Release -r win-x64 --no-self-contained -p:PublishReadyToRun=true -p:NuGetAudit=false --source $pkgCache --artifacts-path "$root/.work/product/obj/broker" -o $out --nologo
 }else{
-    & dotnet build "$root/product/Chrix.csproj" -c Release --artifacts-path "$root/.work/product/obj/broker" -o $out --nologo
+    & dotnet build "$root/product/Chrix.csproj" -c Release --artifacts-path "$root/.work/product/obj/broker" -o $out --nologo -p:NuGetAudit=false
 }
 if($LASTEXITCODE){throw 'broker build'}
+
+# ---- 4. Native CLI (chrix.exe) ----
 if(-not (Get-Command cl.exe -ErrorAction SilentlyContinue)){
     $vswhere="${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    if(-not (Test-Path -LiteralPath $vswhere)){throw 'Missing VS x64 tools'}
     $vs=& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
     if(!$vs){throw 'Missing VS x64 tools'}
     & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
@@ -29,3 +224,243 @@ Copy-Item -LiteralPath "$worker/chrix-job.dll" -Destination (Join-Path $out 'chr
 Copy-Item -LiteralPath "$worker/chrix-owner.exe" -Destination (Join-Path $out 'chrix-owner.exe') -Force
 if(Test-Path -LiteralPath "$worker/projfsbridge.dll"){Copy-Item -LiteralPath "$worker/projfsbridge.dll" -Destination (Join-Path $out 'projfsbridge.dll') -Force}
 if(Test-Path -LiteralPath "$worker/cfbridge.dll"){Copy-Item -LiteralPath "$worker/cfbridge.dll" -Destination (Join-Path $out 'cfbridge.dll') -Force}
+
+# ---- 5. Guest kernels (x64/chrix-kernel.dll amd64, worker/chrix-kernel.dll arm64) ----
+$kernelSrc=if($Kernel){Resolve-InputPath $Kernel $root}else{Join-Path $root '.work/product/x64/chrix-kernel.dll'}
+$destKernel=Join-Path $out 'x64/chrix-kernel.dll'
+$null=[IO.Directory]::CreateDirectory((Split-Path -Parent $destKernel))
+if($kernelSrc -and (Test-Path -LiteralPath $kernelSrc -PathType Leaf)){
+    $mach=Get-PeMachine $kernelSrc
+    if($mach -ne 0x8664){
+        Add-Missing 'x64/chrix-kernel.dll' "not an amd64 guest kernel (PE machine 0x$($mach.ToString('x'))): $kernelSrc" 'build with CHRIX_ISA=amd64 tools/chrix-kernel.sh or pass -Kernel <chrix-kernel.dll>' $true
+    }else{
+        Copy-Item -LiteralPath $kernelSrc -Destination $destKernel -Force
+        Write-Host "[chrix-build] kernel x64 <- $kernelSrc (sha256=$(Get-Sha256 $destKernel))"
+    }
+}elseif(Test-Path -LiteralPath $destKernel -PathType Leaf){
+    Write-Host "[chrix-build] kernel x64 kept: $destKernel"
+}else{
+    Add-Missing 'x64/chrix-kernel.dll' "missing (looked at $kernelSrc)" 'build with: wsl -d Ubuntu-26.04 --cd <repo> --exec env CHRIX_ISA=amd64 bash tools/chrix-kernel.sh (or pass -Kernel <path>)' $true
+}
+
+$armKernelSrc=if($Arm64Kernel){Resolve-InputPath $Arm64Kernel $root}else{Join-Path $root '.work/product/worker/chrix-kernel.dll'}
+$destArmKernel=Join-Path $out 'worker/chrix-kernel.dll'
+if($armKernelSrc -and (Test-Path -LiteralPath $armKernelSrc -PathType Leaf)){
+    $mach=Get-PeMachine $armKernelSrc
+    if($mach -ne 0xAA64){
+        Add-Missing 'worker/chrix-kernel.dll' "not an arm64 guest kernel (PE machine 0x$($mach.ToString('x'))): $armKernelSrc" 'build with CHRIX_ISA=arm64 tools/chrix-kernel.sh or pass -Arm64Kernel <chrix-kernel.dll>' $false
+    }else{
+        Copy-Item -LiteralPath $armKernelSrc -Destination $destArmKernel -Force
+        Write-Host "[chrix-build] kernel arm64 <- $armKernelSrc (sha256=$(Get-Sha256 $destArmKernel))"
+    }
+}elseif(Test-Path -LiteralPath $destArmKernel -PathType Leaf){
+    Write-Host "[chrix-build] kernel arm64 kept: $destArmKernel"
+}else{
+    Add-Missing 'worker/chrix-kernel.dll' "missing (looked at $armKernelSrc)" 'build with: wsl -d Ubuntu-26.04 --cd <repo> --exec bash tools/chrix-kernel.sh (or pass -Arm64Kernel <path>)' $false
+}
+
+# ---- 6. Guest images + asset manifests ----
+$assetSpecs=@()
+if($Assets -and $Assets.Count -gt 0){
+    foreach($a in $Assets){
+        $p=Resolve-InputPath $a $root
+        if(Test-Path -LiteralPath $p -PathType Container){
+            $found=$null
+            foreach($rel in @('manifest.json','amd64/manifest.json','assets/manifest.json','assets/amd64/manifest.json')){
+                $cand=Join-Path $p $rel
+                if(Test-Path -LiteralPath $cand -PathType Leaf){$found=$cand;break}
+            }
+            if($found){$assetSpecs+=$found}else{
+                Add-Missing 'assets' "no manifest.json found in $p" 'pass -Assets <manifest.json> or a directory containing manifest.json / amd64/manifest.json' $true
+            }
+        }elseif(Test-Path -LiteralPath $p -PathType Leaf){
+            $assetSpecs+=$p
+        }else{
+            Add-Missing 'assets' "asset manifest not found: $a" 'pass -Assets <manifest.json> or an asset directory' $true
+        }
+    }
+}else{
+    $assetCandidates=@(
+        (Join-Path $root '.work/w13-aot/amd64-assets-git/manifest.json'),
+        (Join-Path $root '.work/f12-assets/manifest.json'),
+        (Join-Path $root '.work/native-amd64-20261208/locked-workbench/manifest.json'),
+        (Join-Path $root '.work/f01-assets/manifest.json'),
+        (Join-Path $root '.work/w13-aot/bundle-v7/assets/amd64/manifest.json'),
+        (Join-Path $root '.work/tier1-20261210/amd64-assets/manifest.json'),
+        (Join-Path $root '.work/p12-bench/systemd-bundle/assets/amd64/manifest.json'),
+        (Join-Path $root '.work/product/assets/amd64/manifest.json'),
+        (Join-Path $root 'assets/amd64/manifest.json')
+    )
+    foreach($c in $assetCandidates){
+        if(Test-Path -LiteralPath $c -PathType Leaf){$assetSpecs+=$c;break}
+    }
+    if($assetSpecs.Count -eq 0){
+        $existingAssets=Join-Path $out 'assets/amd64/manifest.json'
+        if(Test-Path -LiteralPath $existingAssets -PathType Leaf){
+            Write-Host "[chrix-build] assets amd64 kept: $existingAssets"
+        }else{
+            Add-Missing 'assets/amd64/manifest.json' 'missing: no local native amd64 asset manifest found in default locations' 'build with: python tools/chrix-ubuntu-amd64.py --out <new dir> --cloud <signed cloud root> --zig <zig>; or pass -Assets <manifest.json>' $true
+        }
+    }
+}
+foreach($mf in $assetSpecs){Copy-AssetSet $mf $out}
+if(-not (Test-Path -LiteralPath (Join-Path $out 'assets/manifest.json') -PathType Leaf) -and -not (Test-Path -LiteralPath (Join-Path $out 'assets/amd64/manifest.json') -PathType Leaf)){
+    Add-Missing 'assets/manifest.json' 'missing ARM64 asset manifest (optional for native amd64 runtime)' 'pass the ARM64 assets manifest with -Assets when assembling a dual-arch runtime' $false
+}
+
+# ---- 7. AOT / DynJIT DLL (prebuilt or chrix_aot.py --release --proof-manifest) ----
+$destAot=Join-Path $out 'x64/chrix-aot.dll'
+$destWorkerAot=Join-Path $out 'worker/chrix-aot.dll'
+if($AotDll){
+    $aotSrc=Resolve-InputPath $AotDll $root
+    if(-not (Test-Path -LiteralPath $aotSrc -PathType Leaf)){
+        Add-Missing 'x64/chrix-aot.dll' "prebuilt DLL not found: $AotDll" 'pass an existing chrix-aot.dll to -AotDll/-PrebuiltAotDll' $true
+    }elseif(-not (Test-PeImage $aotSrc)){
+        Add-Missing 'x64/chrix-aot.dll' "not a PE DLL: $aotSrc" 'pass a valid chrix-aot.dll built for ABI 1' $true
+    }else{
+        Copy-AotArtifacts $aotSrc $out
+        Write-Host "[chrix-build] aot dll <- prebuilt $aotSrc (sha256=$(Get-Sha256 $aotSrc))"
+    }
+}elseif($SkipAot){
+    if(Test-Path -LiteralPath $destAot -PathType Leaf){
+        Write-Host "[chrix-build] aot dll kept (-SkipAot): $destAot"
+    }else{
+        Write-Host '[chrix-build] aot dll skipped (-SkipAot)'
+    }
+}else{
+    $python=Get-Command python -ErrorAction SilentlyContinue
+    if(-not $python){
+        Add-Missing 'x64/chrix-aot.dll' 'python not found in PATH' 'install Python 3 or pass -AotDll <prebuilt chrix-aot.dll>' $true
+    }else{
+        $proof=if($ProofManifest){Resolve-InputPath $ProofManifest $root}else{Join-Path $root '.work/formal/proof-result.json'}
+        $proofOk=$false
+        if(-not (Test-Path -LiteralPath $proof -PathType Leaf)){
+            Add-Missing 'x64/chrix-aot.dll' "proof manifest missing: $proof" 'run: python -B tools/aot/formal/run.py --out .work/formal/proof-result.json (pinned Z3 5.5.0) or pass -ProofManifest/-AotDll' $true
+        }else{
+            try{
+                $pj=Get-Content -LiteralPath $proof -Raw | ConvertFrom-Json
+                if($pj.status -ne 'pass'){
+                    Add-Missing 'x64/chrix-aot.dll' "proof manifest status is '$($pj.status)' (need pass)" 'rerun: python -B tools/aot/formal/run.py --out .work/formal/proof-result.json' $true
+                }else{
+                    $stale=@()
+                    if($pj.PSObject.Properties.Name -contains 'sourceSha256'){
+                        foreach($prop in $pj.sourceSha256.PSObject.Properties){
+                            $file=Join-Path $root $prop.Name
+                            if(-not (Test-Path -LiteralPath $file -PathType Leaf)){$stale+="$($prop.Name) (missing)";continue}
+                            if((Get-Sha256 $file) -ne ([string]$prop.Value).ToLowerInvariant()){$stale+=$prop.Name}
+                        }
+                    }
+                    if($stale.Count -gt 0){
+                        Add-Missing 'x64/chrix-aot.dll' ("proof manifest is stale: "+($stale -join ', ')+" changed since proof replay") 'rerun: python -B tools/aot/formal/run.py --out .work/formal/proof-result.json; or pass -AotDll <prebuilt>' $true
+                    }else{$proofOk=$true}
+                }
+            }catch{
+                Add-Missing 'x64/chrix-aot.dll' "cannot read proof manifest $proof`: $($_.Exception.Message)" 'rerun: python -B tools/aot/formal/run.py --out .work/formal/proof-result.json' $true
+            }
+        }
+        if($proofOk){
+            $aotSource=Get-Content -LiteralPath (Join-Path $root 'tools/aot/chrix_aot.py') -Raw
+            $unsupported=@()
+            if($IncdecJcc -and $aotSource -notmatch '--incdec-jcc'){$unsupported+='--incdec-jcc'}
+            if($AluJcc -and $aotSource -notmatch '--alu-jcc'){$unsupported+='--alu-jcc'}
+            if($SinglePage -and $aotSource -notmatch '--single-page'){$unsupported+='--single-page'}
+            if($RuleStats -and $aotSource -notmatch '--rule-stats'){$unsupported+='--rule-stats'}
+            if($unsupported.Count -gt 0){
+                Add-Missing 'x64/chrix-aot.dll' ("chrix_aot.py does not implement: "+($unsupported -join ', ')) 'wait for the rule flag implementation or drop the flag / pass -AotDll <prebuilt>' $true
+            }else{
+                $prefix=$LlvmPrefix
+                if(-not $prefix -and $env:CHRIX_AOT_LLVM_PREFIX){$prefix=$env:CHRIX_AOT_LLVM_PREFIX}
+                if(-not $prefix){
+                    try{
+                        $probe='for d in "$HOME/.cache"/chrix-*/prefix; do [ -x "$d/usr/lib/llvm-22/bin/clang" ] && [ -x "$d/usr/lib/llvm-22/bin/lld-link" ] && printf "%s\n" "$d"; done | sort | tail -n 1'
+                        $detected=(& wsl -d Ubuntu-26.04 -- bash -lc $probe 2>$null | Select-Object -Last 1)
+                        if($detected){$prefix=$detected.Trim()}
+                    }catch{$prefix=''}
+                }else{$prefix=$prefix.Trim()}
+                $toolchainOk=$false
+                if(-not $prefix){
+                    Add-Missing 'x64/chrix-aot.dll' 'CHRIX_AOT_LLVM_PREFIX is not set and no WSL Ubuntu-26.04 LLVM-22 prefix was found' "set `$env:CHRIX_AOT_LLVM_PREFIX='/home/sushi/.cache/chrix-p60-llvm22/prefix' (unpacked LLVM 22 prefix in WSL Ubuntu-26.04) or pass -LlvmPrefix" $true
+                }elseif(-not $prefix.StartsWith('/')){
+                    Add-Missing 'x64/chrix-aot.dll' "toolchain prefix must be an absolute WSL path: $prefix" 'set CHRIX_AOT_LLVM_PREFIX to an absolute /... path inside WSL Ubuntu-26.04' $true
+                }elseif($prefix.Contains("'")){
+                    Add-Missing 'x64/chrix-aot.dll' "toolchain prefix contains an unsupported quote: $prefix" 'use a plain absolute WSL path' $true
+                }else{
+                    $defaultDistro=''
+                    try{$defaultDistro=((& wsl -- bash -lc 'printf %s "$WSL_DISTRO_NAME"' 2>$null) -join '').Trim()}catch{$defaultDistro=''}
+                    if($defaultDistro -ne 'Ubuntu-26.04'){
+                        Add-Missing 'x64/chrix-aot.dll' "default WSL distro is '$defaultDistro' but chrix_aot.py invokes 'wsl --exec' (Ubuntu-26.04 required)" 'run: wsl --set-default Ubuntu-26.04' $true
+                    }else{
+                        $prefixRc=1
+                        try{
+                            & wsl -d Ubuntu-26.04 -- bash -lc "test -x '$prefix/usr/lib/llvm-22/bin/clang' && test -x '$prefix/usr/lib/llvm-22/bin/lld-link'"
+                            $prefixRc=$LASTEXITCODE
+                        }catch{$prefixRc=1}
+                        if($prefixRc){
+                            Add-Missing 'x64/chrix-aot.dll' "LLVM 22 toolchain not found at $prefix (need usr/lib/llvm-22/bin/clang and lld-link)" 'unpack Ubuntu LLVM 22 into WSL Ubuntu-26.04 and set $env:CHRIX_AOT_LLVM_PREFIX' $true
+                        }else{$toolchainOk=$true}
+                    }
+                }
+                if($toolchainOk){
+                    $workDir=if($AotWork){[IO.Path]::GetFullPath($AotWork)}else{Join-Path $root '.work/product/obj/aot'}
+                    $null=[IO.Directory]::CreateDirectory($workDir)
+                    $aotArgs=@("$root/tools/aot/chrix_aot.py")
+                    $elfMissing=$false
+                    if($Elf -and $Elf.Count -gt 0){
+                        foreach($e in $Elf){
+                            $ep=Resolve-InputPath $e $root
+                            if(-not (Test-Path -LiteralPath $ep -PathType Leaf)){
+                                Add-Missing 'x64/chrix-aot.dll' "ELF input not found: $e" 'pass existing x86-64 ELF files to -Elf' $true
+                                $elfMissing=$true
+                            }
+                            $aotArgs+=@('--elf',$ep)
+                        }
+                    }else{
+                        $aotArgs+='--dynjit-only'
+                    }
+                    if(-not $elfMissing){
+                        $aotArgs+=@('--release','--proof-manifest',$proof,'--work',$workDir,'--out',$destAot)
+                        if($IncdecJcc){$aotArgs+='--incdec-jcc'}
+                        if($AluJcc){$aotArgs+='--alu-jcc'}
+                        if($SinglePage){$aotArgs+='--single-page'}
+                        if($RuleStats){$aotArgs+='--rule-stats'}
+                        $prevPrefix=$env:CHRIX_AOT_LLVM_PREFIX
+                        $env:CHRIX_AOT_LLVM_PREFIX=$prefix
+                        $aotRc=1
+                        try{
+                            & python @aotArgs
+                            $aotRc=$LASTEXITCODE
+                        }finally{
+                            if($null -eq $prevPrefix){Remove-Item Env:CHRIX_AOT_LLVM_PREFIX -ErrorAction SilentlyContinue}else{$env:CHRIX_AOT_LLVM_PREFIX=$prevPrefix}
+                        }
+                        if($aotRc){
+                            Add-Missing 'x64/chrix-aot.dll' "chrix_aot.py failed (exit $aotRc)" 'see AOT output above; fix proof/toolchain or pass -AotDll <prebuilt>' $true
+                        }elseif(-not (Test-Path -LiteralPath $destAot -PathType Leaf)){
+                            Add-Missing 'x64/chrix-aot.dll' "chrix_aot.py reported success but $destAot is missing" 'check the AOT log and output path' $true
+                        }else{
+                            Copy-AotArtifacts $destAot $out
+                            Write-Host "[chrix-build] aot dll built: $destAot (sha256=$(Get-Sha256 $destAot))"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# ---- 8. Summary ----
+Write-Host "[chrix-build] runtime: $out"
+if($missing.Count -eq 0){
+    Write-Host '[chrix-build] complete: CLI, Worker, native DLLs, kernels, assets and AOT DLL assembled'
+}else{
+    Write-Host "[chrix-build] missing ($($missing.Count)):"
+    foreach($m in $missing){
+        $sev=if($m.Required){'required'}else{'optional'}
+        Write-Host ("  - [{0}] {1}: {2}" -f $sev,$m.Component,$m.Detail)
+        if($m.Hint){Write-Host ("      hint: {0}" -f $m.Hint)}
+    }
+}
+$requiredMissing=@($missing | Where-Object {$_.Required})
+if($requestedFailure -or ($RequireComplete -and $requiredMissing.Count -gt 0)){
+    $names=@($requiredMissing | ForEach-Object {$_.Component})
+    throw ("missing required runtime components: "+($names -join ', '))
+}

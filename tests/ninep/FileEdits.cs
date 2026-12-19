@@ -60,12 +60,21 @@ internal static partial class Program
         Rename(c, 1, "missing", 1, "draft", 2); Unchanged();
         File.SetAttributes(dest, FileAttributes.ReadOnly); try { Rename(c, 1, "save.tmp", 1, "draft", 13); } finally { File.SetAttributes(dest, FileAttributes.Normal); }
         Unchanged();
-        var fi = new FileInfo(dest); var previous = fi.GetAccessControl().GetSecurityDescriptorBinaryForm(); var different = fi.GetAccessControl();
-        void RestoreAcl() { var acl = new FileSecurity(); acl.SetSecurityDescriptorBinaryForm(previous, AccessControlSections.Access); fi.SetAccessControl(acl); }
-        different.SetAccessRuleProtection(true, true); fi.SetAccessControl(different); // different DACL even with effective write access
-        try { Rename(c, 1, "save.tmp", 1, "draft", 13); Unchanged(); } finally { RestoreAcl(); }
-        var denied = fi.GetAccessControl(); denied.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.WriteData, AccessControlType.Deny));
-        fi.SetAccessControl(denied); try { Rename(c, 1, "save.tmp", 1, "draft", 13); Unchanged(); } finally { RestoreAcl(); }
+        // ACL refusals use an independent target: in a 0o700 directory Windows turns the restored
+        // explicit ACEs of the real draft into inherited ones, which would leave it with a policy
+        // different from save.tmp and break the normal save below for a fixture reason, not a product one.
+        string blocked = Path.Join(root, "blocked"); File.WriteAllBytes(blocked, original);
+        var bi = new FileInfo(blocked); var different = bi.GetAccessControl();
+        different.SetAccessRuleProtection(true, true); bi.SetAccessControl(different); // different DACL even with effective write access
+        Rename(c, 1, "save.tmp", 1, "blocked", 13); Unchanged();
+        Check(HostRead(blocked).SequenceEqual(original), "ACL mismatch changed the independent target");
+        File.Delete(blocked);
+        File.WriteAllBytes(blocked, original); bi = new FileInfo(blocked);
+        var denied = bi.GetAccessControl(); denied.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.WriteData, AccessControlType.Deny));
+        bi.SetAccessControl(denied);
+        Rename(c, 1, "save.tmp", 1, "blocked", 13); Unchanged();
+        Check(HostRead(blocked).SequenceEqual(original), "denied write changed the independent target");
+        File.Delete(blocked);
         File.WriteAllText(dest+":marker", "keep"); try { Rename(c, 1, "save.tmp", 1, "draft", 95); Unchanged(); } finally { File.Delete(dest+":marker"); }
         using (var busy = File.Open(dest, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) { Rename(c, 1, "save.tmp", 1, "draft", 16); Unchanged(); }
         c.Open(2, 0); Rename(c, 1, "save.tmp", 1, "draft", 16); ReadExact(c, 2, original); c.Clunk(2); c.Walk(1, 2, "draft");

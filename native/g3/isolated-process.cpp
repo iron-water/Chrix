@@ -26,13 +26,24 @@ struct ChrixLaunchOpts {
     HANDLE netWakeEvent;       // optional Broker-owned RX doorbell Event (duplicated SYNCHRONIZE-only into Worker)
 };
 static_assert(sizeof(ChrixLaunchOpts)==64,"ChrixLaunchOpts ABI size");
+/* Broker-side jitcache telemetry line (existing [broker]/[waits] stderr channel): records
+ * the trusted vCPU count, expected tag and hit/discard/cold-compile reasons for this session. */
+static void chrix_log_jitcache(const chrix_jc::PreparedCache &jc){
+    if(jc.prepareReason==chrix_jc::JITC_R_NONE&&jc.buildTag==0)return;
+    fprintf(stderr,"[jitcache] vcpus=%u aot=%016llx tag=%016llx prepare=%s commit=%s carried=%llu compiled=%llu compileRejected=%llu discarded=%llu\n",
+        jc.vcpus,(unsigned long long)jc.aotTag,(unsigned long long)jc.buildTag,
+        chrix_jc::jitc_reason_name(jc.prepareReason),chrix_jc::jitc_reason_name(jc.commitReason),
+        (unsigned long long)jc.carried,(unsigned long long)jc.compiled,
+        (unsigned long long)jc.compiledRejected,(unsigned long long)jc.discarded);
+    fflush(stderr);
+}
 struct Session {
     PSID sid=nullptr;H job,child;HDESK desk=nullptr;
     unsigned long long appliedAffinity=0;
     unsigned appliedPriority=0,workerElevated=0,workerPid=0;
     unsigned appliedIoPriority=0,workingSetBoosted=0;
     chrix_jc::PreparedCache jc{};
-    bool jcCommitted=false;
+    bool jcCommitted=false,jcReported=false;
     ~Session(){
         job.close();
         if(child.v){
@@ -46,6 +57,7 @@ struct Session {
             jcCommitted=true;
             chrix_jc::cleanup_handles(jc);
         }
+        if(!jcReported){jcReported=true;chrix_log_jitcache(jc);}
         if(desk)CloseDesktop(desk);
         if(sid)FreeSid(sid);
     }
@@ -171,7 +183,26 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
         }
         if(!standbyMode){handles[2]=req;handles[3]=rsp;handleCount=4;if(ramSec)handles[handleCount++]=ramSec;if(initSec)handles[handleCount++]=initSec;if(netWakeDup.v)handles[handleCount++]=netWakeDup.v;}
         if(!standbyMode && machine==62u){
-            chrix_jc::prepare(exe,aotPath,s->jc);
+            /* Trusted vCPU configuration for jitcache isolation: an owner-written staged
+             * `vcpus.path` (AppContainer stage is read-only for the worker) wins; otherwise
+             * the broker's own CHRIX_JITCACHE_VCPUS environment (never forwarded to the
+             * worker) or the historical 1-vCPU default. Invalid values fail closed. */
+            uint32_t trustedVcpus=0;
+            {
+                std::error_code vec;
+                const fs::path vcpusFile=app/L"vcpus.path";
+                if(fs::exists(vcpusFile,vec)){
+                    fs::path vcpusText;
+                    if(readUtf8PathFile(vcpusFile,vcpusText)){
+                        const std::wstring vw=vcpusText.wstring();
+                        if(!chrix_jc::jitcache_parse_vcpus(vw.c_str(),vw.size(),trustedVcpus))trustedVcpus=chrix_jc::invalid_vcpus;
+                    }else{
+                        /* Staged but unreadable or empty: fail closed instead of weakening identity. */
+                        trustedVcpus=chrix_jc::invalid_vcpus;
+                    }
+                }
+            }
+            chrix_jc::prepare(exe,aotPath,s->jc,trustedVcpus);
             if(s->jc.roChildSec && handleCount<9) handles[handleCount++]=s->jc.roChildSec;
             if(s->jc.missSec && handleCount<9) handles[handleCount++]=s->jc.missSec;
         }
@@ -182,7 +213,7 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
         check(!!UpdateProcThreadAttribute(attr.v,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,jobs,sizeof(jobs),nullptr,nullptr),"jobs at creation");
         std::wstring env;auto add=[&](const std::wstring &x){env+=x;env.push_back(0);};for(const wchar_t *key:{L"ALLUSERSPROFILE",L"APPDATA",L"DOTNET_EnableDiagnostics",L"LOCALAPPDATA",L"PATH",L"ProgramData",L"ProgramFiles",L"ProgramFiles(x86)",L"ProgramW6432",L"SystemDrive",L"SystemRoot",L"TEMP",L"TMP",L"USERPROFILE",L"windir"}){if(wcscmp(key,L"DOTNET_EnableDiagnostics")==0){add(L"DOTNET_EnableDiagnostics=0");continue;}wchar_t v[2048];DWORD n=GetEnvironmentVariableW(wcscmp(key,L"PATH")?key:L"SystemRoot",v,2048);if(n&&n<2048)add(std::wstring(key)+L"="+v+(wcscmp(key,L"PATH")?L"":L"\\System32"));}if(gcLargePages){add(L"DOTNET_GCLargePages=1");add(L"DOTNET_GCHeapHardLimit=0x10000000");}
         if(s->jc.roChildSec || s->jc.missSec){
-            add(L"CHRIX_JIT_CACHE="+std::to_wstring((uintptr_t)s->jc.roChildSec)+L","+std::to_wstring(s->jc.roBytes)+L","+std::to_wstring((uintptr_t)s->jc.missSec)+L","+std::to_wstring(CHRIX_JITMISS_SEC_BYTES));
+            add(L"CHRIX_JIT_CACHE="+std::to_wstring((uintptr_t)s->jc.roChildSec)+L","+std::to_wstring(s->jc.roBytes)+L","+std::to_wstring((uintptr_t)s->jc.missSec)+L","+std::to_wstring(CHRIX_JITMISS_SEC_BYTES)+L","+std::to_wstring(s->jc.buildTag));
         }
         if(netWakeDup.v){
             add(L"CHRIX_NET_WAKE="+std::to_wstring((uintptr_t)netWakeDup.v));
@@ -319,5 +350,5 @@ extern "C" __declspec(dllexport) int chrix_query_worker_metrics(void *handle,uns
     if(pidOut)*pidOut=s->workerPid;
     return 1;
 }
-extern "C" __declspec(dllexport) unsigned chrix_wait(void *handle,unsigned ms,unsigned *code){auto s=(Session*)handle;if(!s||!code)return WAIT_FAILED;auto r=WaitForSingleObject(s->child.v,ms);if(r==WAIT_OBJECT_0){DWORD c;if(!GetExitCodeProcess(s->child.v,&c))return WAIT_FAILED;*code=c;if(!s->jcCommitted){s->jcCommitted=true;chrix_jc::commit(s->jc);}}return r;}
+extern "C" __declspec(dllexport) unsigned chrix_wait(void *handle,unsigned ms,unsigned *code){auto s=(Session*)handle;if(!s||!code)return WAIT_FAILED;auto r=WaitForSingleObject(s->child.v,ms);if(r==WAIT_OBJECT_0){DWORD c;if(!GetExitCodeProcess(s->child.v,&c))return WAIT_FAILED;*code=c;if(!s->jcCommitted){s->jcCommitted=true;chrix_jc::commit(s->jc);if(!s->jcReported){s->jcReported=true;chrix_log_jitcache(s->jc);}}}return r;}
 extern "C" __declspec(dllexport) void chrix_close(void *handle){delete static_cast<Session*>(handle);}

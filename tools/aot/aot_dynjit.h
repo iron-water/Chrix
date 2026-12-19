@@ -80,6 +80,8 @@ enum {
     DYN_H_STK_WRITE4_SLOW = 25,
     DYN_H_IND_RESOLVE     = 26,
     DYN_H_LINKS           = 27,
+    DYN_H_RULE_COUNTS     = 28,
+    DYN_H_PAGE_EPOCH      = 29,
 };
 
 /* Aux opcodes for dyn_aux_helper(st, ctx, packed_op, arg) */
@@ -105,6 +107,41 @@ enum {
 };
 
 #include "aot_jitcache.h"
+
+/* x64.incdec-reg.jcc.dead.v1. Only the offline builder can opt a verified
+ * translation unit into this rule. No runtime solver or mutable flag. */
+#ifndef CHRIX_INCDEC_JCC
+#define CHRIX_INCDEC_JCC 0
+#endif
+#ifndef CHRIX_RULE_STATS
+#define CHRIX_RULE_STATS 0
+#endif
+#ifndef CHRIX_ALU_JCC
+#define CHRIX_ALU_JCC 0
+#endif
+#ifndef CHRIX_SINGLE_PAGE
+#define CHRIX_SINGLE_PAGE 0
+#endif
+#if (CHRIX_INCDEC_JCC || CHRIX_ALU_JCC || CHRIX_SINGLE_PAGE) && (!defined(CHRIX_RULE_SHA256) || !CHRIX_RULE_SOLVER || !CHRIX_RULE_BUILD_ID)
+#error Enabled rules require a replayed proof and a build identity
+#endif
+#ifndef CHRIX_RULE_SHA256
+#define CHRIX_RULE_SHA256 {0}
+#define CHRIX_RULE_SOLVER 0u
+#endif
+#ifndef CHRIX_RULE_BUILD_ID
+#define CHRIX_RULE_BUILD_ID 0ULL
+#endif
+static const JitRuleIdentity g_rule_id = {
+    CHRIX_RULE_ABI, CHRIX_INCDEC_JCC * JIT_RULE_INCDEC_JCC | CHRIX_RULE_STATS * JIT_RULE_STATS |
+                    CHRIX_ALU_JCC * JIT_RULE_ALU_JCC | CHRIX_SINGLE_PAGE * JIT_RULE_SINGLE_PAGE,
+    CHRIX_RULE_SOLVER, CHRIX_RULE_BUILD_ID, CHRIX_RULE_SHA256
+};
+
+enum DynIncDecDecision {
+    ID_NONE, ID_HIT, ID_DISABLED, ID_CARRY, ID_HIGH8, ID_MEMORY, ID_PAGE,
+    ID_LIVE, ID_RESTART, ID_BUDGET, ID_COUNT
+};
 
 typedef struct DynLinkSlot {
     uint64_t exec_gen;
@@ -209,6 +246,12 @@ typedef struct __attribute__((aligned(128))) DynVcpuState {
     uint64_t      stat_blocks;
     uint64_t      stat_compiles;
     uint64_t      stat_steps;
+#if CHRIX_RULE_STATS
+    uint64_t      rule_counts[ID_COUNT];
+    uint32_t      rule_size;
+    uint8_t       rule_bytes[32];
+    uint64_t      rule_cache_hits;
+#endif
     uint64_t     *frame_va;       /* per-vCPU dual-VA alias detector for sound 1-branch PIC DynLinkSlots (3 MiB) */
     void         *scratch;        /* per-vCPU 64 KiB compile scratch (keeps stack frame < 1 KiB with -mno-stack-arg-probe!) */
 } DynVcpuState;
@@ -218,6 +261,8 @@ typedef struct __attribute__((aligned(128))) DynVcpuState {
 static DynVAllocFn   g_dyn_valloc   = NULL;
 static DynVProtectFn g_dyn_vprotect = NULL;
 static DynVFreeFn    g_dyn_vfree    = NULL;
+typedef int (__stdcall *DynFlushFn)(void *, const void *, size_t);
+static DynFlushFn g_dyn_flush_icache = NULL;
 static uint32_t      g_dyn_enabled  = 0u;
 static uint32_t      g_dyn_max_used = DYN_MAX_USED_BYTES;
 static uint8_t       g_host_has_shani = 0u;
@@ -244,6 +289,11 @@ static __forceinline void dyn_bloom_mark(uint32_t pa) {
 
 static const uint8_t *g_jitcache_ro = NULL;
 static uint32_t       g_jitcache_ro_bytes = 0u;
+static uint64_t       g_jitcache_tag = 0u;
+static uint64_t       g_jitcache_events[JITC_STATUS_COUNT];
+static void jitc_event(unsigned status) {
+    __atomic_fetch_add(&g_jitcache_events[status], 1ULL, __ATOMIC_RELAXED);
+}
 static JitMissHdr    *g_jitmiss_hdr = NULL;
 static uint32_t       g_jitmiss_bytes = 0u;
 static volatile uint32_t g_jitc_lock = 0u;
@@ -807,8 +857,21 @@ static void em_put_gr(EmitBuf *e, int greg, int hreg, int w, int is_hi8) {
     else em_st8(e, HR_RBP, off, hreg);
 }
 
+/* Per-executing-vCPU counters, including shared and rehydrated traces. Only
+ * call before a producer or after consuming all of its hardware flags. */
+enum DynRuleStat { RS_ALU_HIT, RS_ALU_LIVE, RS_ALU_REJECT, RS_LAHF, RS_SETO,
+                   RS_UPDATE_FLAGS, RS_PAGE_READ, RS_PAGE_WRITE, RS_COUNT };
+static void em_rule_stat(EmitBuf *e, unsigned index) {
+#if CHRIX_RULE_STATS
+    int32_t at = (int32_t)offsetof(AotCtx, rule_stats) - AOT_CTX_RBX_BIAS + (int32_t)index * 8;
+    em_rex(e, 1, 0, 0, HR_RBX); eb_u8(e, 0xff); em_mem_disp(e, 0, HR_RBX, at);
+#else
+    (void)e; (void)index;
+#endif
+}
 /* Update [rbp + AOT_OFF_ST_RFLAGS] = (old & ~clear_mask) | val_reg; clobbers tmp (in {RAX, RCX} != val_reg). */
 static void em_update_rflags(EmitBuf *e, uint32_t clear_mask, int val_reg) {
+    em_rule_stat(e, RS_UPDATE_FLAGS);
     int tmp = (val_reg == HR_RAX) ? HR_RCX : HR_RAX;
     em_ld32(e, tmp, HR_RBP, AOT_OFF_ST_RFLAGS);
     em_alu_ri(e, 0, 4, tmp, ~(int32_t)clear_mask);
@@ -844,12 +907,14 @@ static void em_save_flags_arith(EmitBuf *e) {
     em_alu_ri(e, 0, 4, HR_RAX, 1);                      /* and eax, 1 */
     em_shift_ri(e, 0, 4, HR_RAX, 11);                   /* shl eax, 11 */
     em_alu_rr(e, 4, 1, HR_RCX, HR_RAX);                 /* or ecx, eax */
+    em_rule_stat(e, RS_LAHF); em_rule_stat(e, RS_SETO);
     em_update_rflags(e, 0x8D5u, HR_RCX);
 }
 static void em_save_flags_logic(EmitBuf *e) {
     eb_u8(e, 0x9F);                                     /* lahf */
     eb_u8(e, 0x0F); eb_u8(e, 0xB6); eb_u8(e, 0xCC);     /* movzx ecx, ah */
     em_alu_ri(e, 0, 4, HR_RCX, 0xC4);                   /* and ecx, 0xc4 */
+    em_rule_stat(e, RS_LAHF);
     em_update_rflags(e, 0x8D5u, HR_RCX);
 }
 static void em_save_flags_incdec(EmitBuf *e) {
@@ -861,6 +926,7 @@ static void em_save_flags_incdec(EmitBuf *e) {
     em_alu_ri(e, 0, 4, HR_RAX, 1);                      /* and eax, 1 */
     em_shift_ri(e, 0, 4, HR_RAX, 11);                   /* shl eax, 11 */
     em_alu_rr(e, 4, 1, HR_RCX, HR_RAX);                 /* or ecx, eax */
+    em_rule_stat(e, RS_LAHF); em_rule_stat(e, RS_SETO);
     em_update_rflags(e, 0x8D4u, HR_RCX);
 }
 static void em_save_flags_shift1(EmitBuf *e) {
@@ -872,6 +938,7 @@ static void em_save_flags_shift1(EmitBuf *e) {
     em_alu_ri(e, 0, 4, HR_RAX, 1);
     em_shift_ri(e, 0, 4, HR_RAX, 11);
     em_alu_rr(e, 4, 1, HR_RCX, HR_RAX);
+    em_rule_stat(e, RS_LAHF); em_rule_stat(e, RS_SETO);
     em_update_rflags(e, 0x8C5u, HR_RCX);
 }
 static void em_save_flags_shiftN(EmitBuf *e) {
@@ -879,6 +946,7 @@ static void em_save_flags_shiftN(EmitBuf *e) {
     eb_u8(e, 0x9F);
     eb_u8(e, 0x0F); eb_u8(e, 0xB6); eb_u8(e, 0xCC);
     em_alu_ri(e, 0, 4, HR_RCX, 0xC5);
+    em_rule_stat(e, RS_LAHF);
     em_update_rflags(e, 0x0C5u, HR_RCX);
 }
 
@@ -2472,6 +2540,7 @@ static int dyn_verify_cross_page(AotState *st, AotCtx *ctx, uint64_t next_page_v
     uint32_t cf = 0u;
     if (aot_translate_exec(st, ctx, next_page_va - 4096ULL, &cf) && cf != st->ram_zero && (cf >> 12) < AOT_MAX_PAGES) {
         __atomic_fetch_add(&g_frame_gen[cf >> 12], 1u, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&g_page_write_epoch, 1ULL, __ATOMIC_RELEASE);
         aot_bump_exec_gen(ctx);
         aot_bump_ro_gen(ctx);
     }
@@ -2481,6 +2550,10 @@ static int dyn_verify_cross_page(AotState *st, AotCtx *ctx, uint64_t next_page_v
 static __forceinline int dyn_vprotect(void *addr, size_t sz, uint32_t prot, uint32_t *oldp) {
     AOT_PROF_START(_t);
     int r = g_dyn_vprotect(addr, sz, prot, oldp);
+    /* Flush the exact sealed range before making any entry visible to a vCPU.
+     * (HANDLE)-1 is the current process pseudo-handle on Windows. */
+    if (r && prot == DYN_PAGE_EXECUTE_READ && g_dyn_flush_icache)
+        r = g_dyn_flush_icache((void *)(intptr_t)-1, addr, sz);
     AOT_PROF_END(_t, 2, 3);
     return r;
 }
@@ -2656,6 +2729,10 @@ static void dyn_init_helpers(AotCtx *ctx, DynShared *ds, DynVcpuState *dv) {
     ctx->dyn_helpers[DYN_H_STK_WRITE4_SLOW] = (const void *)(uintptr_t)&aot_stk_write4_slow;
     ctx->dyn_helpers[DYN_H_IND_RESOLVE]     = (const void *)(uintptr_t)&dyn_ind_resolve;
     ctx->dyn_helpers[DYN_H_LINKS]           = (const void *)dv->links;
+    ctx->dyn_helpers[DYN_H_PAGE_EPOCH]      = (const void *)&g_page_write_epoch;
+#if CHRIX_RULE_STATS
+    ctx->dyn_helpers[DYN_H_RULE_COUNTS]     = dv->rule_counts;
+#endif
     ctx->exit_stub_ptr                      = ds->exit_stub;
     ctx->dispatch_stub_ptr                  = ds->dispatch_stub;
     ctx->link_resolve_ptr                   = (void *)(uintptr_t)&dyn_link_resolve;
@@ -3387,7 +3464,7 @@ static int dyn_init_shared_locked(void) {
 
     /* Seal slab 0 permanently as PAGE_EXECUTE_READ! */
     uint32_t oldp = 0;
-    if (eb.oom || !g_dyn_vprotect(base, DYN_SLAB_BYTES, DYN_PAGE_EXECUTE_READ, &oldp)) {
+    if (eb.oom || !dyn_vprotect(base, DYN_SLAB_BYTES, DYN_PAGE_EXECUTE_READ, &oldp)) {
         if (ds->tab && g_dyn_vfree) g_dyn_vfree(ds->tab, 0, DYN_MEM_RELEASE);
         if (g_dyn_vfree) g_dyn_vfree(base, 0, DYN_MEM_RELEASE);
         ds->tab = NULL;
@@ -4928,9 +5005,30 @@ static int dyn_emit_stk_write4_from(EmitBuf *e, DynColdFixup *colds, int *ncold,
     return 1;
 }
 
-/* Emit checked 1-branch inline read with compressed 3-insn TLB index: ea in HR_R8 -> dst_hreg (clobbers rcx, rdx) */
-static int dyn_emit_read_to(EmitBuf *e, DynColdFixup *colds, int *ncold, int w, uint64_t ins_va, uint16_t steps_pre, int dst_hreg) {
+/* x64.memory.single-page.v1. Compare the entire page and the alignment bits
+ * together. A naturally aligned power-of-two scalar cannot span two pages.
+ * Route either a stale epoch or an address mismatch to the original slow
+ * trampoline, with r8, the source value and the restart PC still intact. */
+static uint32_t dyn_emit_data_page(EmitBuf *e, int w, unsigned wr) {
+    int32_t offset = (int32_t)(offsetof(AotCtx, data_page) + wr * sizeof(AotDataPage)) - AOT_CTX_RBX_BIAS;
+    em_ld64(e, HR_RDX, HR_RBX, AOT_OFF_HELPERS_BASE + DYN_H_PAGE_EPOCH * 8);
+    em_mov64_rr(e, HR_RCX, HR_R8);
+    em_alu_ri(e, 1, 4, HR_RCX, -4096 | (w - 1));
+    em_ld64(e, HR_RDX, HR_RDX, 0);
+    em_rex(e, 1, HR_RCX, 0, HR_RBX); eb_u8(e, 0x33); em_mem_disp(e, HR_RCX, HR_RBX, offset);
+    em_rex(e, 1, HR_RDX, 0, HR_RBX); eb_u8(e, 0x33); em_mem_disp(e, HR_RDX, HR_RBX, offset + 16);
+    em_alu_rr(e, 8, 1, HR_RCX, HR_RDX);
+    uint32_t miss = em_jcc_rel32(e, 5);
+    em_ld64(e, HR_RDX, HR_RBX, offset + 8);
+    em_rule_stat(e, wr ? RS_PAGE_WRITE : RS_PAGE_READ);
+    return miss;
+}
+/* Checked read, ea in r8, result in dst_hreg. */
+static int dyn_emit_read_impl(EmitBuf *e, DynColdFixup *colds, int *ncold, int w, uint64_t ins_va, uint16_t steps_pre, int dst_hreg, int page) {
     if (*ncold >= DYN_MAX_COLD) return 0;
+    uint32_t jmiss;
+    if (page) jmiss = dyn_emit_data_page(e, w, 0);
+    else {
     if (w == 1) em_mov64_rr(e, HR_RCX, HR_R8);
     else em_lea64(e, HR_RCX, HR_R8, w - 1);
     em_mov32_rr(e, HR_RDX, HR_R8);                                          /* mov edx, r8d */
@@ -4940,9 +5038,10 @@ static int dyn_emit_read_to(EmitBuf *e, DynColdFixup *colds, int *ncold, int w, 
     em_alu_ri(e, 0, 4, HR_RDX, (int32_t)(AOT_TLB_MASK << 4));               /* and edx, MASK*16 */
     /* cmp [rbx + rdx], rcx */
     em_rex(e, 1, HR_RCX, HR_RDX, HR_RBX); eb_u8(e, 0x39); em_mem_sib(e, HR_RCX, HR_RBX, HR_RDX, 0, 0);
-    uint32_t jmiss = em_jcc_rel32(e, 5);
+    jmiss = em_jcc_rel32(e, 5);
     /* mov rdx, [rbx + rdx + 8] */
     em_rex(e, 1, HR_RDX, HR_RDX, HR_RBX); eb_u8(e, 0x8B); em_mem_sib(e, HR_RDX, HR_RBX, HR_RDX, 0, 8);
+    }
     if (w == 8) {
         em_rex(e, 1, dst_hreg, HR_R8, HR_RDX); eb_u8(e, 0x8B); em_mem_sib(e, dst_hreg, HR_RDX, HR_R8, 0, 0);
     } else if (w == 4) {
@@ -4958,19 +5057,26 @@ static int dyn_emit_read_to(EmitBuf *e, DynColdFixup *colds, int *ncold, int w, 
     cf->jcc_off = jmiss; cf->resume_off = e->pos; cf->ins_va = ins_va;
     return 1;
 }
+static __forceinline int dyn_emit_read_to(EmitBuf *e, DynColdFixup *colds, int *ncold, int w, uint64_t ins_va, uint16_t steps_pre, int dst_hreg) {
+    return dyn_emit_read_impl(e, colds, ncold, w, ins_va, steps_pre, dst_hreg, 0);
+}
 static __forceinline int dyn_emit_read(EmitBuf *e, DynColdFixup *colds, int *ncold, int w, uint64_t ins_va, uint16_t steps_pre) {
     return dyn_emit_read_to(e, colds, ncold, w, ins_va, steps_pre, HR_RAX);
 }
 static __forceinline int dyn_emit_fast_read_to(EmitBuf *e, DynColdFixup *colds, int *ncold, const DynInsn *di, int w, uint64_t ins_va, uint16_t steps_pre, int dst_hreg) {
     if (w == 8 && dyn_is_stack_ea(di))  return dyn_emit_stk_read8_to(e, colds, ncold, ins_va, steps_pre, dst_hreg);
     if (w == 4 && dyn_is_stack4_ea(di)) return dyn_emit_stk_read4_to(e, colds, ncold, ins_va, steps_pre, dst_hreg);
-    return dyn_emit_read_to(e, colds, ncold, w, ins_va, steps_pre, dst_hreg);
+    int page = CHRIX_SINGLE_PAGE && di->op == DOP_LOAD && !(di->pad & 0x80u) && jitc_identity_valid(&g_rule_id);
+    return dyn_emit_read_impl(e, colds, ncold, w, ins_va, steps_pre, dst_hreg, page);
 }
 
 /* Emit checked 1-branch inline write: ea in HR_R8, val in src_hreg (clobbers rcx, rdx) */
-static int dyn_emit_write_from(EmitBuf *e, DynColdFixup *colds, int *ncold, int w, uint64_t ins_va, uint64_t next_va,
-                               uint16_t steps_pre, uint8_t post_flags, uint64_t smc_va, int src_hreg) {
+static int dyn_emit_write_impl(EmitBuf *e, DynColdFixup *colds, int *ncold, int w, uint64_t ins_va, uint64_t next_va,
+                               uint16_t steps_pre, uint8_t post_flags, uint64_t smc_va, int src_hreg, int page) {
     if (*ncold >= DYN_MAX_COLD) return 0;
+    uint32_t jmiss;
+    if (page) jmiss = dyn_emit_data_page(e, w, 1);
+    else {
     if (w == 1) em_mov64_rr(e, HR_RCX, HR_R8);
     else em_lea64(e, HR_RCX, HR_R8, w - 1);
     em_mov32_rr(e, HR_RDX, HR_R8);
@@ -4979,8 +5085,9 @@ static int dyn_emit_write_from(EmitBuf *e, DynColdFixup *colds, int *ncold, int 
     em_rex(e, 1, HR_RCX, 0, HR_RBX); eb_u8(e, 0x0B); em_mem_disp(e, HR_RCX, HR_RBX, AOT_OFF_GEN_SHIFT);
     em_alu_ri(e, 0, 4, HR_RDX, (int32_t)(AOT_TLB_MASK << 4));
     em_rex(e, 1, HR_RCX, HR_RDX, HR_RBX); eb_u8(e, 0x39); em_mem_sib(e, HR_RCX, HR_RBX, HR_RDX, 0, AOT_OFF_WRITE_TLB);
-    uint32_t jmiss = em_jcc_rel32(e, 5);
+    jmiss = em_jcc_rel32(e, 5);
     em_rex(e, 1, HR_RDX, HR_RDX, HR_RBX); eb_u8(e, 0x8B); em_mem_sib(e, HR_RDX, HR_RBX, HR_RDX, 0, AOT_OFF_WRITE_TLB + 8);
+    }
     if (w == 8) {
         em_rex(e, 1, src_hreg, HR_R8, HR_RDX); eb_u8(e, 0x89); em_mem_sib(e, src_hreg, HR_RDX, HR_R8, 0, 0);
     } else if (w == 4) {
@@ -4999,6 +5106,10 @@ static int dyn_emit_write_from(EmitBuf *e, DynColdFixup *colds, int *ncold, int 
     return 1;
 }
 
+static __forceinline int dyn_emit_write_from(EmitBuf *e, DynColdFixup *colds, int *ncold, int w, uint64_t ins_va, uint64_t next_va,
+                                           uint16_t steps_pre, uint8_t post_flags, uint64_t smc_va, int src_hreg) {
+    return dyn_emit_write_impl(e, colds, ncold, w, ins_va, next_va, steps_pre, post_flags, smc_va, src_hreg, 0);
+}
 static __forceinline int dyn_emit_write(EmitBuf *e, DynColdFixup *colds, int *ncold, int w, uint64_t ins_va, uint64_t next_va,
                                         uint16_t steps_pre, uint8_t post_flags, uint64_t smc_va) {
     return dyn_emit_write_from(e, colds, ncold, w, ins_va, next_va, steps_pre, post_flags, smc_va, HR_R9);
@@ -5007,7 +5118,9 @@ static __forceinline int dyn_emit_fast_write_from(EmitBuf *e, DynColdFixup *cold
                                                   uint16_t steps_pre, uint8_t post_flags, uint64_t smc_va, int src_hreg) {
     if (w == 8 && dyn_is_stack_ea(di)) return dyn_emit_stk_write8_from(e, colds, ncold, ins_va, next_va, steps_pre, post_flags, smc_va, src_hreg);
     if (w == 4 && dyn_is_stack4_ea(di)) return dyn_emit_stk_write4_from(e, colds, ncold, ins_va, next_va, steps_pre, post_flags, smc_va, src_hreg);
-    return dyn_emit_write_from(e, colds, ncold, w, ins_va, next_va, steps_pre, post_flags, smc_va, src_hreg);
+    int page = CHRIX_SINGLE_PAGE && (di->op == DOP_STORE || di->op == DOP_STORE_IMM) &&
+        !post_flags && !(di->pad & 0x80u) && jitc_identity_valid(&g_rule_id);
+    return dyn_emit_write_impl(e, colds, ncold, w, ins_va, next_va, steps_pre, post_flags, smc_va, src_hreg, page);
 }
 
 /* Emit checked 16B read: ea in HR_R8 -> xmm0 (use_vex=1 emits VEX vmovdqu to avoid AVX-SSE stall!) */
@@ -6041,6 +6154,116 @@ static int dyn_target_kills_fl(const uint8_t *page, uint32_t off) {
     return 0;
 }
 
+/* x64.incdec-reg.jcc.dead.v1. The general liveness pass may look through
+ * a load that is replayed on fault. This rule requires the very first op
+ * on BOTH edges to overwrite flags without any observable exit in between. */
+static int dyn_incdec_kill(const DynInsn *d) {
+    return !dyn_may_exit(d) && !dyn_reads_fl(d) && dyn_defines_all_fl(d) &&
+           (d->op == DOP_ALU_RR || d->op == DOP_ALU_RI || d->op == DOP_TEST_RR ||
+            d->op == DOP_TEST_RI || d->op == DOP_NEG_R);
+}
+
+static uint8_t dyn_incdec_jcc(const DynInsn *p, const DynInsn *j, int live,
+                              const DynInsn *taken, const DynInsn *fall) {
+    if (!CHRIX_INCDEC_JCC || !jitc_identity_valid(&g_rule_id)) return ID_DISABLED;
+    if (p->op != DOP_INCDEC_R || (p->flags & (DF_MEM | DF_LOCK))) return ID_MEMORY;
+    if (p->flags & DF_DHI8) return ID_HIGH8;
+    if (j->sub >= 16u || (j->sub >> 1) == 1u || (j->sub >> 1) == 3u) return ID_CARRY;
+    if (((p->pad | j->pad) & 0x80u) || p->end != j->off || j->end >= 4096u ||
+        (int64_t)j->end + j->imm < 0 || (int64_t)j->end + j->imm >= 4096) return ID_PAGE;
+    if (live) return ID_LIVE;
+    if (!taken || !fall || !dyn_incdec_kill(taken) || !dyn_incdec_kill(fall)) return ID_RESTART;
+    return ID_HIT;
+}
+
+/* Counters belong to the executing vCPU even when code is shared or cached.
+ * Only emit before the flag producer. This instruction modifies host flags. */
+static void em_incdec_count(EmitBuf *e, uint8_t reason) {
+#if CHRIX_RULE_STATS
+    em_ld64(e, HR_RAX, HR_RBX, AOT_OFF_HELPERS_BASE + DYN_H_RULE_COUNTS * 8);
+    em_rex(e, 1, 0, 0, HR_RAX); eb_u8(e, 0xFF); em_mem_disp(e, 0, HR_RAX, reason * 8);
+#else
+    (void)e; (void)reason;
+#endif
+}
+
+enum DynAluDecision {
+    ALU_NONE,
+    ALU_HIT,
+    ALU_LIVE,
+    ALU_DISABLED,
+    ALU_REJECT,
+};
+
+static int dyn_is_alu_jcc_producer(const DynInsn *d) {
+    return d && (d->op == DOP_ALU_RR || d->op == DOP_ALU_RI ||
+                 d->op == DOP_TEST_RR || d->op == DOP_TEST_RI ||
+                 d->op == DOP_ALU_RM || d->op == DOP_ALU_MR ||
+                 d->op == DOP_ALU_MI || d->op == DOP_TEST_MR ||
+                 d->op == DOP_TEST_MI);
+}
+
+/* x64.alu-reg.jcc.v1 deliberately excludes memory producers, high-byte forms,
+ * LOCK/ADC/SBB and page-crossing fragments. The emitter already has a broader
+ * fusion implementation, so this decision function is the release gate that
+ * makes the proven subset explicit and measurable. */
+static uint8_t dyn_alu_jcc(const DynInsn *p, const DynInsn *j, int live) {
+    if (!dyn_is_alu_jcc_producer(p) || !j || j->op != DOP_JCC) return ALU_NONE;
+    if (!CHRIX_ALU_JCC || !jitc_identity_valid(&g_rule_id)) return ALU_DISABLED;
+    if (p->op == DOP_ALU_RM || p->op == DOP_ALU_MR || p->op == DOP_ALU_MI ||
+        p->op == DOP_TEST_MR || p->op == DOP_TEST_MI ||
+        (p->flags & (DF_MEM | DF_LOCK | DF_DHI8 | DF_SHI8))) return ALU_REJECT;
+    if (p->op == DOP_ALU_RR || p->op == DOP_ALU_RI) {
+        if (p->sub == 2u || p->sub == 3u) return ALU_REJECT; /* ADC/SBB read CF */
+    }
+    if ((p->pad | j->pad) & 0x80u) return ALU_REJECT;
+    if (p->end != j->off || j->end >= 4096u ||
+        (int64_t)j->end + j->imm < 0 || (int64_t)j->end + j->imm >= 4096) return ALU_REJECT;
+    return live ? ALU_LIVE : ALU_HIT;
+}
+
+static void em_alu_count(EmitBuf *e, uint8_t reason) {
+    if (reason == ALU_HIT) em_rule_stat(e, RS_ALU_HIT);
+    else if (reason == ALU_LIVE) em_rule_stat(e, RS_ALU_LIVE);
+    else if (reason == ALU_REJECT) em_rule_stat(e, RS_ALU_REJECT);
+}
+
+/* Return the instruction offset for independent decoding of the sealed bytes. */
+static uint32_t em_incdec_reg(EmitBuf *e, const DynInsn *d, int save) {
+    int w = d->w, hi = (d->flags & DF_DHI8) != 0;
+    int pin = !hi && w >= 4 ? dyn_pin_hr(d->dst) : -1;
+    int reg = pin >= 0 ? pin : HR_RDX;
+    if (pin < 0) em_get_gr(e, reg, d->dst, w, hi);
+    uint32_t start = e->pos;
+    if (w == 2) eb_u8(e, 0x66);
+    em_rex(e, w == 8, 0, 0, reg);
+    eb_u8(e, w == 1 ? 0xFE : 0xFF);
+    eb_u8(e, (uint8_t)(0xC0 | ((d->sub & 1u) << 3) | (reg & 7)));
+    if (save) em_save_flags_incdec(e);
+    if (pin < 0) em_put_gr(e, d->dst, reg, w, hi);
+    return start;
+}
+
+/* When polling falls before the flag kill, retire only the available prefix
+ * with precise guest flags, including the incoming carry, and the exact RIP. */
+static void em_incdec_poll(EmitBuf *e, DynVcpuState *dv, const DynInsn *p, uint16_t pre) {
+    const DynInsn *j = p + 1;
+    em_incdec_count(e, ID_BUDGET);
+    em_alu_ri(e, 1, 7, HR_REM, pre);
+    uint32_t zero = em_jcc_rel32(e, 14);
+    em_incdec_reg(e, p, 1);
+    em_alu_ri(e, 1, 7, HR_REM, pre + 1);
+    uint32_t one = em_jcc_rel32(e, 14);
+    uint32_t take = em_jcc_rel32(e, em_test_cond_rflags(e, j->sub));
+    dyn_emit_exit_rel(e, dv, j->end, pre + 2, AOT_EXIT_BUDGET);
+    eb_patch_rel_here(e, take);
+    dyn_emit_exit_rel(e, dv, (int64_t)j->end + j->imm, pre + 2, AOT_EXIT_BUDGET);
+    eb_patch_rel_here(e, one);
+    dyn_emit_exit_rel(e, dv, j->off, pre + 1, AOT_EXIT_BUDGET);
+    eb_patch_rel_here(e, zero);
+    dyn_emit_exit_rel(e, dv, p->off, pre, AOT_EXIT_BUDGET);
+}
+
 /* Emit a fused CMP/TEST directly onto host hardware flags (for SETcc / CMOVcc). Returns 1 on ok, 0 on OOM/cold cap. */
 static int dyn_emit_fused_cmp_test(EmitBuf *e, DynColdFixup *colds, int *ncold, const DynInsn *pr, uint16_t pr_steps) {
     int pw = pr->w;
@@ -6607,7 +6830,8 @@ static int dynjit_materialize_cached_trace(AotState *st, AotCtx *ctx, DynVcpuSta
     (void)st;
     *out_ptr = NULL;
     DynShared *ds = &g_dyn_shared;
-    if (!th || th->code_len == 0u || th->code_len >= DYN_SLAB_BYTES - 256u ||
+    if (!th || !jitc_identity_equal(&th->identity, &g_rule_id) ||
+        th->code_len == 0u || th->code_len >= DYN_SLAB_BYTES - 256u ||
         th->n_links > DYN_LINK_BATCH || th->n_entries == 0u || th->n_entries > DYN_MAX_BBS) return 0;
 
     uint32_t pg = frame >> 12;
@@ -6616,7 +6840,7 @@ static int dynjit_materialize_cached_trace(AotState *st, AotCtx *ctx, DynVcpuSta
     uint32_t page_slot = pg & 255u;
     uint32_t page_tok = pg + 1u;
 
-    /* Whole-page warm jitcache-v1 batching: if this page has sibling cached traces linked via page_next_off,
+    /* Whole-page warm jitcache-v2 batching: if this page has sibling cached traces linked via page_next_off,
      * coordinate per-page materialization so one vCPU copies/relocates up to 32 traces under 1 VirtualProtect(RW->RX). */
     const JitTplHdr *batch[32];
     uint32_t batch_off[32];
@@ -6661,7 +6885,13 @@ static int dynjit_materialize_cached_trace(AotState *st, AotCtx *ctx, DynVcpuSta
                 uint32_t cur_pos = (th->code_len + 15u) & ~15u;
                 for (uint32_t steps = 0u; steps < 256u && cur_off != 0u && cur_off != first_off && b_cnt < 32u; steps++) {
                     const JitTplHdr *nh = jitcache_validate_tpl(g_jitcache_ro, hdr.recs_off, hdr.total_bytes, cur_off);
-                    if (!nh) break;
+                    if (!nh || !jitc_identity_equal(&nh->identity, &g_rule_id) ||
+                        jitcache_lookup(g_jitcache_ro, g_jitcache_ro_bytes, g_jitcache_tag,
+                            (const uint8_t *)th->page_sha, ((const JitTplEntry *)(nh + 1))->start_off,
+                            th->key_flags) != nh) { jitc_event(JITC_RECORD); break; }
+                    int seen = 0;
+                    for (uint32_t k = 0; k < b_cnt; ++k) if (batch[k] == nh) seen = 1;
+                    if (seen) break;
                     uint32_t nxt = nh->page_next_off;
                     if (nxt == cur_off) nxt = 0u;
                     cur_off = nxt;
@@ -6834,13 +7064,21 @@ static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv
     if (page_is_ro && !tpl_out && (g_jitcache_ro != NULL || g_jitmiss_hdr != NULL)) {
         has_ro_sha = jitc_get_ro_sha(st->ram_end, frame, page, fg, ro_sha);
         if (has_ro_sha && g_jitcache_ro != NULL) {
-            const JitTplHdr *th = jitcache_lookup(g_jitcache_ro, g_jitcache_ro_bytes, 0ULL, ro_sha, (uint16_t)start_off, kflags);
+            unsigned status;
+            const JitTplHdr *th = jitcache_lookup_checked(g_jitcache_ro, g_jitcache_ro_bytes,
+                g_jitcache_tag, ro_sha, (uint16_t)start_off, kflags, &status);
             void *mc = NULL;
             if (th && dynjit_materialize_cached_trace(st, ctx, dv, start_pc, frame, fg, th, allow_flush, &mc)) {
                 if (code_out) *code_out = mc;
                 JCP_INC(g_jcp_hit);
+                jitc_event(JITC_HIT);
+#if CHRIX_RULE_STATS
+                dv->rule_size = 0u;
+                dv->rule_cache_hits++;
+#endif
                 return 1;
             }
+            jitc_event(th ? JITC_MATERIALIZE : status);
             if (th) JCP_INC(g_jcp_matfail); else JCP_INC(g_jcp_miss_ro);
         } else JCP_INC(g_jcp_nosha);
     } else if (!tpl_out) JCP_INC(g_jcp_nonro);
@@ -6976,24 +7214,17 @@ static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv
 
     /* Phase 2: Per-block backward dead-flags liveness & CMP/TEST + JCC hardware fusion */
     int8_t fused_jcc[DYN_MAX_BBS];
+    uint8_t incdec_reason[DYN_MAX_BBS] = {0};
+    uint8_t alu_reason[DYN_MAX_BBS] = {0};
     /* Live-flags fusion: bit0 = materialise guest flags on the taken edge, bit1 = on the fallthrough edge,
      * bits2..3 = producer kind (1 = arith via lahf+seto, 2 = logic via lahf). Zero = no edge materialisation. */
     uint8_t jcc_mat[DYN_MAX_BBS];
     for (int bi = 0; bi < n_bb; bi++) {
         fused_jcc[bi] = -1;
         jcc_mat[bi] = 0u;
-        uint16_t s = bb_start_i[bi], len = bb_len[bi];
-        if (len == 0) continue;
-        int live = 1; /* conservative at BB exit */
-        /* Check CMP/TEST + JCC fusion at block tail (safe when target is NOT reading old flags? Wait:
-         * hardware CMP/TEST sets ALL arith flags identical to architectural RFLAGS; if we fuse, we ONLY
-         * skip writing r15d when flags are overwritten at BOTH successors — OR even better: we compute
-         * intra-trace BB flag liveness first, or check if both successors immediately kill flags!
-         * Even simpler and 100% EXACT: run a 10-line intra-trace backward flag liveness pass across the <=16 BBs!) */
-        (void)live; (void)s;
     }
 
-    /* Exact intra-trace backward flag liveness across all n_bb (<= 16) blocks */
+    /* Intra-trace backward flag liveness across up to DYN_MAX_BBS blocks. */
     uint8_t bb_gen[DYN_MAX_BBS], bb_kill[DYN_MAX_BBS], bb_live_in[DYN_MAX_BBS], bb_live_out[DYN_MAX_BBS];
     int8_t  bb_succ0[DYN_MAX_BBS], bb_succ1[DYN_MAX_BBS];
     for (int bi = 0; bi < n_bb; bi++) {
@@ -7059,6 +7290,15 @@ static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv
         if (len == 0) continue;
         int live = bb_live_out[bi];
         int skip_i = -1;
+        if (len >= 2u && insns[s + len - 1u].op == DOP_JCC) {
+            const DynInsn *p = &insns[s + len - 2u];
+            if (p->op == DOP_INCDEC_R || p->op == DOP_INCDEC_M) {
+                int t = bb_succ0[bi], f = bb_succ1[bi];
+                incdec_reason[bi] = dyn_incdec_jcc(p, p + 1, live,
+                    t > bi && bb_off[t] > bb_off[bi] ? &insns[bb_start_i[t]] : NULL,
+                    f > bi ? &insns[bb_start_i[f]] : NULL);
+            }
+        }
         /* Live-flags fusion: when flags are live after the JCC, still branch on host flags and materialise
          * the exact guest flags (same lahf/seto sequence as the unfused path) only on the live edge(s). */
         if (live && len >= 2u && insns[s + len - 1u].op == DOP_JCC && !(insns[s + len - 1u].pad & 0x80u)) {
@@ -7074,43 +7314,52 @@ static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv
                     else if (prev->sub == 1u || prev->sub == 4u || prev->sub == 6u) kind = 2u;
                 }
             }
-            if (kind != 0u) {
-                uint8_t l0, l1;
-                if (bb_succ0[bi] >= 0) l0 = bb_live_in[bb_succ0[bi]];
-                else {
-                    int64_t t = (int64_t)lj->end + lj->imm;
-                    l0 = (t >= 0 && t < 4096 && dyn_target_kills_fl(page, (uint32_t)t)) ? 0u : 1u;
-                }
-                if (bb_succ1[bi] >= 0) l1 = bb_live_in[bb_succ1[bi]];
-                else l1 = (lj->end < 4096u && dyn_target_kills_fl(page, lj->end)) ? 0u : 1u;
-                jcc_mat[bi] = (uint8_t)((l0 ? 1u : 0u) | (l1 ? 2u : 0u) | (kind << 2));
-                fused_jcc[bi] = (int8_t)(len - 2u);
-                prev->flags |= DF_SKIP;
-                skip_i = (int)(len - 2u);
+            uint8_t decision = ALU_NONE;
+            if (dyn_is_alu_jcc_producer(prev)) {
+                decision = dyn_alu_jcc(prev, lj, 1);
+            }
+            if (kind != 0u && decision == ALU_LIVE) {
+                    uint8_t l0, l1;
+                    if (bb_succ0[bi] >= 0) l0 = bb_live_in[bb_succ0[bi]];
+                    else {
+                        int64_t t = (int64_t)lj->end + lj->imm;
+                        l0 = (t >= 0 && t < 4096 && dyn_target_kills_fl(page, (uint32_t)t)) ? 0u : 1u;
+                    }
+                    if (bb_succ1[bi] >= 0) l1 = bb_live_in[bb_succ1[bi]];
+                    else l1 = (lj->end < 4096u && dyn_target_kills_fl(page, lj->end)) ? 0u : 1u;
+                    jcc_mat[bi] = (uint8_t)((l0 ? 1u : 0u) | (l1 ? 2u : 0u) | (kind << 2));
+                    fused_jcc[bi] = (int8_t)(len - 2u);
+                    alu_reason[bi] = decision;
+                    prev->flags |= DF_SKIP;
+                    skip_i = (int)(len - 2u);
+                } else if (decision == ALU_REJECT) {
+                    alu_reason[bi] = decision;
+            }
+        }
+        /* Record rejected ALU/JCC shapes even when decoding marked a cross-page
+         * fragment as ineligible for the fusion emitter. */
+        if (len >= 2u && insns[s + len - 1u].op == DOP_JCC) {
+            DynInsn *probe = &insns[s + len - 2u];
+            if (dyn_is_alu_jcc_producer(probe) && ((probe->pad | insns[s + len - 1u].pad) & 0x80u)) {
+                uint8_t decision = dyn_alu_jcc(probe, &insns[s + len - 1u], 0);
+                if (decision == ALU_REJECT) alu_reason[bi] = decision;
             }
         }
         /* Fuse CMP/TEST/ALU/INCDEC + JCC directly to host hardware flags when flags are dead after JCC! */
         if (!live && len >= 2u && insns[s + len - 1u].op == DOP_JCC &&
             !(insns[s + len - 1u].pad & 0x80u) && !(insns[s + len - 2u].pad & 0x80u)) {
-            uint16_t jcc_cc = insns[s + len - 1u].sub;
             DynInsn *prev = &insns[s + len - 2u];
-            if ((prev->op == DOP_ALU_RR || prev->op == DOP_ALU_RI || prev->op == DOP_ALU_RM ||
-                 prev->op == DOP_ALU_MR || prev->op == DOP_ALU_MI) && prev->sub == 7u) {
-                fused_jcc[bi] = (int8_t)(len - 2u);
-                prev->flags |= DF_SKIP;
-                skip_i = (int)(len - 2u);
-            } else if (prev->op >= DOP_TEST_RR && prev->op <= DOP_TEST_MI) {
-                fused_jcc[bi] = (int8_t)(len - 2u);
-                prev->flags |= DF_SKIP;
-                skip_i = (int)(len - 2u);
-            } else if ((prev->op == DOP_ALU_RR || prev->op == DOP_ALU_RI || prev->op == DOP_ALU_RM) &&
-                       (prev->sub == 0u || prev->sub == 1u || prev->sub == 4u || prev->sub == 5u || prev->sub == 6u) &&
-                       !(prev->flags & DF_DHI8)) {
-                fused_jcc[bi] = (int8_t)(len - 2u);
-                prev->flags |= DF_SKIP;
-                skip_i = (int)(len - 2u);
-            } else if (prev->op == DOP_INCDEC_R && !(prev->flags & DF_DHI8) &&
-                       (jcc_cc >> 1) != 1u && (jcc_cc >> 1) != 3u) {
+            if (dyn_is_alu_jcc_producer(prev)) {
+                uint8_t decision = dyn_alu_jcc(prev, prev + 1, 0);
+                if (decision == ALU_HIT) {
+                    fused_jcc[bi] = (int8_t)(len - 2u);
+                    alu_reason[bi] = decision;
+                    prev->flags |= DF_SKIP;
+                    skip_i = (int)(len - 2u);
+                } else if (decision == ALU_REJECT) {
+                    alu_reason[bi] = decision;
+                }
+            } else if (incdec_reason[bi] == ID_HIT) {
                 fused_jcc[bi] = (int8_t)(len - 2u);
                 prev->flags |= DF_SKIP;
                 skip_i = (int)(len - 2u);
@@ -7122,7 +7371,8 @@ static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv
             }
         }
         for (int i = (int)len - 1; i >= 0; i--) {
-            if (i == skip_i) { live = 0; continue; }
+            /* Polling before an INC/DEC pair can expose the previous flags. */
+            if (i == skip_i) { live = incdec_reason[bi] == ID_HIT; continue; }
             DynInsn *d = &insns[s + i];
             if (d->flags & DF_SKIP) { live = 0; continue; }
             int reads = dyn_reads_fl(d);
@@ -7211,6 +7461,9 @@ retry_emit:
     }
 
     uint32_t bb_code_off[DYN_MAX_BBS];
+#if CHRIX_RULE_STATS
+    uint32_t rule_begin = 0u, rule_end = 0u;
+#endif
     DynColdFixup *colds = sc->colds;
     int ncold = 0;
     DynBranchFixup *brfix = sc->brfix;
@@ -7274,6 +7527,22 @@ retry_emit:
         }
         for (uint16_t idx = 0; idx < len; idx++) {
             const DynInsn *di = &insns[s + idx];
+            /* Poll at the same point in both builds, before the producer is
+             * either emitted here or deferred to the fused Jcc. A bridged
+             * instruction must still execute its regular second-page guard. */
+            if (idx + 2u == len) {
+                if (alu_reason[bi] != ALU_NONE) em_alu_count(&eb, alu_reason[bi]);
+                if (incdec_reason[bi] != ID_NONE) {
+                    if (di->op == DOP_INCDEC_R && !((di->pad | di[1].pad) & 0x80u)) {
+                        if (ncold >= DYN_MAX_COLD) goto fail_emit;
+                        em_alu_ri(&eb, 1, 7, HR_REM, (int32_t)idx + 2);
+                        colds[ncold++] = (DynColdFixup){ .kind = 23, .steps_pre = idx,
+                            .steps_post = (uint16_t)(s + idx), .jcc_off = em_jcc_rel32(&eb, 14),
+                            .vc = vc_snapshot(&vc) };
+                    }
+                    if (!(di->flags & DF_SKIP)) em_incdec_count(&eb, incdec_reason[bi]);
+                }
+            }
             if (di->flags & DF_SKIP) continue;
             DYN_PROF_INS(s + idx, eb.pos);
             vc.inst_pin_mask = 0u;
@@ -7832,18 +8101,9 @@ retry_emit:
                     em_test_rr(&eb, w, HR_RAX, HR_R9);
                     em_save_flags_logic(&eb);
                     break;
-                case DOP_INCDEC_R: {
-                    int dh = (!dhi && (w == 8 || w == 4)) ? dyn_pin_hr(di->dst) : -1;
-                    int reg = (dh >= 0) ? dh : HR_RDX;
-                    if (dh < 0) em_get_gr(&eb, HR_RDX, di->dst, w, dhi);
-                    if (w == 2) eb_u8(&eb, 0x66);
-                    em_rex(&eb, w == 8, 0, 0, reg);
-                    eb_u8(&eb, w == 1 ? 0xFE : 0xFF);
-                    eb_u8(&eb, (uint8_t)(0xC0 | ((di->sub & 1u) << 3) | (reg & 7)));
-                    if (!dead) em_save_flags_incdec(&eb);
-                    if (dh < 0) em_put_gr(&eb, di->dst, HR_RDX, w, dhi);
+                case DOP_INCDEC_R:
+                    em_incdec_reg(&eb, di, !dead);
                     break;
-                }
                 case DOP_INCDEC_M: {
                     dyn_emit_ea(&eb, di, HR_R8);
                     em_st64(&eb, HR_RSP, 0x28, HR_R8);
@@ -10440,14 +10700,13 @@ retry_emit:
                                 }
                             }
                         } else if (pr->op == DOP_INCDEC_R) {
-                            int pdh = (pw == 8 || pw == 4) ? dyn_pin_hr(pr->dst) : -1;
-                            int reg = (pdh >= 0) ? pdh : HR_RDX;
-                            if (pdh < 0) em_get_gr(&eb, HR_RDX, pr->dst, pw, 0);
-                            if (pw == 2) eb_u8(&eb, 0x66);
-                            em_rex(&eb, pw == 8, 0, 0, reg);
-                            eb_u8(&eb, pw == 1 ? 0xFE : 0xFF);
-                            eb_u8(&eb, (uint8_t)(0xC0 | ((pr->sub & 1u) << 3) | (reg & 7)));
-                            if (pdh < 0) em_put_gr(&eb, pr->dst, HR_RDX, pw, 0);
+                            if (incdec_reason[bi] != ID_HIT) goto fail_emit;
+                            em_incdec_count(&eb, ID_HIT);
+#if CHRIX_RULE_STATS
+                            rule_begin = em_incdec_reg(&eb, pr, 0);
+#else
+                            em_incdec_reg(&eb, pr, 0);
+#endif
                         } else if (pr->op == DOP_SSE_PCMPSTR) {
                             if (pr->flags & DF_MEM) {
                                 dyn_emit_ea(&eb, pr, HR_R8);
@@ -10507,6 +10766,9 @@ retry_emit:
                     if (tbb > bi && rel_off > (int64_t)bb_off[bi] && (fbb > bi || fbb < 0) && !(jcc_mat[bi] & 1u) && nbrfix + 2 <= DYN_MAX_BBS * 2) {
                         em_lea64(&eb, HR_REM, HR_REM, -(int32_t)(idx + 1u));
                         brfix[nbrfix++] = (DynBranchFixup){ em_jcc_rel32(&eb, hcc), (uint16_t)tbb };
+#if CHRIX_RULE_STATS
+                        if (incdec_reason[bi] == ID_HIT) rule_end = eb.pos;
+#endif
                         if (jcc_mat[bi] & 2u) {
                             if ((jcc_mat[bi] >> 2) == 1u) em_save_flags_arith(&eb); else em_save_flags_logic(&eb);
                         }
@@ -10712,10 +10974,20 @@ retry_emit:
                     em_mov_ri32(&eb, HR_RAX, AOT_EXIT_SYSCALL);
                     em_jmp_slab0(&eb, ds->exit_stub);
                     break;
-                default:
+                default: {
                     vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
-                    dyn_emit_exit_rel(&eb, dv, (int64_t)ins_va, idx, AOT_EXIT_FALLBACK);
+                    /* A pending poll wins over attempting the next unsupported
+                     * instruction. Do not charge the fallback instruction. */
+                    if (idx) em_sub_rem(&eb, idx);
+                    em_load_cur_va(&eb, HR_R8, (int64_t)ins_va);
+                    em_mov_ri32(&eb, HR_RAX, AOT_EXIT_BUDGET);
+                    em_test_rr(&eb, 8, HR_REM, HR_REM);
+                    uint32_t expired = em_jcc_rel8(&eb, 14);
+                    em_mov_ri32(&eb, HR_RAX, AOT_EXIT_FALLBACK);
+                    eb_patch_rel8_here(&eb, expired);
+                    em_jmp_slab0(&eb, ds->exit_stub);
                     break;
+                }
             }
             STAMP_VC_COLDS();
         }
@@ -11165,6 +11437,9 @@ retry_emit:
             em_jmp_slab0(&eb, ds->exit_stub);
             eb_patch_rel8_here(&eb, jsmc);
             dyn_emit_trace_exit(&eb, dv, (int64_t)cf->next_va, (uint16_t)(cf->steps_pre + 1u), AOT_EXIT_SMC, off_exit_fault, off_exit_smc, off_exit_budget);
+        } else if (cf->kind == 23) {
+            vc_emit_snap_flush(&eb, &cf->vc, 1);
+            em_incdec_poll(&eb, dv, &insns[cf->steps_post], cf->steps_pre);
         } else if (cf->kind == 22) {
             /* Cold REP MOVS / REP STOS handler:
              * Entry from j_part: rax = done, rcx = rem_todo (0 iff budget slice completed cleanly, >0 iff TLB miss/SMC/straddle).
@@ -11239,6 +11514,9 @@ retry_emit:
         th.n_entries = n_ent;
         th.n_relocs  = (uint16_t)eb.tpl_nrelocs;
         th.n_links   = (uint16_t)eb.tpl_nlinks;
+        th.identity  = g_rule_id;
+        th.key_flags = kflags;
+        aot_sha256_4k(page, (uint8_t *)th.page_sha);
         __builtin_memset(tpl_out, 0, aligned_sz);
         jitc_copy(tpl_out, &th, sizeof(th));
         uint32_t wo = (uint32_t)sizeof(JitTplHdr);
@@ -11255,6 +11533,7 @@ retry_emit:
             wo += rsz;
         }
         jitc_copy(tpl_out + wo, eb.buf, eb.pos);
+        ((JitTplHdr *)tpl_out)->checksum = jitc_checksum((const JitTplHdr *)tpl_out);
         if (tpl_bytes_out) *tpl_bytes_out = aligned_sz;
         #undef DYN_TAB_HAS
         #undef FIND_BB
@@ -11268,6 +11547,10 @@ retry_emit:
     }
     dv->pos = new_pos;
     dv->stat_compiles++;
+#if CHRIX_RULE_STATS
+    dv->rule_size = rule_end > rule_begin && rule_end - rule_begin <= sizeof(dv->rule_bytes) ? rule_end - rule_begin : 0u;
+    jitc_copy(dv->rule_bytes, eb.buf + rule_begin, dv->rule_size);
+#endif
 #ifdef CHRIX_AOT_PROFILE
     dyn_prof_record(dv, st, code_start, g_ph_main_end, start_pc, frame, insns, n_ins);
 #endif
@@ -11453,6 +11736,30 @@ static void *aot_dynjit_get_or_compile(AotState *st, AotCtx *ctx, uint64_t pc, u
     return aot_dynjit_get_or_compile_ex(st, ctx, pc, frame, 1);
 }
 
+__declspec(dllexport) int chrix_aot_rule_identity(JitRuleIdentity *out) {
+    if (!out || !jitc_identity_valid(&g_rule_id)) return 0;
+    *out = g_rule_id;
+    return 1;
+}
+
+#if CHRIX_RULE_STATS
+_Static_assert(sizeof(((AotCtx *)0)->rule_stats) == RS_COUNT * sizeof(uint64_t), "rule statistics ABI");
+__declspec(dllexport) unsigned chrix_aot_rule_stats(uint32_t vid, uint64_t *counts, unsigned n) {
+    if (vid >= AOT_MAX_VCPUS || !counts || n < RS_COUNT) return 0;
+    jitc_copy(counts, g_ctxs[vid].rule_stats, sizeof(g_ctxs[vid].rule_stats));
+    return RS_COUNT;
+}
+/* Read after a slice on this vCPU. Keep the diagnostics out of release code. */
+__declspec(dllexport) int chrix_aot_incdec_stats(uint32_t vid, uint64_t *counts, uint8_t *bytes) {
+    if (vid >= AOT_MAX_VCPUS || !counts || !bytes) return -1;
+    const DynVcpuState *dv = &g_dyn_vcpus[vid];
+    jitc_copy(counts, dv->rule_counts, sizeof(dv->rule_counts));
+    counts[0] = dv->rule_cache_hits;
+    jitc_copy(bytes, dv->rule_bytes, dv->rule_size);
+    return (int)dv->rule_size;
+}
+#endif
+
 /* Optional DLL exports for enabling & inspecting the strict-W^X DynJIT engine */
 __declspec(dllexport) int chrix_aot_enable_dynjit(void *valloc, void *vprotect, void *vfree, uint32_t max_mib) {
     if (!valloc || !vprotect) return 0;
@@ -11465,6 +11772,12 @@ __declspec(dllexport) int chrix_aot_enable_dynjit(void *valloc, void *vprotect, 
     return 1;
 }
 
+__declspec(dllexport) int chrix_aot_enable_dynjit_ex(void *va, void *vp, void *vf, uint32_t max_mib, void *flush) {
+    if (!va || !vp || !vf || !flush) return 0;
+    g_dyn_flush_icache = (DynFlushFn)(uintptr_t)flush;
+    return chrix_aot_enable_dynjit(va, vp, vf, max_mib);
+}
+
 __declspec(dllexport) void chrix_aot_dynjit_stats(uint32_t vcpu_id, uint64_t *out_compiles, uint64_t *out_steps, uint64_t *out_bytes, uint64_t *out_flushes) {
     uint32_t vid = vcpu_id < AOT_MAX_VCPUS ? vcpu_id : 0u;
     const DynVcpuState *dv = &g_dyn_vcpus[vid];
@@ -11475,16 +11788,42 @@ __declspec(dllexport) void chrix_aot_dynjit_stats(uint32_t vcpu_id, uint64_t *ou
     if (out_flushes)  *out_flushes  = ds->stat_flushes;
 }
 
-__declspec(dllexport) void chrix_aot_set_jitcache(const void *ro_view, uint32_t ro_bytes, void *miss_view, uint32_t miss_bytes) {
-    g_jitcache_ro       = (const uint8_t *)ro_view;
+/* Called at startup. The expected DLL tag comes from the broker, never from
+ * the file being checked. Rejection leaves cold compilation available. */
+__declspec(dllexport) unsigned chrix_aot_set_jitcache_v2(const void *ro_view, uint32_t ro_bytes,
+                                                         void *miss_view, uint32_t miss_bytes, uint64_t tag) {
+    const JitCacheHdr *h = (const JitCacheHdr *)ro_view;
+    unsigned rc = JITC_OK;
+    if (h) {
+        rc = ((uintptr_t)h & 7u) ? JITC_LAYOUT : jitc_check_header(h, ro_bytes, tag);
+        if (!rc && !jitc_identity_equal(&h->identity, &g_rule_id)) rc = JITC_IDENTITY;
+        if (rc) { jitc_event(rc); ro_view = NULL; }
+    }
+    g_jitcache_tag = ro_view ? tag : 0u;
+    g_jitcache_ro = (const uint8_t *)ro_view;
     g_jitcache_ro_bytes = ro_view ? ro_bytes : 0u;
-    g_jitmiss_hdr       = (miss_view && miss_bytes >= (uint32_t)sizeof(JitMissHdr)) ? (JitMissHdr *)miss_view : NULL;
-    g_jitmiss_bytes     = g_jitmiss_hdr ? miss_bytes : 0u;
+    g_jitmiss_hdr = (miss_view && !((uintptr_t)miss_view & 7u) && miss_bytes >= sizeof(JitMissHdr)) ? (JitMissHdr *)miss_view : NULL;
+    g_jitmiss_bytes = g_jitmiss_hdr ? miss_bytes : 0u;
+    return rc;
+}
+
+__declspec(dllexport) void chrix_aot_set_jitcache(const void *ro, uint32_t n, void *miss, uint32_t cap) {
+    /* A legacy caller has no independent build tag. Only collect misses. */
+    chrix_aot_set_jitcache_v2(ro, n, miss, cap, 0u);
+}
+
+__declspec(dllexport) unsigned chrix_aot_jitcache_stats(uint64_t *out, uint32_t count) {
+    if (out && count >= JITC_STATUS_COUNT)
+        for (unsigned i = 0; i < JITC_STATUS_COUNT; ++i)
+            out[i] = __atomic_load_n(&g_jitcache_events[i], __ATOMIC_RELAXED);
+    return JITC_STATUS_COUNT;
 }
 
 __declspec(dllexport) int chrix_aot_jitcache_compile_trace(const uint8_t *page4096, uint16_t off, uint16_t key_flags,
                                                              uint8_t *out_buf, uint32_t out_cap, uint32_t *out_bytes) {
-    if (!page4096 || off >= 4096u || !out_buf || out_cap < (uint32_t)sizeof(JitTplHdr)) return 0;
+    if (out_bytes) *out_bytes = 0u;
+    if (!page4096 || off >= 4096u || key_flags > 15u || !out_buf || ((uintptr_t)out_buf & 7u) ||
+        out_cap < (uint32_t)sizeof(JitTplHdr) || !jitc_identity_valid(&g_rule_id)) return 0;
     dyn_lock(&g_jitc_lock);
     if (!g_dyn_shared.inited && !g_aot_tpl_inited) {
         g_dyn_shared.exit_stub        = (void *)(uintptr_t)JSTUB_EXIT;

@@ -20,6 +20,15 @@ V5_VECTORS = {**V4_VECTORS, 'oracle.loader.tsv': 292}
 V6_VECTORS = {**V5_VECTORS, 'oracle.mmx.tsv': 1333, 'oracle.sse2i.tsv': 976, 'oracle.x87env.tsv': 95}
 V7_VECTORS = {**V6_VECTORS, 'oracle.fp64.tsv': 288}
 VECTORS = {**V7_VECTORS, 'oracle.rotate.tsv': 484}
+SCHEMAS = {2: V2_VECTORS, 3: V3_VECTORS, 4: V4_VECTORS, 5: V5_VECTORS, 6: V6_VECTORS, 7: V7_VECTORS, 8: VECTORS, 9: VECTORS}
+SCHEMA = 9
+# Schema 9 adds exactly one line after the ten vector rows: the fixed V3Cases.Run() summary for the
+# SHA-NI/x86-64-v3 gate (that gate has no oracle file, so the line is attested verbatim by text and by
+# the tests/x64/V3Cases.cs digest inside `inputs`). Rows, vectors and every digest check stay as schema 8.
+V3_RESULT = ('PASS SHA-NI (all 7 opcodes, SHA-1 + SHA-256 RFC/FIPS vectors in interp+IL) and x86-64-v3 '
+             '(XFP4/XSAVE CPUID+downgrade, XGETBV, MOVBE, LZCNT/TZCNT, BMI1, BMI2, F16C, FMA3, VGATHER*, '
+             'VPERM*/VPBLEND*/VTEST*/VAES*, JRCXZ/JECXZ, AVX/AVX2 256-bit, VZEROUPPER, alignment/split-page '
+             'precision, F0.2 0x8C/IRETQ/VLDDQU/VPMASKMOV/VMASKMOV)')
 LOGS = ('compiler.txt', 'result.log')
 
 
@@ -63,13 +72,14 @@ def check(e, at=None):
              'unversioned extended evidence: rerun to bind the extra vectors')
         at = at or LEGACY_BASE
     else:
-        need(j['schema'] in (2, 3, 4, 5, 6, 7, 8), 'unsupported x64 step report schema')
+        need(j['schema'] in SCHEMAS, 'unsupported x64 step report schema')
         need((j['schema'] >= 3) == ('tests/x64/nop-oracle.c' in j['inputs']) and
              (j['schema'] >= 4) == ('tests/x64/xmm-oracle.c' in j['inputs']) and
              (j['schema'] >= 5) == ('tests/x64/loader-oracle.c' in j['inputs']) and
              (j['schema'] >= 6) == ('tests/x64/mmx-oracle.c' in j['inputs']) and
              (j['schema'] >= 7) == ('tests/x64/fp64-oracle.c' in j['inputs']) and
-             (j['schema'] >= 8) == ('tests/x64/rotate-oracle.c' in j['inputs']), 'report schema does not match its oracle')
+             (j['schema'] >= 8) == ('tests/x64/rotate-oracle.c' in j['inputs']) and
+             (j['schema'] >= 9) == ('tests/x64/V3Cases.cs' in j['inputs']), 'report schema does not match its oracle')
     need(j['inputs'] == inputs(at), 'recorded inputs do not match the selected sources')
     logs = ('oracle.tsv', *LOGS) if legacy else LOGS
     need(set(j['logs']) == set(logs), 'incomplete or unexpected log manifest')
@@ -82,12 +92,15 @@ def check(e, at=None):
         need(len(lines) == 1, 'legacy evidence can attest only to the 512 ALU vectors')
         print(f'PASS historical 512 native ALU vectors only (source {at}); not a current-engine run')
         return
-    vectors = {2: V2_VECTORS, 3: V3_VECTORS, 4: V4_VECTORS, 5: V5_VECTORS, 6: V6_VECTORS, 7: V7_VECTORS, 8: VECTORS}[j['schema']]
+    vectors = SCHEMAS[j['schema']]
     need(set(j['vectors']) == set(vectors), 'incomplete or unexpected vector manifest')
     for name, rows in vectors.items():
         need(vector(e, name, rows) == j['vectors'][name], f'{name}: row count or SHA-256 mismatch')
     test_sha = j['vectors']['oracle.test.tsv']['sha256']
-    need(len(lines) == len(vectors) and lines[1].startswith('PASS 240 native TEST vectors (30 encodings),')
+    rows_expected = len(vectors) + (1 if j['schema'] >= 9 else 0)
+    need(len(lines) == rows_expected,
+         f'result.log has {len(lines)} lines, schema {j["schema"]} requires {rows_expected}')
+    need(lines[1].startswith('PASS 240 native TEST vectors (30 encodings),')
          and lines[1].endswith('oracle.test.tsv sha256=' + test_sha), 'native TEST result does not match its vectors')
     if j['schema'] >= 3:
         need(lines[2].startswith('PASS 36 native NOP vectors (1..15 bytes),') and
@@ -110,6 +123,8 @@ def check(e, at=None):
         need(lines[8]=='PASS 288 native scalar binary64 vectors; oracle.fp64.tsv sha256='+j['vectors']['oracle.fp64.tsv']['sha256'],'native binary64 result mismatch')
     if j['schema'] >= 8:
         need(lines[9]=='PASS 484 native rotate/flag vectors (RCL/RCR/CLC/STC/CMC/SAHF/LAHF); oracle.rotate.tsv sha256='+j['vectors']['oracle.rotate.tsv']['sha256'],'native rotate/flag result mismatch')
+    if j['schema'] >= 9:
+        need(lines[10]==V3_RESULT,'native SHA-NI/x86-64-v3 gate result mismatch')
     if at:
         print(f'Archived evidence for source {at}:')
     print('\n'.join(lines))
@@ -138,7 +153,7 @@ def run():
                     B/'steps-objects', '-o', out, '--nologo'], check=True)
     result = subprocess.run([out/'Arithmetic.exe', e/'oracle.tsv'], stdout=subprocess.PIPE, check=True)
     (e/'result.log').write_bytes(result.stdout.replace(b'\r\n', b'\n'))
-    report = {'schema': 8, 'time': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'inputs': inputs(),
+    report = {'schema': SCHEMA, 'time': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'inputs': inputs(),
               'vectors': {n: vector(e, n, rows) for n, rows in VECTORS.items()},
               'logs': {n: digest((e/n).read_bytes()) for n in LOGS}}
     (e/'report.json').write_text(json.dumps(report, indent=2) + '\n')

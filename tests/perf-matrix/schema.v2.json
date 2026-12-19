@@ -1,0 +1,155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Output contract of tests/perf-matrix/run.py report (schema 2). Extra fields are allowed for forward compatibility; preflight/blocked reports may omit measurement prerequisites.",
+  "type": "object",
+  "required": ["schema", "timestamp", "status", "profile", "rounds", "referenceOnly", "runtime", "assetsManifest", "wslDistro", "environment", "workloads", "benchmarks", "allPassed", "g5"],
+  "properties": {
+    "schema": {"const": 2}, "timestamp": {"type": "string", "minLength": 1},
+    "status": {"enum": ["preflight", "building", "running", "blocked", "failed", "reference-only", "complete"]},
+    "profile": {"enum": ["diagnostic", "candidate", "release"]},
+    "rounds": {"type": "integer", "minimum": 1}, "referenceOnly": {"type": "boolean"},
+    "runtime": {"type": "string"}, "assetsManifest": {"type": "string"}, "wslDistro": {"type": "string"},
+    "environment": {"type": "object"},
+    "workloads": {"type": "object", "required": ["cpu", "io", "npm", "agent"], "properties": {
+      "cpu": {"$ref": "#/$defs/idList"}, "io": {"$ref": "#/$defs/idList"},
+      "npm": {"$ref": "#/$defs/idList"}, "agent": {"$ref": "#/$defs/idList"}}},
+    "benchmarks": {"type": "array", "items": {"$ref": "#/$defs/benchmark"}},
+    "allPassed": {"type": "boolean"},
+    "g5": {"type": "object", "required": ["status", "targetRatio"], "properties": {
+      "status": {"const": "unverified"}, "targetRatio": {"type": "number", "exclusiveMinimum": 0}}},
+    "missing": {"type": "array", "items": {"type": "string"}},
+    "failedPhase": {"enum": ["preflight", "building", "running"]},
+    "error": {"type": "string"}, "stdout": {"type": "string"}, "stderr": {"type": "string"},
+    "aotDllSha256": {"type": "string"}, "workerAotDllSha256": {"type": "string"}, "rootSha256": {"type": "string"},
+    "binariesSha256": {"type": "object", "required": ["pm_vec", "pm_crypto", "pm_cpu_db", "pm_mem_io", "pm_compile", "cc1"],
+      "properties": {"pm_vec": {"type": "string"}, "pm_crypto": {"type": "string"}, "pm_cpu_db": {"type": "string"},
+        "pm_mem_io": {"type": "string"}, "pm_compile": {"type": "string"}, "cc1": {"type": "string"}}},
+    "gcc": {"type": "string"}, "overlaySha256": {"type": "string"},
+    "hostCpu": {"type": "string"}, "wslKernel": {"type": "string"}
+  },
+  "allOf": [
+    {"if": {"required": ["status"], "properties": {"status": {"const": "complete"}}},
+     "then": {"properties": {"allPassed": {"const": true}}},
+     "else": {"properties": {"allPassed": {"const": false}}}},
+    {"if": {"required": ["status"], "properties": {"status": {"const": "blocked"}}},
+     "then": {"required": ["failedPhase", "error"], "properties": {"failedPhase": {"const": "preflight"}}}}
+  ],
+  "$defs": {
+    "idList": {"type": "array", "items": {"type": "string"}},
+    "benchmark": {
+      "type": "object",
+      "required": ["id", "category", "family", "bench", "cpus", "ramMiB", "passed", "states"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1}, "category": {"type": "string"},
+        "family": {"enum": ["cpu", "io"]}, "bench": {"type": "string"},
+        "cpus": {"type": "integer", "minimum": 1}, "ramMiB": {"type": "integer", "minimum": 1},
+        "passed": {"type": "boolean"},
+        "states": {"type": "object", "required": ["cold", "warm", "persistent", "io-steady"], "properties": {
+          "cold": {"$ref": "#/$defs/state"}, "warm": {"$ref": "#/$defs/state"},
+          "persistent": {"$ref": "#/$defs/state"}, "io-steady": {"$ref": "#/$defs/state"}}},
+        "error": {"type": "string"},
+        "completeness": {"type": "object"},
+        "referenceWarmup": {"$ref": "#/$defs/sample"}, "drvfsWarmup": {"$ref": "#/$defs/sample"},
+        "expectedDigest": {"type": "string"}, "jobSha256": {"type": "string"},
+        "referencePassed": {"type": "boolean"},
+        "wsl2": {"$ref": "#/$defs/summary"}, "wsl2Warm": {"$ref": "#/$defs/summary"},
+        "wsl2DrvFs9p": {"$ref": "#/$defs/summary"},
+        "chrixColdJitcache": {"$ref": "#/$defs/summary"}, "chrixWarmJitcache": {"$ref": "#/$defs/summary"},
+        "ratioColdVsWsl2": {"type": ["number", "null"]}, "ratioWarmVsWsl2": {"type": ["number", "null"]},
+        "ratioWarmVsWsl2DrvFs9p": {"type": ["number", "null"]},
+        "telemetryCold": {"$ref": "#/$defs/sample"}, "telemetryWarm": {"$ref": "#/$defs/sample"},
+        "jitcacheDir": {"$ref": "#/$defs/jitcacheDir"}
+      }
+    },
+    "state": {
+      "type": "object", "required": ["status"],
+      "properties": {
+        "status": {"enum": ["not-measured", "running", "complete", "failed"]},
+        "warmup": {"$ref": "#/$defs/sample"}, "guestWarmup": {"$ref": "#/$defs/sample"}, "error": {"type": "string"},
+        "session": {"$ref": "#/$defs/session"},
+        "pairs": {"type": "array", "items": {"$ref": "#/$defs/pair"}},
+        "statistics": {"$ref": "#/$defs/pairedStatistics"}
+      },
+      "allOf": [{"if": {"required": ["status"], "properties": {"status": {"const": "complete"}}},
+                 "then": {"required": ["statistics"]}}]
+    },
+    "session": {
+      "type": "object", "required": ["kind", "boots", "executions", "persistentShell"],
+      "properties": {
+        "kind": {"type": "string"}, "boots": {"type": "integer", "minimum": 0},
+        "executions": {"type": "integer", "minimum": 0},
+        "persistentShell": {"type": "boolean"}, "referenceKind": {"type": "string"},
+        "guestName": {"type": ["string", "null"]}, "command": {"type": "string"}
+      }
+    },
+    "pair": {
+      "type": "object", "required": ["round", "order"],
+      "properties": {
+        "round": {"type": "integer", "minimum": 1},
+        "order": {"enum": [["wsl2", "chrix"], ["chrix", "wsl2"]]},
+        "wsl2": {"$ref": "#/$defs/sample"}, "chrix": {"$ref": "#/$defs/sample"}
+      }
+    },
+    "sample": {
+      "type": "object", "required": ["ok"],
+      "properties": {
+        "ok": {"type": "boolean"}, "rc": {"type": ["integer", "null"]},
+        "jobExit": {"type": ["integer", "null"]}, "round": {"type": "integer", "minimum": 1},
+        "ms": {"type": "number", "exclusiveMinimum": 0}, "rate": {"type": "number", "minimum": 0},
+        "unit": {"type": "string"}, "digest": {"type": "string", "minLength": 1},
+        "wallMs": {"type": "number", "minimum": 0}, "extra": {"type": "object"},
+        "telemetry": {"type": "object"}, "error": {"type": "string"},
+        "logTail": {"type": "array", "items": {"type": "string"}},
+        "stdout": {"type": "string"}, "stderr": {"type": "string"}
+      }
+    },
+    "summary": {
+      "type": "object", "required": ["count", "okCount", "failedCount"],
+      "properties": {
+        "count": {"type": "integer", "minimum": 0}, "okCount": {"type": "integer", "minimum": 0},
+        "failedCount": {"type": "integer", "minimum": 0},
+        "msMedian": {"type": "number", "minimum": 0}, "msMin": {"type": "number", "minimum": 0},
+        "msMax": {"type": "number", "minimum": 0}, "rateMedian": {"type": "number", "minimum": 0},
+        "rateMin": {"type": "number", "minimum": 0}, "rateMax": {"type": "number", "minimum": 0},
+        "unit": {"type": "string"}, "digest": {"type": "string"},
+        "samples": {"type": "array", "items": {"$ref": "#/$defs/sample"}},
+        "failedSamples": {"type": "array", "items": {"$ref": "#/$defs/sample"}},
+        "wallMsMedian": {"type": "number", "minimum": 0}, "wallMsMin": {"type": "number", "minimum": 0},
+        "wallMsMax": {"type": "number", "minimum": 0}, "extraMedian": {"type": "object"}
+      }
+    },
+    "pairedStatistics": {
+      "type": "object",
+      "required": ["validPairs", "invalidRounds", "eligible", "ratioMedian", "ratioP95", "ratioCI95"],
+      "properties": {
+        "validPairs": {"type": "integer", "minimum": 0},
+        "invalidRounds": {"type": "array", "items": {"$ref": "#/$defs/invalidRound"}},
+        "eligible": {"type": "boolean"},
+        "ratioMedian": {"type": ["number", "null"], "exclusiveMinimum": 0},
+        "ratioP95": {"type": ["number", "null"], "exclusiveMinimum": 0},
+        "ratioCI95": {"type": ["array", "null"], "items": {"type": "number", "exclusiveMinimum": 0}, "minItems": 2, "maxItems": 2},
+        "totalRounds": {"type": "integer", "minimum": 0},
+        "orders": {"type": "array", "items": {"type": "string"}},
+        "digest": {"type": ["string", "null"]}, "bootstrap": {"type": "object"}
+      },
+      "allOf": [{"if": {"required": ["eligible"], "properties": {"eligible": {"const": true}}},
+        "then": {"properties": {"ratioMedian": {"type": "number"}, "ratioP95": {"type": "number"}, "ratioCI95": {"type": "array"}}},
+        "else": {"properties": {"ratioMedian": {"type": "null"}, "ratioP95": {"type": "null"}, "ratioCI95": {"type": "null"}}}}]
+    },
+    "invalidRound": {
+      "type": "object", "required": ["index", "reasons"],
+      "properties": {
+        "index": {"type": "integer", "minimum": 1},
+        "reasons": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+        "observed": {"type": ["object", "null"]}
+      }
+    },
+    "jitcacheDir": {
+      "type": "object", "required": ["files", "totalBytes"],
+      "properties": {
+        "files": {"type": "integer", "minimum": 0}, "totalBytes": {"type": "integer", "minimum": 0},
+        "names": {"type": "array", "items": {"type": "string"}}
+      }
+    }
+  }
+}

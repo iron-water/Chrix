@@ -187,6 +187,13 @@ typedef struct {
     uint16_t valid;
 } AotAsid;
 
+/* A one-page translation is local to a vCPU, guest address space and access
+ * direction. Bit 11 can never be part of an aligned page key. */
+#define AOT_PAGE_INVALID 0x800ULL
+typedef struct AotDataPage {
+    uint64_t tag, delta, write_epoch;
+} AotDataPage;
+
 typedef struct __attribute__((aligned(128))) AotCtx {
     /* Cold-ish DynJIT helper jump table & 64-entry L1d RSB immediately before hot prefix */
     const void *dyn_helpers[32];         /* 256 B */
@@ -267,6 +274,9 @@ typedef struct __attribute__((aligned(128))) AotCtx {
     uint64_t    last_global_tlb_epoch;
     uint64_t    prof_range_ok;
     uint64_t    prof_range_pages;
+    /* Identical layout in all offline translation units, even without diagnostics. */
+    AotDataPage data_page[2];
+    uint64_t    rule_stats[8];
 } AotCtx;
 
 #define AOT_CTX_RBX_BIAS      ((int32_t)offsetof(AotCtx, read_tlb))
@@ -317,6 +327,7 @@ const uint8_t     g_aot_zero_page[4096];
 volatile uint64_t g_is_code_frame[(AOT_MAX_PAGES >> 6) + 2];
 volatile uint64_t g_ro_code_frame[(AOT_MAX_PAGES >> 6) + 2];
 volatile uint32_t g_frame_gen[AOT_MAX_PAGES + 1];
+volatile uint64_t g_page_write_epoch;
 volatile int32_t  g_frame_page_id[AOT_MAX_PAGES + 1];
 volatile uint32_t g_frame_page_gen[AOT_MAX_PAGES + 1];
 volatile uint32_t g_global_smc_epoch;
@@ -334,6 +345,7 @@ extern const uint8_t     g_aot_zero_page[4096];
 extern volatile uint64_t g_is_code_frame[(AOT_MAX_PAGES >> 6) + 2];
 extern volatile uint64_t g_ro_code_frame[(AOT_MAX_PAGES >> 6) + 2];
 extern volatile uint32_t g_frame_gen[AOT_MAX_PAGES + 1];
+extern volatile uint64_t g_page_write_epoch;
 extern volatile int32_t  g_frame_page_id[AOT_MAX_PAGES + 1];
 extern volatile uint32_t g_frame_page_gen[AOT_MAX_PAGES + 1];
 extern volatile uint32_t g_global_smc_epoch;
@@ -365,6 +377,7 @@ static __forceinline void aot_set_code_frame(uint32_t frame) {
     uint64_t bit = 1ull << (pg & 63u);
     uint64_t prev = __atomic_fetch_or(&g_is_code_frame[pg >> 6], bit, __ATOMIC_ACQ_REL);
     if ((prev & bit) == 0ull) {
+        __atomic_fetch_add(&g_page_write_epoch, 1ULL, __ATOMIC_RELEASE);
         __atomic_fetch_add(&g_global_code_mark_epoch, 1u, __ATOMIC_RELEASE);
     }
 }
@@ -384,6 +397,7 @@ static __forceinline int aot_clear_code_frame_on_write(uint32_t frame) {
     uint64_t prev_ro = __atomic_fetch_and(&g_ro_code_frame[pg >> 6], ~bit, __ATOMIC_ACQ_REL);
     if ((prev & bit) || (prev_ro & bit)) {
         __atomic_fetch_add(&g_frame_gen[pg], 1u, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&g_page_write_epoch, 1ULL, __ATOMIC_RELEASE);
         __atomic_store_n(&g_frame_page_id[pg], 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_frame_hash_fg[pg], 0u, __ATOMIC_RELEASE);
         __atomic_fetch_add(&g_global_smc_epoch, 1u, __ATOMIC_RELEASE);
@@ -453,6 +467,7 @@ static void aot_fill_ff_fast(void *ptr, size_t bytes) {
 }
 
 static void aot_invalidate_write_tlb(AotCtx *ctx) {
+    ctx->data_page[1].tag = AOT_PAGE_INVALID;
     aot_zero_fast(ctx->write_tlb, sizeof(ctx->write_tlb));
     ctx->stk_w_tag = 1ULL;
     ctx->write_gen_shift = ctx->gen_shift;
@@ -662,6 +677,8 @@ static int aot_try_range_flush(AotState *st, AotCtx *ctx) {
 }
 
 static void aot_sync_context(AotState *st, AotCtx *ctx, int force_recheck) {
+    /* Includes ASID reuse, serial/range invalidation, mark, DMA and SMC re-entry. */
+    ctx->data_page[0].tag = ctx->data_page[1].tag = AOT_PAGE_INVALID;
     uint32_t gsmc = __atomic_load_n(&g_global_smc_epoch, __ATOMIC_ACQUIRE);
     uint32_t gro_smc = __atomic_load_n(&g_global_ro_smc_epoch, __ATOMIC_ACQUIRE);
     uint32_t gmark = __atomic_load_n(&g_global_code_mark_epoch, __ATOMIC_ACQUIRE);
@@ -1583,12 +1600,39 @@ __declspec(dllexport) void chrix_aot_prof(uint64_t *out12) {
 #define AOT_PROF_END(var, idx, cidx) do {} while (0)
 #endif
 
+/* x64.memory.single-page.v1. A successful walk (or checked soft TLB hit)
+ * supplies permission and the exact physical frame. Never carry translations
+ * across a context sync. Every frame generation change also bumps the epoch. */
+#if CHRIX_SINGLE_PAGE
+static __forceinline void aot_data_fill(AotState *st, AotCtx *ctx, uint64_t va,
+                                         uint32_t pa, unsigned wr, uint64_t epoch) {
+    uint32_t frame = pa & ~4095u, pg = frame >> 12;
+    if (pg >= AOT_MAX_PAGES || frame == st->ram_zero || frame < st->ram_first ||
+        (uint64_t)frame + 4096u > st->ram_end) return;
+    uint32_t gen = __atomic_load_n(&g_frame_gen[pg], __ATOMIC_ACQUIRE);
+    if (aot_is_code_frame(frame)) return;
+    uint32_t ix = (uint32_t)(va >> 12) & AOT_TLB_MASK;
+    const AotTlbSlot *slot = wr ? &ctx->write_tlb[ix] : &ctx->read_tlb[ix];
+    uint64_t delta = st->ram_origin + frame - (va & ~4095ULL);
+    if (slot->tag != ((va >> 12) | ctx->gen_shift) || slot->delta != delta ||
+        __atomic_load_n(&g_frame_gen[pg], __ATOMIC_ACQUIRE) != gen ||
+        __atomic_load_n(&g_page_write_epoch, __ATOMIC_ACQUIRE) != epoch) return;
+    ctx->data_page[wr] = (AotDataPage){ va & ~4095ULL, delta, epoch };
+}
+#endif
+
 static __forceinline int aot_read_slow_core(AotState *st, AotCtx *ctx, uint64_t va, int n, uint64_t *out) {
     const uint8_t *ram = (const uint8_t *)(uintptr_t)st->ram_origin;
     uint32_t zero = st->ram_zero;
     if (n == 1 || (int)(va & 4095u) + n <= 4096) {
         uint32_t p;
+#if CHRIX_SINGLE_PAGE
+        uint64_t epoch = __atomic_load_n(&g_page_write_epoch, __ATOMIC_ACQUIRE);
+#endif
         if (!aot_translate_read(st, ctx, va, &p)) return 0;
+#if CHRIX_SINGLE_PAGE
+        if ((va & (uint64_t)(n - 1)) == 0) aot_data_fill(st, ctx, va, p, 0, epoch);
+#endif
         if ((p & ~4095u) == zero) { *out = 0; return 1; }
         uint64_t v = 0;
         __builtin_memcpy(&v, ram + p, (size_t)n);
@@ -1706,7 +1750,15 @@ static __forceinline int aot_write_slow_core(AotState *st, AotCtx *ctx, uint64_t
     uint8_t *ram = (uint8_t *)(uintptr_t)st->ram_origin;
     if (n == 1 || (int)(va & 4095u) + n <= 4096) {
         uint32_t p;
+#if CHRIX_SINGLE_PAGE
+        uint64_t epoch = __atomic_load_n(&g_page_write_epoch, __ATOMIC_ACQUIRE);
+        if (ctx->last_code_mark != __atomic_load_n(&g_global_code_mark_epoch, __ATOMIC_ACQUIRE))
+            aot_invalidate_write_tlb(ctx);
+#endif
         if (!aot_translate_write(st, ctx, va, &p)) return AOT_WR_FAULT;
+#if CHRIX_SINGLE_PAGE
+        if ((va & (uint64_t)(n - 1)) == 0) aot_data_fill(st, ctx, va, p, 1, epoch);
+#endif
         __builtin_memcpy(ram + p, &v, (size_t)n);
         return aot_write_commit_smc(st, ctx, p & ~4095u);
     }
@@ -2772,7 +2824,8 @@ __declspec(dllexport) void chrix_aot_bind_mm_gen(uint32_t vcpu_id, const volatil
     if (vcpu_id < AOT_MAX_VCPUS) g_ctxs[vcpu_id].mm_gen_ptr = ptr;
 }
 __declspec(dllexport) void chrix_aot_invalidate_frame(uint32_t frame) {
-    aot_clear_code_frame_on_write(frame);
+    if (!aot_clear_code_frame_on_write(frame))
+        __atomic_fetch_add(&g_page_write_epoch, 1ULL, __ATOMIC_RELEASE);
 }
 __declspec(dllexport) void chrix_aot_sha256_4k(const uint8_t *page4096, uint8_t out[32]) {
     if (page4096 && out) aot_sha256_4k(page4096, out);

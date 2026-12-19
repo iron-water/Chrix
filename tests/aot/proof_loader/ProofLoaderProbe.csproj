@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net11.0</TargetFramework><PlatformTarget>x64</PlatformTarget><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><AllowUnsafeBlocks>false</AllowUnsafeBlocks></PropertyGroup>
+  <ItemGroup><Compile Include="../../../native/x64/Engine*.cs"/><Compile Include="../../../native/g2/managed/*.cs" Exclude="../../../native/g2/managed/Program.cs;../../../native/g2/managed/Worker.cs;../../../native/g2/managed/Selftest.cs;../../../native/g2/managed/Corpus.cs"/><Compile Include="../../../native/g2/generated/Semantics.g.cs"/></ItemGroup>
+  <ItemGroup><EmbeddedResource Include="../../../native/x64/math-forms.tsv" LogicalName="Chrix.X64.math-forms.tsv" /></ItemGroup>
+</Project>

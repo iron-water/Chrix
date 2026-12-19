@@ -3685,6 +3685,7 @@ def compile_dll_wsl(
     rootfs: str,
     opt_level: str = "-O2",
     cold_opt_level: str = "-Os -fno-unroll-loops",
+    llvm_prefix: str = "",
 ) -> None:
     """Compile C17 hot (-O2 .text$h) and cold (-Os .text$z) shards in parallel with Clang 22 and link Win64 DLL."""
     wsl_work = win_to_wsl(work_dir)
@@ -3692,32 +3693,37 @@ def compile_dll_wsl(
     cold_names = [f.name for f in cold_c_files]
     all_objs = [n + ".obj" for n in hot_names] + [n + ".obj" for n in cold_names]
     common = "--target=x86_64-pc-windows-msvc -msse4.2 -maes -mpclmul -mavx2 -mfma -mbmi -mbmi2 -mf16c -ffreestanding -fno-builtin -mno-stack-arg-probe -fno-exceptions -fno-asynchronous-unwind-tables -Wno-unused-label"
-    lines = [
-        "#!/usr/bin/env bash",
-        "set -euo pipefail",
-        "cd /tmp/chrix-aot-build",
-        f'HOT_FLAGS="{common} {opt_level}"',
-        f'COLD_FLAGS="{common} {cold_opt_level}"',
-    ]
-    if hot_names:
-        lines.append(f'printf "%s\\n" {" ".join(hot_names)} | xargs -P {jobs} -I{{}} bash -c "clang $HOT_FLAGS -c {{}} -o {{}}.obj"')
-    if cold_names:
-        lines.append(f'printf "%s\\n" {" ".join(cold_names)} | xargs -P {jobs} -I{{}} bash -c "clang $COLD_FLAGS -c {{}} -o {{}}.obj"')
+    lines = ['#!/usr/bin/env bash', 'set -euo pipefail', 'cd -- "$(dirname -- "$0")"']
+    if llvm_prefix:
+        # A private, unpacked Ubuntu prefix needs no mount, chroot or system packages.
+        lines += [f'prefix={shlex.quote(llvm_prefix)}',
+                  'bin="$prefix/usr/lib/llvm-22/bin"',
+                  'export LD_LIBRARY_PATH="$prefix/usr/lib/x86_64-linux-gnu"',
+                  'test -x "$bin/clang" && test -x "$bin/lld-link" || exit 1',
+                  'export PATH="$bin:$PATH"',
+                  'clang --version | grep -E "clang version 22[.]"',
+                  'lld-link --version | grep -E "LLD 22[.]"']
+    for names, options in ((hot_names, opt_level), (cold_names, cold_opt_level)):
+        if names:
+            flags = shlex.join(shlex.split(common + ' ' + options))
+            lines.append(f'printf "%s\\n" {shlex.join(names)} | xargs -P {jobs} -I{{}} clang {flags} -c {{}} -o {{}}.obj')
     lines.append(f'lld-link /DLL /NOENTRY /CETCOMPAT /OPT:REF /OUT:chrix-aot.dll {" ".join(all_objs)}')
     inner_sh = work_dir / "compile_inner.sh"
     inner_sh.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
-    outer_sh = work_dir / "compile_outer.sh"
-    outer_sh.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        f"r={shlex.quote(rootfs)}\n"
-        'mkdir -p "$r/tmp/chrix-aot-build"\n'
-        f'mount --bind {shlex.quote(wsl_work)} "$r/tmp/chrix-aot-build"\n'
-        'exec chroot "$r" /usr/bin/env PATH=/usr/lib/llvm-22/bin:/usr/bin:/bin bash /tmp/chrix-aot-build/compile_inner.sh\n',
-        encoding="utf-8",
-        newline="\n",
-    )
-    subprocess.run(["wsl", "--", "sudo", "-n", "unshare", "--mount", "--propagation", "private", "bash", win_to_wsl(outer_sh)], check=True)
+    if llvm_prefix:
+        subprocess.run(['wsl', '--exec', 'bash', win_to_wsl(inner_sh)], check=True)
+    else:
+        outer_sh = work_dir / "compile_outer.sh"
+        outer_sh.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            f"r={shlex.quote(rootfs)}\n"
+            'mkdir -p "$r/tmp/chrix-aot-build"\n'
+            f'mount --bind {shlex.quote(wsl_work)} "$r/tmp/chrix-aot-build"\n'
+            'exec chroot "$r" /usr/bin/env PATH=/usr/lib/llvm-22/bin:/usr/bin:/bin bash /tmp/chrix-aot-build/compile_inner.sh\n',
+            encoding="utf-8", newline="\n",
+        )
+        subprocess.run(["wsl", "--", "sudo", "-n", "unshare", "--mount", "--propagation", "private", "bash", win_to_wsl(outer_sh)], check=True)
     built = work_dir / "chrix-aot.dll"
     if built.resolve() != out_dll.resolve():
         out_dll.parent.mkdir(parents=True, exist_ok=True)
@@ -3734,6 +3740,52 @@ def _is_always_hot_sym(name: str) -> bool:
 def _is_hot_libc_sym(name: str) -> bool:
     low = name.lower()
     return any(pat in low for pat in HOT_LIBC_SYMBOL_PATTERNS)
+
+
+def checked_proof(path: Optional[Path], release: bool):
+    """Keep ordinary developer builds usable without installing a solver."""
+    default = ROOT / '.work/formal/proof-result.json'
+    if path is None and not release and not default.exists():
+        return None
+    path = path or default
+    if not path.is_file():
+        raise FileNotFoundError(f'missing proof manifest {path}')
+    if __package__:
+        from .formal.run import verify
+    else:
+        from formal.run import verify
+    return verify(path)
+
+
+def proof_fields(proof):
+    if not proof:
+        return None
+    rule_ids = proof.get('ruleIds')
+    if not isinstance(rule_ids, list):
+        rule_ids = [proof.get('ruleId')] if proof.get('ruleId') else []
+    solver = proof.get('solver')
+    solver_version = solver.get('version') if isinstance(solver, dict) else proof.get('solverVersion')
+    return {
+        'ruleId': proof.get('ruleId', 'chrix.dynjit.v2'),
+        'ruleIds': [str(x) for x in rule_ids],
+        'scope': proof.get('scope', 'dynjit-rule-set'),
+        'manifestSha256': proof['manifestSha256'],
+        'rulesSha256': proof.get('rulesSha256'),
+        'solverVersion': solver_version,
+        'runtimeVerified': bool(proof.get('runtimeVerified', False)),
+    }
+
+
+def build_identity(modules, dynjit_only, proof, features=0):
+    identity = (json.dumps(modules, sort_keys=True) + ('|dynjit-v3' if dynjit_only else '') +
+                hashlib.sha256(RUNTIME_H.read_bytes() + DYNJIT_H.read_bytes() + JITCACHE_H.read_bytes()).hexdigest() +
+                f'|rules-v2:{features}')
+    if proof:
+        fields = proof_fields(proof)
+        identity += '|proof-v2:' + fields['manifestSha256']
+        if fields['rulesSha256']:
+            identity += '|rules-manifest:' + fields['rulesSha256']
+    return hashlib.sha256(identity.encode('utf-8')).hexdigest()[:16]
 
 
 def main() -> int:
@@ -3753,13 +3805,30 @@ def main() -> int:
     ap.add_argument("--cold-opt", default="-Os -fno-unroll-loops", help="Clang optimization flags for cold tier")
     ap.add_argument("--work", type=Path, required=True, help="Build scratch directory")
     ap.add_argument("--out", type=Path, required=True, help="Output chrix-aot.dll path")
-    ap.add_argument("--rootfs", default="", help="WSL LLVM-22 rootfs path (default: CHRIX_AOT_ROOTFS or auto-detected)")
+    toolchain = ap.add_mutually_exclusive_group()
+    toolchain.add_argument('--rootfs', default='', help='WSL LLVM-22 rootfs path (CHRIX_AOT_ROOTFS or auto-detected)')
+    toolchain.add_argument('--llvm-prefix', help='Unpacked Ubuntu LLVM 22 prefix in WSL (CHRIX_AOT_LLVM_PREFIX), no chroot')
+    ap.add_argument('--proof-manifest', type=Path, help='Replay formal/run.py result before code generation')
+    ap.add_argument('--incdec-jcc', action='store_true', help='Opt in to x64.incdec-reg.jcc.dead.v1 (requires proof)')
+    ap.add_argument('--alu-jcc', action='store_true', help='Opt in to x64.alu-reg.jcc.v1 (requires proof)')
+    ap.add_argument('--single-page', action='store_true', help='Opt in to x64.memory.single-page.v1 (requires proof)')
+    ap.add_argument('--rule-stats', action='store_true', help='Instrument executed rule hits and rejection reasons for differential tests')
+    ap.add_argument('--release', action='store_true', help='Require current arithmetic proofs (default .work/formal/proof-result.json)')
     args = ap.parse_args()
     if not args.dynjit_only and not args.elf:
         ap.error("at least one --elf is required unless --dynjit-only is specified")
     if args.dynjit_only:
         args.elf = []
-    rootfs = resolve_wsl_rootfs(args.rootfs)
+    try:
+        proof = checked_proof(args.proof_manifest, args.release or args.incdec_jcc)
+    except Exception as exc:
+        print(f'[aot] proof check failed: {exc}', file=sys.stderr)
+        return 1
+    print('[aot] arithmetic proof:', proof['manifestSha256'] if proof else 'unverified (development build)')
+    llvm_prefix = '' if args.rootfs else (args.llvm_prefix or os.environ.get('CHRIX_AOT_LLVM_PREFIX', ''))
+    if llvm_prefix and not llvm_prefix.startswith('/'):
+        ap.error('--llvm-prefix must be an absolute WSL path')
+    rootfs = '' if llvm_prefix else resolve_wsl_rootfs(args.rootfs)
 
     t0 = time.monotonic()
     hot_set: Optional[Set[str]] = None
@@ -3781,9 +3850,11 @@ def main() -> int:
         print(f"[aot] loaded {len(hot_set)} hot-page SHA-256 filters ({len(hot_tier_set)} in -O2 .text$h tier) from {args.hotpages}", flush=True)
 
     args.work.mkdir(parents=True, exist_ok=True)
-    (args.work / "aot_runtime.h").write_text(RUNTIME_H.read_text(encoding="utf-8"), encoding="utf-8")
-    (args.work / "aot_dynjit.h").write_text(DYNJIT_H.read_text(encoding="utf-8"), encoding="utf-8")
-    (args.work / "aot_jitcache.h").write_text(JITCACHE_H.read_text(encoding="utf-8"), encoding="utf-8")
+    for header in (RUNTIME_H, DYNJIT_H, JITCACHE_H):
+        source = header.read_bytes()
+        if proof and hashlib.sha256(source).hexdigest() != proof['sourceSha256']['tools/aot/' + header.name]:
+            raise RuntimeError(f'{header.name} changed after proof replay')
+        (args.work / header.name).write_bytes(source)
 
     all_pages: List[Tuple[bytes, int, int]] = []
     page_entries: List[List[Tuple[int, int, int, int, str]]] = []
@@ -3999,7 +4070,22 @@ def main() -> int:
         buckets[slot] = gidx + 1
 
     tbl = args.work / "aot_tables.c"
-    tlines: List[str] = ['#define CHRIX_AOT_DEFINE_RUNTIME', '#include "aot_runtime.h"', ""]
+    features = (int(args.incdec_jcc) | (int(args.rule_stats) << 1) |
+                (int(args.alu_jcc) << 2) | (int(args.single_page) << 3))
+    build_id = build_identity(mod_summaries, args.dynjit_only, proof, features)
+    tlines: List[str] = ['#define CHRIX_AOT_DEFINE_RUNTIME',
+                         f'#define CHRIX_INCDEC_JCC {int(args.incdec_jcc)}',
+                         f'#define CHRIX_RULE_STATS {int(args.rule_stats)}',
+                         f'#define CHRIX_ALU_JCC {int(args.alu_jcc)}',
+                         f'#define CHRIX_SINGLE_PAGE {int(args.single_page)}',
+                         f'#define CHRIX_RULE_BUILD_ID 0x{build_id}ULL']
+    if proof:
+        fields = proof_fields(proof)
+        digest = bytes.fromhex(fields['manifestSha256'])
+        major, minor, patch = map(int, fields['solverVersion'].split('.'))
+        tlines.append(f'#define CHRIX_RULE_SOLVER {(major << 16) | (minor << 8) | patch}u')
+        tlines.append('#define CHRIX_RULE_SHA256 {' + ','.join(map(str, digest)) + '}')
+    tlines.extend(['#include "aot_runtime.h"', ''])
     tlines.extend(all_decls)
     tlines.append("")
     tlines.append("const AotEntryDesc g_aot_entries[] = {")
@@ -4025,10 +4111,11 @@ def main() -> int:
     tlines.append("};")
     tlines.append(f"const uint32_t g_aot_page_hash_mask = {ht_mask}u;")
     tlines.append(f"const uint32_t g_aot_module_count = {len(args.elf)}u;")
-    build_id = hashlib.sha256(
-        (json.dumps(mod_summaries, sort_keys=True) + ("|dynjit-v3" if args.dynjit_only else "") +
-         hashlib.sha256(RUNTIME_H.read_bytes() + DYNJIT_H.read_bytes()).hexdigest()[:16]).encode("utf-8")
-    ).hexdigest()[:16]
+    if proof:
+        # The existing broker hashes DLL bytes. Keep the proof identity even
+        # under /OPT:REF without adding an exported entry point or runtime call.
+        tlines.append('#pragma comment(linker, "/include:g_aot_proof_sha256")')
+        tlines.append(f'const char g_aot_proof_sha256[] = "{proof["manifestSha256"]}";')
     tlines.append(f'const char g_aot_build_id[] = "{build_id}";')
     tbl.write_text("\n".join(tlines) + "\n", encoding="utf-8")
     hot_c_files.append(tbl)
@@ -4036,12 +4123,22 @@ def main() -> int:
     total_funcs = len(hot_func_codes) + len(cold_func_codes)
     t_gen = time.monotonic() - t0
     print(f"[aot] lifted {total_funcs} functions ({len(hot_func_codes)} hot/-O2 .text$h, {len(cold_func_codes)} cold/-Os .text$z) across {n_pages} pages ({len(flat_entries)} entries) in {t_gen:.2f}s; compiling {len(hot_c_files)}+{len(cold_c_files)} shards...", flush=True)
-    compile_dll_wsl(args.work, hot_c_files, cold_c_files, args.out, args.jobs, rootfs, args.opt, args.cold_opt)
+    compile_dll_wsl(args.work, hot_c_files, cold_c_files, args.out, args.jobs, rootfs, args.opt, args.cold_opt, llvm_prefix)
     t_total = time.monotonic() - t0
-    dll_sha = hashlib.sha256(args.out.read_bytes()).hexdigest()
+    dll_bytes = args.out.read_bytes()
+    if proof and proof['manifestSha256'].encode('ascii') not in dll_bytes:
+        raise RuntimeError('missing arithmetic proof identity in linked DLL')
+    dll_sha = hashlib.sha256(dll_bytes).hexdigest()
+    fields = proof_fields(proof)
     manifest = {
+        'arithmeticProof': fields,
         "abiVersion": 1,
-        "compilerVersion": 7,
+        "compilerVersion": 9,
+        'ruleAbi': 1,
+        'incdecJcc': args.incdec_jcc,
+        'aluJcc': args.alu_jcc,
+        'singlePage': args.single_page,
+        'ruleStats': args.rule_stats,
         "mode": "dynjit-only" if args.dynjit_only else "hybrid-aot-dynjit",
         "buildId": build_id,
         "dll": args.out.name,

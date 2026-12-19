@@ -35,6 +35,7 @@ static SRWLOCK console_lock=SRWLOCK_INIT;
 static HANDLE g_ram_section=NULL;
 static int g_large_pages_active=0;
 static size_t g_large_page_bytes=0;
+static void chrix_jc_dump(void); /* jitcache telemetry dump (defined with the AOT attach path) */
 
 __declspec(dllexport) int g3_set_net_wake(void *ev_handle){
     if(!ev_handle||ev_handle==INVALID_HANDLE_VALUE)return 0;
@@ -506,7 +507,7 @@ __declspec(dllexport) int g3_io_resume(uint32_t tag,uint32_t result,uint32_t irq
     io_answer=((uint64_t)irqs<<32)|result;void *f=io_fiber;io_fiber=NULL;SwitchToFiber(f);
     if(GetCurrentThreadId()!=tid||GetCurrentFiber()!=caller)return 255;
     if(parked)return 256;if(io_fiber)return 257;completed=1;
-    if(vcpu_tls.cpu_id==0){fprintf(stderr,"[chrix] returned to original stack; reason=%d switches=%llu\n",reason,switches);fflush(stderr);chrix_ws_dump();}
+    if(vcpu_tls.cpu_id==0){fprintf(stderr,"[chrix] returned to original stack; reason=%d switches=%llu\n",reason,switches);fflush(stderr);chrix_ws_dump();chrix_jc_dump();}
     return ConvertFiberToThread()?reason:255;
 }
 
@@ -558,39 +559,94 @@ typedef int (*pfn_run_t)(void *);
 typedef void (*pfn_mark_t)(uint32_t, uint32_t);
 typedef void (*pfn_inv_t)(uint32_t);
 typedef int (*pfn_enable_dj_t)(void *, void *, void *, uint32_t);
+typedef int (*pfn_enable_dj_ex_t)(void *, void *, void *, uint32_t, void *);
 typedef void (*pfn_dj_stats_t)(uint32_t, uint64_t *, uint64_t *, uint64_t *, uint64_t *);
 typedef void (*pfn_prof_t)(uint64_t *);
 typedef void (*pfn_bind_tlb_t)(uint32_t, const volatile uint64_t *);
-typedef void (*pfn_set_jc_t)(const void *, uint32_t, void *, uint32_t);
+typedef unsigned (*pfn_set_jc_v2_t)(const void *, uint32_t, void *, uint32_t, uint64_t);
+typedef unsigned (*pfn_jc_stats_t)(uint64_t *, uint32_t);
 typedef int (*pfn_range_code_t)(void *, uint64_t, uint64_t, int);
 static volatile LONG64 g_dma_write_epoch = 0;
 __declspec(dllexport) void g3_note_dma_write(void) { InterlockedIncrement64(&g_dma_write_epoch); }
 static LONG g_jc_attached = 0;
-static uint64_t chrix_parse_u64_adv(const wchar_t **pp) {
-    const wchar_t *p = *pp;
-    uint64_t v = 0;
-    while (*p >= L'0' && *p <= L'9') { v = v * 10ULL + (uint64_t)(*p - L'0'); p++; }
-    if (*p == L',') p++;
-    *pp = p;
-    return v;
+/* Jitcache worker-side telemetry: status index order must match enum JitCacheStatus
+ * in tools/aot/aot_jitcache.h (OK,SIZE,VERSION,BUILD,IDENTITY,LAYOUT,KEY_MISS,RECORD,MATERIALIZE,HIT). */
+#define CHRIX_JC_STATUS_COUNT 10u
+#define CHRIX_JC_STATUS_SIZE 1u    /* JitCacheStatus: JITC_SIZE */
+#define CHRIX_JC_STATUS_LAYOUT 5u  /* JitCacheStatus: JITC_LAYOUT */
+static pfn_jc_stats_t g_jc_stats_fn = NULL;
+static unsigned g_jc_attach_status = 0; /* 0 = attached/absent; else JitCacheStatus discard reason */
+static uint64_t g_jc_tag = 0;
+static uint32_t g_jc_ro_bytes = 0;
+static int g_jc_miss_attached = 0;
+/* CHRIX_JIT_CACHE is exactly five decimal fields produced by the Broker:
+ * ro_handle,ro_bytes,miss_handle,miss_bytes,build_tag. Any other shape is rejected
+ * as a layout error instead of being partially consumed. */
+static int chrix_parse_jc_fields(const wchar_t *s, DWORD n, uint64_t out[5]) {
+    DWORD i = 0;
+    for (unsigned f = 0; f < 5u; f++) {
+        if (i >= n) return 0;
+        uint64_t v = 0;
+        unsigned digits = 0;
+        while (i < n && s[i] >= L'0' && s[i] <= L'9') {
+            uint64_t d = (uint64_t)(s[i] - L'0');
+            if (digits >= 20u || v > (0xFFFFFFFFFFFFFFFFULL - d) / 10ULL) return 0;
+            v = v * 10ULL + d;
+            digits++;
+            i++;
+        }
+        if (digits == 0u) return 0;
+        out[f] = v;
+        if (f < 4u) {
+            if (i >= n || s[i] != L',') return 0;
+            i++;
+        }
+    }
+    return i == n;
 }
 static void chrix_attach_jitcache_once(HMODULE mod) {
     if (InterlockedCompareExchange(&g_jc_attached, 1, 0) != 0) return;
-    pfn_set_jc_t set_jc = (pfn_set_jc_t)(void *)GetProcAddress(mod, "chrix_aot_set_jitcache");
+    g_jc_stats_fn = (pfn_jc_stats_t)(void *)GetProcAddress(mod, "chrix_aot_jitcache_stats");
+    pfn_set_jc_v2_t set_jc = (pfn_set_jc_v2_t)(void *)GetProcAddress(mod, "chrix_aot_set_jitcache_v2");
     if (!set_jc) return;
     wchar_t buf[256];
     DWORD n = GetEnvironmentVariableW(L"CHRIX_JIT_CACHE", buf, 256);
-    if (n == 0 || n >= 256) return;
-    const wchar_t *p = buf;
-    uint64_t roH = chrix_parse_u64_adv(&p);
-    uint32_t roSz = (uint32_t)chrix_parse_u64_adv(&p);
-    uint64_t missH = chrix_parse_u64_adv(&p);
-    uint32_t missSz = (uint32_t)chrix_parse_u64_adv(&p);
+    if (n == 0) return;
+    uint64_t f[5];
+    if (n >= 256 || !chrix_parse_jc_fields(buf, n, f)) { g_jc_attach_status = CHRIX_JC_STATUS_LAYOUT; return; }
+    const uint64_t roCap = 192ULL * 1024ULL * 1024ULL;   /* CHRIX_JITCACHE_MAX_BYTES */
+    const uint64_t missCap = 64ULL * 1024ULL * 1024ULL;  /* CHRIX_JITMISS_SEC_BYTES upper bound */
+    if (f[4] && f[0] && (f[1] < 80u || f[1] > roCap)) { g_jc_attach_status = CHRIX_JC_STATUS_SIZE; return; }
     const void *roView = NULL;
     void *missView = NULL;
-    if (roH && roSz >= 32u) roView = MapViewOfFile((HANDLE)(uintptr_t)roH, FILE_MAP_READ, 0, 0, roSz);
-    if (missH && missSz >= 65536u) missView = MapViewOfFile((HANDLE)(uintptr_t)missH, FILE_MAP_WRITE, 0, 0, missSz);
-    if (roView || missView) set_jc(roView, roView ? roSz : 0u, missView, missView ? missSz : 0u);
+    if (f[4] && f[0] && f[1] >= 80u) roView = MapViewOfFile((HANDLE)(uintptr_t)f[0], FILE_MAP_READ, 0, 0, (SIZE_T)f[1]);
+    if (f[2] && f[3] >= 65536u && f[3] <= missCap) missView = MapViewOfFile((HANDLE)(uintptr_t)f[2], FILE_MAP_WRITE, 0, 0, (SIZE_T)f[3]);
+    if (roView || missView) {
+        unsigned status = set_jc(roView, roView ? (uint32_t)f[1] : 0u, missView, missView ? (uint32_t)f[3] : 0u, f[4]);
+        g_jc_attach_status = status;
+        g_jc_tag = (status || !roView) ? 0u : f[4];
+        g_jc_ro_bytes = (status || !roView) ? 0u : (uint32_t)f[1];
+        g_jc_miss_attached = missView ? 1 : 0;
+        if (roView && status) UnmapViewOfFile(roView);
+    }
+}
+/* Existing [waits]/[chrix] stderr telemetry channel: dump worker-side jitcache hit/miss/discard
+ * counters when chrix.x64-stats=1, or a single attach-reject line whenever a blob was refused. */
+static void chrix_jc_dump(void) {
+    if (!g_ws_on && !g_jc_attach_status) return;
+    uint64_t st[CHRIX_JC_STATUS_COUNT];
+    for (unsigned i = 0; i < CHRIX_JC_STATUS_COUNT; i++) st[i] = 0;
+    unsigned got = 0;
+    if (g_jc_stats_fn) {
+        unsigned rc = g_jc_stats_fn(st, CHRIX_JC_STATUS_COUNT);
+        if (rc == CHRIX_JC_STATUS_COUNT) got = 1;
+    }
+    fprintf(stderr, "[jitcache] cpus=%u attach=%u tag=%016llx ro=%u miss=%d stats=%u ok=%llu size=%llu version=%llu build=%llu identity=%llu layout=%llu key_miss=%llu record=%llu materialize=%llu hit=%llu\n",
+        smp_cpus, g_jc_attach_status, (unsigned long long)g_jc_tag, g_jc_ro_bytes, g_jc_miss_attached, got,
+        (unsigned long long)st[0], (unsigned long long)st[1], (unsigned long long)st[2], (unsigned long long)st[3],
+        (unsigned long long)st[4], (unsigned long long)st[5], (unsigned long long)st[6], (unsigned long long)st[7],
+        (unsigned long long)st[8], (unsigned long long)st[9]);
+    fflush(stderr);
 }
 
 typedef struct {
@@ -599,6 +655,7 @@ typedef struct {
     pfn_mark_t mark;
     pfn_inv_t inv;
     pfn_dj_stats_t dj_stats;
+    pfn_jc_stats_t jc_stats;
     pfn_prof_t prof;
     pfn_bind_tlb_t bind_tlb;
     pfn_bind_tlb_t bind_mm_gen;
@@ -631,6 +688,7 @@ static g3_aot_ctx *load_aot_ctx(const wchar_t *path, uint32_t noDynJit) {
     ctx->prof = (pfn_prof_t)(void *)GetProcAddress(mod, "chrix_aot_prof");
     ctx->bind_tlb = (pfn_bind_tlb_t)(void *)GetProcAddress(mod, "chrix_aot_bind_tlb_log");
     ctx->bind_mm_gen = (pfn_bind_tlb_t)(void *)GetProcAddress(mod, "chrix_aot_bind_mm_gen");
+    ctx->jc_stats = (pfn_jc_stats_t)(void *)GetProcAddress(mod, "chrix_aot_jitcache_stats");
     ctx->range_has_code = (pfn_range_code_t)(void *)GetProcAddress(mod, "chrix_aot_range_touches_code");
     if (!noDynJit) {
         pfn_enable_dj_t en = (pfn_enable_dj_t)(void *)GetProcAddress(mod, "chrix_aot_enable_dynjit");
@@ -639,7 +697,9 @@ static g3_aot_ctx *load_aot_ctx(const wchar_t *path, uint32_t noDynJit) {
             void *va = (void *)GetProcAddress(k32, "VirtualAlloc");
             void *vp = (void *)GetProcAddress(k32, "VirtualProtect");
             void *vf = (void *)GetProcAddress(k32, "VirtualFree");
-            if (va && vp && vf && en(va, vp, vf, 448u) != 0) {
+            pfn_enable_dj_ex_t ex = (pfn_enable_dj_ex_t)(void *)GetProcAddress(mod, "chrix_aot_enable_dynjit_ex");
+            void *flush = (void *)GetProcAddress(k32, "FlushInstructionCache");
+            if (va && vp && vf && (ex ? ex(va, vp, vf, 448u, flush) : en(va, vp, vf, 448u)) != 0) {
                 ctx->has_dynjit = 1;
                 ctx->dj_stats = (pfn_dj_stats_t)(void *)GetProcAddress(mod, "chrix_aot_dynjit_stats");
                 chrix_attach_jitcache_once(mod);
@@ -1055,6 +1115,7 @@ __declspec(dllexport) int g3_aot_run_loop(void *ctx, void *state, uint64_t initC
                     fprintf(stderr, "[chrix] returned to original stack; reason=%d switches=%llu\n", reason, switches);
                     fflush(stderr);
                     chrix_ws_dump();
+                    chrix_jc_dump();
                 }
                 krc = (uint64_t)(ConvertFiberToThread() ? reason : 255);
             }
@@ -1166,6 +1227,13 @@ __declspec(dllexport) void g3_aot_inv(void *ctx, uint32_t frame) { ((g3_aot_ctx 
 __declspec(dllexport) void g3_aot_dynjit_stats(void *ctx, uint32_t vcpu, uint64_t *c, uint64_t *s, uint64_t *b, uint64_t *f) {
     g3_aot_ctx *p = (g3_aot_ctx *)ctx;
     if (p && p->dj_stats) p->dj_stats(vcpu, c, s, b, f); else { *c=*s=*b=*f=0; }
+}
+__declspec(dllexport) unsigned g3_aot_jitcache_stats(void *ctx, uint64_t *out, uint32_t count) {
+    g3_aot_ctx *p = (g3_aot_ctx *)ctx;
+    pfn_jc_stats_t fn = (p && p->jc_stats) ? p->jc_stats : g_jc_stats_fn;
+    if (!fn) return 0;
+    if (!out || count < CHRIX_JC_STATUS_COUNT) return CHRIX_JC_STATUS_COUNT;
+    return fn(out, count);
 }
 __declspec(dllexport) void g3_aot_prof(void *ctx, uint64_t *out12) {
     g3_aot_ctx *p = (g3_aot_ctx *)ctx;

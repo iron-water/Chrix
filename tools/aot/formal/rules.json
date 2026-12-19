@@ -1,0 +1,174 @@
+{
+  "schema": 2,
+  "ruleId": "chrix.dynjit.v2",
+  "solver": {"name": "z3", "version": "5.5.0", "timeoutMs": 5000, "randomSeed": 0},
+  "seed": {
+    "id": "inc64.seed.v1",
+    "file": "model/inc64_seed.smt2",
+    "sha256": "2fb0fec29b1a624726d7b039085f6cbc50a9d37cb82dda1f034f1f647723a85c"
+  },
+  "rules": [
+    {
+      "id": "x64.incdec-reg.jcc.dead.v1",
+      "guestIsa": "x86-64",
+      "hostIsa": "x86-64",
+      "operations": ["inc", "dec"],
+      "widths": [1, 2, 4, 8],
+      "allowedCc": ["O", "NO", "E", "NE", "S", "NS", "P", "NP", "L", "GE", "LE", "G"],
+      "forbiddenCc": ["B", "AE", "BE", "A"],
+      "mayFault": false,
+      "mayObserveMemory": false,
+      "conditions": ["register", "low-byte-or-wider", "flags-dead-on-both-edges", "same-page", "no-restart", "both-forward-successors-kill-flags-immediately", "remaining-budget>=3"],
+      "guestPattern": "INC/DEC low GPR followed immediately by a non-CF Jcc",
+      "hostEmission": "INC/DEC, optional MOV, LEA R12, Jcc",
+      "inputState": ["GPR64", "RFLAGS", "RIP", "remaining-budget"],
+      "outputState": ["GPR64", "taken-or-fallthrough RIP", "budget-2"],
+      "preservedGuestState": ["CF", "other GPRs", "non-arithmetic RFLAGS", "XMM", "YMM", "memory"],
+      "clobberedHostRegisters": ["RDX", "R12", "pinned destination", "host arithmetic flags"],
+      "proofFile": "model/incdec.py",
+      "proofSha256": "a86b6c34beb9e28d4e004d010bcea9536d649ef8f09940db3c0ee0dd6ca8f119",
+      "cases": 42,
+      "proofs": 9,
+      "casesSha256": "1d45b7a6746e789f9241df73128abeace3b28b7c0bb2dad4b6bfde89d8b8deba",
+      "sourceGuards": {
+        "tools/aot/aot_dynjit.h": [
+          "x64.incdec-reg.jcc.dead.v1",
+          "if (!CHRIX_INCDEC_JCC || !jitc_identity_valid(&g_rule_id)) return ID_DISABLED;",
+          "if (p->op != DOP_INCDEC_R || (p->flags & (DF_MEM | DF_LOCK))) return ID_MEMORY;",
+          "if (p->flags & DF_DHI8) return ID_HIGH8;",
+          "if (j->sub >= 16u || (j->sub >> 1) == 1u || (j->sub >> 1) == 3u) return ID_CARRY;",
+          "if (((p->pad | j->pad) & 0x80u) || p->end != j->off || j->end >= 4096u || (int64_t)j->end + j->imm < 0 || (int64_t)j->end + j->imm >= 4096) return ID_PAGE;",
+          "if (live) return ID_LIVE;",
+          "if (!taken || !fall || !dyn_incdec_kill(taken) || !dyn_incdec_kill(fall)) return ID_RESTART;",
+          "em_alu_ri(&eb, 1, 7, HR_REM, (int32_t)idx + 2);",
+          ".kind = 23, .steps_pre = idx, .steps_post = (uint16_t)(s + idx), .jcc_off = em_jcc_rel32(&eb, 14)",
+          "em_incdec_poll(&eb, dv, &insns[cf->steps_post], cf->steps_pre);"
+        ]
+      }
+    },
+    {
+      "id": "x64.alu-reg.jcc.v1",
+      "guestIsa": "x86-64",
+      "hostIsa": "x86-64",
+      "operations": ["cmp", "test", "add", "sub", "and", "or", "xor"],
+      "widths": [1, 2, 4, 8],
+      "allowedCc": ["O", "NO", "B", "AE", "E", "NE", "BE", "A", "S", "NS", "P", "NP", "L", "GE", "LE", "G"],
+      "forbiddenCc": [],
+      "mayFault": false,
+      "mayObserveMemory": false,
+      "conditions": ["register-form", "no-memory-operand", "no-high8", "same-page", "flags-dead-on-both-edges", "flags-live-materialised-on-taken-and-fallthrough-edges", "logic-group-af-undefined", "destination-write-width-preserved"],
+      "guestPattern": "register CMP/TEST/ADD/SUB/AND/OR/XOR followed immediately by a Jcc",
+      "hostEmission": "host ALU/TEST flags, LAHF+SETO (0xd5) or LAHF (0xc4) materialisation, Jcc on host hardware flags",
+      "inputState": ["GPR64", "RFLAGS", "RIP", "4-bit condition selector"],
+      "outputState": ["GPR64 destination", "guest RFLAGS", "taken-or-fallthrough RIP"],
+      "preservedGuestState": ["other GPRs", "RFLAGS bits outside 0x8d5", "XMM", "YMM", "memory"],
+      "clobberedHostRegisters": ["RAX", "RCX", "R12", "pinned destination", "host arithmetic flags"],
+      "proofFile": "model/alu_jcc.py",
+      "proofSha256": "44c661c95e7fdac83560eb4501290f573e3968cbd83f25668072b3d6872cf2b0",
+      "cases": 456,
+      "proofs": 176,
+      "casesSha256": "9572cb30f654b171674f3303bec85deadb7f889a697c2e7256a5a7cde8e03262",
+      "sourceGuards": {
+        "tools/aot/aot_dynjit.h": [
+          "#ifndef CHRIX_ALU_JCC #define CHRIX_ALU_JCC 0 #endif",
+          "#if (CHRIX_INCDEC_JCC || CHRIX_ALU_JCC || CHRIX_SINGLE_PAGE) && (!defined(CHRIX_RULE_SHA256) || !CHRIX_RULE_SOLVER || !CHRIX_RULE_BUILD_ID) #error Enabled rules require a replayed proof and a build identity #endif",
+          "CHRIX_ALU_JCC * JIT_RULE_ALU_JCC | CHRIX_SINGLE_PAGE * JIT_RULE_SINGLE_PAGE",
+          "em_alu_ri(e, 0, 4, HR_RCX, 0xD5);",
+          "em_alu_ri(e, 0, 4, HR_RCX, 0xC4);",
+          "em_shift_ri(e, 0, 4, HR_RAX, 11);",
+          "em_update_rflags(e, 0x8D5u, HR_RCX);",
+          "if (live && len >= 2u && insns[s + len - 1u].op == DOP_JCC && !(insns[s + len - 1u].pad & 0x80u)) {",
+          "if (!live && len >= 2u && insns[s + len - 1u].op == DOP_JCC &&",
+          "jcc_mat[bi] = (uint8_t)((l0 ? 1u : 0u) | (l1 ? 2u : 0u) | (kind << 2));",
+          "if (prev->sub == 0u || prev->sub == 5u) kind = 1u;",
+          "else if (prev->sub == 1u || prev->sub == 4u || prev->sub == 6u) kind = 2u;",
+          "else if (prev->op >= DOP_TEST_RR && prev->op <= DOP_TEST_MI) kind = 2u;"
+        ]
+      }
+    },
+    {
+      "id": "x64.memory.single-page.v1",
+      "guestIsa": "x86-64",
+      "hostIsa": "x86-64",
+      "operations": ["read", "write"],
+      "widths": [1, 2, 4, 8, 16],
+      "mayFault": true,
+      "mayObserveMemory": true,
+      "conditions": ["aligned-offset", "single-page-span", "checked-page-permission", "read-only-zero-page", "frame-generation-identity", "dma-write-epoch-on-code-touch", "smc-invalidates-code-frame", "fault-resume-at-current-pc", "cross-page-probe-atomic"],
+      "guestPattern": "aligned 1/2/4/8/16-byte guest load or store staying inside one guest page",
+      "hostEmission": "single-page fast path load/store, PTE permission walk, SMC invalidation, fault resume",
+      "inputState": ["GPR64", "guest virtual address", "PTE", "frame generation", "DMA/SMC epochs", "RIP"],
+      "outputState": ["loaded value or stored bytes", "frame generation and SMC epoch", "next RIP or fault RIP"],
+      "preservedGuestState": ["guest RFLAGS", "other GPRs", "memory outside the access span"],
+      "proofFile": "model/single_page.py",
+      "proofSha256": "1c189b4827d0ade9540be45755e2151eb707b646c95fbcb59e4fc6eed3e97e0b",
+      "cases": 70,
+      "proofs": 31,
+      "casesSha256": "40b7d3cf00976f29acdecdaaa5d6ea3890807393d28fe77632ad635c42746d03",
+      "sourceGuards": {
+        "tools/aot/aot_dynjit.h": [
+          "#ifndef CHRIX_SINGLE_PAGE #define CHRIX_SINGLE_PAGE 0 #endif",
+          "CHRIX_ALU_JCC * JIT_RULE_ALU_JCC | CHRIX_SINGLE_PAGE * JIT_RULE_SINGLE_PAGE",
+          "int page = CHRIX_SINGLE_PAGE && di->op == DOP_LOAD && !(di->pad & 0x80u) && jitc_identity_valid(&g_rule_id);",
+          "int page = CHRIX_SINGLE_PAGE && (di->op == DOP_STORE || di->op == DOP_STORE_IMM) && !post_flags && !(di->pad & 0x80u) && jitc_identity_valid(&g_rule_id);",
+          "#define DYN_PAGE_NOACCESS 0x01u",
+          "#define DYN_PAGE_READWRITE 0x04u",
+          "#define DYN_PAGE_EXECUTE_READ 0x20u",
+          "if (r && prot == DYN_PAGE_EXECUTE_READ && g_dyn_flush_icache)",
+          "r = g_dyn_flush_icache((void *)(intptr_t)-1, addr, sz);",
+          "if (!dyn_vprotect(ds->base + p0, p1 - p0, DYN_PAGE_EXECUTE_READ, &oldp)) return 0;"
+        ],
+        "native/g2/managed/Memory.cs": [
+          "ulong need=access switch{Access.Read=>0x52UL,Access.Write=>0xd4UL,_=>0x58UL};",
+          "if(shift!=12||(e&need)!=need||(e&6)==4||(!Ram.Page(p)&&!(p==Ram.Zero&&access!=Access.Write)))break;",
+          "if((int)(va&4095)+n<=4096){",
+          "if((va&4095)<=4094){",
+          "if((va&4095)<=4092){",
+          "if((va&4095)<=4088){",
+          "if((va&4095)<=4080){",
+          "if(touchedCode||IsSmp){Interlocked.Increment(ref DmaWriteEpoch);if(Origin!=IntPtr.Zero)g3_note_dma_write();}",
+          "Interlocked.Increment(ref SharedFrameGen[pg]);",
+          "Interlocked.Increment(ref GlobalSmcEpoch);",
+          "if(RamOrigin!=IntPtr.Zero&&(Volatile.Read(ref isCodeFrame[pg>>6])&(1L<<(int)(pg&63)))==0){WriteTag[idx]=key;WriteFrame[idx]=f;}",
+          "if(!TryTranslateWrite(va,out uint p1)||!TryTranslateWrite((va|4095UL)+1,out uint p2))return 2;",
+          "return Modified(p)?1:0;"
+        ]
+      }
+    },
+    {
+      "id": "runtime.lifecycle.v1",
+      "domain": "runtime",
+      "protocols": ["wx-publication", "workspace-lease", "branch-lifecycle"],
+      "mayFault": false,
+      "mayObserveMemory": false,
+      "conditions": ["rw-before-rx", "icache-flush-before-publish", "published-rx-rejects-writes", "unpublished-code-not-enterable", "authorised-transitions-only", "promoted-only-from-verified", "revoked-caps-disabled", "released-handles-dead", "rollback-needs-verified-digest"],
+      "guestPattern": "host W^X code publication and workspace/branch resource state machines",
+      "hostEmission": "none: finite-state protocol model, no machine code is claimed",
+      "inputState": ["W^X page state", "workspace state", "branch state", "authorisation", "lease epoch", "digests", "grants"],
+      "outputState": ["next state", "lease epoch", "disk digest", "network and secret grants"],
+      "preservedGuestState": ["guest registers and memory are outside this model"],
+      "proofFile": "model/lifecycle.py",
+      "proofSha256": "a4cc44fbfb77a1a41eb30219120612a4252e538d998ddcc133fea6f6843574d0",
+      "cases": 55,
+      "proofs": 34,
+      "casesSha256": "c76b3ce5008bb6b57ce5a83bfbebd16fe332d6359e6d41040c04c91277090243",
+      "sourceGuards": {
+        "tools/aot/aot_dynjit.h": [
+          "#define DYN_PAGE_NOACCESS 0x01u",
+          "#define DYN_PAGE_READWRITE 0x04u",
+          "#define DYN_PAGE_EXECUTE_READ 0x20u",
+          "if (r && prot == DYN_PAGE_EXECUTE_READ && g_dyn_flush_icache)",
+          "r = g_dyn_flush_icache((void *)(intptr_t)-1, addr, sz);",
+          "if (!dyn_vprotect(ds->base + p0, p1 - p0, DYN_PAGE_EXECUTE_READ, &oldp)) return 0;"
+        ],
+        "product/Branching.cs": [
+          "throw new InvalidDataException(\"snapshot disk digest mismatch\");",
+          "throw new InvalidDataException(\"staged rollback disk digest mismatch\");"
+        ],
+        "product/Workspace.cs": [
+          "internal static FileStream AcquireLease(string name)=>Lock(name);"
+        ]
+      }
+    }
+  ]
+}

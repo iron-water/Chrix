@@ -26,10 +26,26 @@ try{
         & cl.exe /nologo /W4 /WX /O2 /Zi /MT /EHsc /std:c++20 /guard:cf /LD $cfSrc cldapi.lib /link /DEBUG:FULL /INCREMENTAL:NO /CETCOMPAT /OUT:cfbridge.dll
         if($LASTEXITCODE){throw 'cloud files bridge build failed'}
     }
-    $pkgCache="$env:USERPROFILE\.nuget\packages"
-    if(Test-Path -LiteralPath "$pkgCache\microsoft.netcore.app.crossgen2.win-x64"){
+    $pkgCache = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { "$env:USERPROFILE\.nuget\packages" }
+    # A different SDK patch can leave a Crossgen2 directory but none of the
+    # exact runtime packs needed for an offline ReadyToRun publish.
+    $worker = Join-Path $PSScriptRoot 'managed/Chrix.Worker.csproj'
+    $items = & dotnet msbuild $worker -nologo '-getProperty:TargetFramework' '-getItem:KnownCrossgen2Pack,KnownFrameworkReference'
+    if ($LASTEXITCODE) { throw 'Cannot resolve Worker framework packs' }
+    $sdk = ($items -join "`n") | ConvertFrom-Json
+    $tfm = $sdk.Properties.TargetFramework
+    $crossgen = $sdk.Items.KnownCrossgen2Pack | Where-Object TargetFramework -eq $tfm | Select-Object -First 1
+    $packs = @("microsoft.netcore.app.crossgen2.win-x64/$($crossgen.Crossgen2PackVersion)")
+    foreach ($fw in $sdk.Items.KnownFrameworkReference) {
+        if ($fw.TargetFramework -eq $tfm -and $fw.Identity -in @('Microsoft.NETCore.App','Microsoft.WindowsDesktop.App','Microsoft.AspNetCore.App')) {
+            $packs += "$($fw.Identity.ToLowerInvariant()).runtime.win-x64/$($fw.DefaultRuntimeFrameworkVersion)"
+        }
+    }
+    $missing = @($packs | Where-Object { -not (Test-Path -LiteralPath (Join-Path $pkgCache "$_/.nupkg.metadata")) })
+    if ($crossgen -and $missing.Count -eq 0) {
         & dotnet publish "$PSScriptRoot/managed/Chrix.Worker.csproj" -c Release -r win-x64 --no-self-contained -p:PublishReadyToRun=true -p:NuGetAudit=false --source $pkgCache --artifacts-path "$root/.work/product/obj/worker" -o $out --nologo
     }else{
+        Write-Host "Worker Release build without ReadyToRun. Missing offline packs $($missing -join ', ')"
         & dotnet build "$PSScriptRoot/managed/Chrix.Worker.csproj" -c Release --artifacts-path "$root/.work/product/obj/worker" -o $out --nologo
     }
     if($LASTEXITCODE){throw 'managed device build failed'}

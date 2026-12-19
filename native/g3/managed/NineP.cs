@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Text;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
@@ -25,7 +26,11 @@ internal sealed class NinePDevice(Func<byte[],byte[]> serve):Virtio(9,1,1)
 // or host-side special files). Uses KTM transactions on NTFS and FileRenameInformationEx on ReFS.
 internal sealed class NinePShare:IDisposable
 {
-    sealed class Fid(string name,DirectoryId bound){internal string Name=name;internal DirectoryId Bound=bound;internal bool Stale;internal SafeFileHandle? File;internal FileAccess Access;internal string? FileVolRelPath;}
+    sealed class Fid(string name,DirectoryId bound){internal string Name=name;internal DirectoryId Bound=bound;internal bool Stale;internal SafeFileHandle? File;internal FileAccess Access;internal string? FileVolRelPath;internal byte[]? FileVolRelPathRaw;}
+    // Optional lightweight per-op telemetry (opt-in via CHRIX_9P_STATS=1 or the test constructor).
+    // Order is fixed: open, stat, read, write, rename, fsync. bytes = I/O data moved for read/write,
+    // request payload length (frame minus the 7-byte 9P header) for metadata ops.
+    internal sealed class NinePStats{internal static readonly string[] Names=["open","stat","read","write","rename","fsync"];internal readonly long[] Count=new long[6],Bytes=new long[6],Ticks=new long[6];}
     sealed class PinEntry(SafeFileHandle handle,FileInfoWin info,bool isSymlink,string? symTarget){internal readonly SafeFileHandle Handle=handle;internal readonly FileInfoWin Info=info;internal readonly bool IsSymlink=isSymlink;internal readonly string? SymTarget=symTarget;internal bool IsDir=>!IsSymlink&&(Info.Attr&16u)!=0;internal string? CachedKey;}
     readonly Dictionary<uint,Fid> fids=[];readonly Dictionary<string,ulong> ids=new(StringComparer.Ordinal),pendingIds=new(StringComparer.Ordinal);
     ulong nextQid=1; // removing a path after rename must never recycle a still-observable QID
@@ -34,7 +39,8 @@ internal sealed class NinePShare:IDisposable
     // (~500 KB with 128-entry queues) and the RPC frame limit is 2 MiB, so a 1 MiB cap leaves headroom
     // for Twrite/Rread headers on both sides. Kernels >= 5.15 ask for 128 KiB unless mounted with msize=.
     internal const uint MaxMsize=1024*1024;
-    readonly object gate=new();readonly SafeFileHandle? rootAnchor;readonly DirectoryId grantedId;readonly string rootVolRelPath="";readonly int bindError;readonly bool supportsTransactions;bool disposed;
+    readonly object gate=new();readonly SafeFileHandle? rootAnchor;readonly DirectoryId grantedId;readonly string rootVolRelPath="";readonly byte[] rootVolRelPathRaw=[];readonly int bindError;readonly bool supportsTransactions;bool disposed;
+    readonly NinePStats? stats;internal long IdentityQueries;
     readonly Dictionary<string,PinEntry> pins=new(StringComparer.Ordinal);
     readonly List<SafeFileHandle> extraHandles=[];
     byte[] queryBuf=new byte[2048],nameBuf=new byte[1024];byte[]? dirEnumBuf;
@@ -148,7 +154,9 @@ internal sealed class NinePShare:IDisposable
         foreach(var e in pins.Values)e.Handle.Dispose();pins.Clear();
         foreach(var h in extraHandles)h.Dispose();extraHandles.Clear();
     }
-    internal NinePShare(string directory,bool writable){
+    internal NinePShare(string directory,bool writable):this(directory,writable,Environment.GetEnvironmentVariable("CHRIX_9P_STATS")=="1"){}
+    internal NinePShare(string directory,bool writable,bool collectStats){
+        stats=collectStats?new NinePStats():null;
         root=Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));this.writable=writable;
         try{
             PinParents();
@@ -156,7 +164,7 @@ internal sealed class NinePShare:IDisposable
             // between requests. Never adopt a later occupant, not even on the first attach or Tversion.
             rootAnchor=OpenChecked(root,true,FileShare.ReadWrite|FileShare.Delete);
             grantedId=Identity(rootAnchor);
-            rootVolRelPath=QidKey(rootAnchor);
+            string key=QidKey(rootAnchor,out var keyRaw);rootVolRelPath=key;rootVolRelPathRaw=keyRaw;
             const uint fileSupportsTransactions=0x00200000u;
             supportsTransactions=GetVolumeInformationByHandleW(rootAnchor,0,0,out _,out _,out uint fsFlags,0,0)&&(fsFlags&fileSupportsTransactions)!=0;
         }catch(P9Exception ex){rootAnchor?.Dispose();rootAnchor=null;bindError=ex.Err;} // An unbindable root stays denied.
@@ -167,6 +175,14 @@ internal sealed class NinePShare:IDisposable
     // starting from rootAnchor, no child lookup ever traverses ancestor paths above root.
     void VerifyRootAnchor(){
         Need(bindError==0&&rootAnchor!=null,bindError==0?13:bindError);
+        if(!writable){
+            // Read-only fast path: one handle-relative FileAllInformation query replaces separate
+            // name + standard queries. Same checks and same freshness; nothing cached across requests.
+            var info=QueryAllInfo(rootAnchor!);
+            Need(NameMatches(info,rootVolRelPathRaw),116); /* ESTALE */
+            Need(!info.DeletePending&&info.Directory,116);
+            return;
+        }
         Need(string.Equals(QidKey(rootAnchor!),rootVolRelPath,StringComparison.Ordinal),116); /* ESTALE */
         Need(GetFileStandardInfoByHandle(rootAnchor!,1,out var std,(uint)Marshal.SizeOf<FileStandardInfoWin>())&&std.DeletePending==0&&std.Directory!=0,116);
     }
@@ -174,12 +190,13 @@ internal sealed class NinePShare:IDisposable
         // Full ancestor + strong root pin retained for path-based Win32 mutations (Trenameat KTM TxF, Tsymlink).
         Need(Identity(GuardLegacy(root,true).Handle)==grantedId,116); /* ESTALE */ }
     static void Need(bool ok,int error){if(!ok)throw new P9Exception(error);}sealed class P9Exception(int error):Exception{internal int Err=error;}
-    static ulong FileTimeToUnixSec(System.Runtime.InteropServices.ComTypes.FILETIME ft){
-        long raw=((long)ft.dwHighDateTime<<32)|(uint)ft.dwLowDateTime;
+    static long FtRaw(System.Runtime.InteropServices.ComTypes.FILETIME ft)=>((long)ft.dwHighDateTime<<32)|(uint)ft.dwLowDateTime;
+    static ulong FileTimeToUnixSec(long raw){
         if(raw<=0)return 0;
         long sec=(raw-116444736000000000L)/10000000L;
         return sec>0?(ulong)sec:0UL;
     }
+    static ulong FileTimeToUnixSec(System.Runtime.InteropServices.ComTypes.FILETIME ft)=>FileTimeToUnixSec(FtRaw(ft));
     PinEntry? TryOpenRelativePin(SafeFileHandle parent,string fullPath,string segment,bool mustBeDir,bool allowSafeSymlink,bool missingReturnsNull){
         if(pins.TryGetValue(fullPath,out var existing)){
             if(existing.IsSymlink&&!allowSafeSymlink)throw new P9Exception(13);
@@ -195,16 +212,27 @@ internal sealed class NinePShare:IDisposable
             if(mustBeDir&&dos==267)throw new P9Exception(20);
             throw new P9Exception(dos is 2 or 3?2:13);
         }
-        if(!GetFileInformationByHandle(h,out var inf)){h.Dispose();throw new P9Exception(13);}
+        string? cachedKey=null;
+        FileInfoWin inf;
+        if(!writable){
+            // Read-only metadata fast path: the live handle yields basic/standard info and its
+            // volume-relative name in one query, avoiding a second QidKey query for the same pin.
+            try{
+                var info=QueryAllInfo(h);
+                Need(info.NameLength>0,5);
+                cachedKey=Encoding.Unicode.GetString(queryBuf,100,info.NameLength);
+                inf=new FileInfoWin{Attr=info.Attr,Created=ToFileTime(info.Created),Accessed=ToFileTime(info.Accessed),Written=ToFileTime(info.Written),High=(uint)((ulong)info.EndOfFile>>32),Low=(uint)info.EndOfFile,Links=info.Links};
+            }catch{h.Dispose();throw;}
+        }else if(!GetFileInformationByHandle(h,out inf)){h.Dispose();throw new P9Exception(13);}
         if((inf.Attr&1024u)!=0){
             if(allowSafeSymlink&&!mustBeDir&&inf.Links==1&&TryReadSafeRelativeSymlink(h,fullPath,out string symTarget))
-                return pins[fullPath]=new(h,inf,true,symTarget);
+                return pins[fullPath]=new(h,inf,true,symTarget){CachedKey=cachedKey};
             h.Dispose();throw new P9Exception(13);
         }
         bool isDir=(inf.Attr&16u)!=0;
         if(mustBeDir&&!isDir){h.Dispose();throw new P9Exception(20);}
         if(!isDir&&inf.Links!=1){h.Dispose();throw new P9Exception(13);}
-        return pins[fullPath]=new(h,inf,false,null);
+        return pins[fullPath]=new(h,inf,false,null){CachedKey=cachedKey};
     }
     PinEntry ResolvePin(string path,bool requireDir=false,bool allowLeafSymlink=false){
         if(path==root){
@@ -245,7 +273,8 @@ internal sealed class NinePShare:IDisposable
         Need(ids.Count+pendingIds.Count<65536,28);return pendingIds[name]=nextQid+(ulong)pendingIds.Count;}
     // QID keys only, never paths used to open anything. FileNameInformation returns the exact same
     // volume-relative canonical spelling as GetFinalPathNameByHandleW(VOLUME_NAME_NONE), in ~5 us.
-    string QidKey(SafeFileHandle h){
+    string QidKey(SafeFileHandle h)=>QidKey(h,out _);
+    string QidKey(SafeFileHandle h,out byte[] raw){
         const int FileNameInformation=9;
         const int StatusBufferOverflow=unchecked((int)0x80000005u);
         for(;;){
@@ -258,9 +287,40 @@ internal sealed class NinePShare:IDisposable
             Need(st>=0,5);
             int byteLen=BinaryPrimitives.ReadInt32LittleEndian(queryBuf);
             Need(byteLen>0&&4+byteLen<=queryBuf.Length,5);
+            raw=queryBuf.AsSpan(4,byteLen).ToArray();
             return Encoding.Unicode.GetString(queryBuf,4,byteLen);
         }
     }
+    // FILE_ALL_INFORMATION (class 18) returns Basic/Standard/Internal/Name data for one handle in
+    // one syscall. Layout (x64): Basic 0..39, Standard 40..63 (EndOfFile 48, Links 56, DeletePending
+    // 60, Directory 61), NameLength 96, UTF-16 name 100. Only ever read from the live handle, so the
+    // identity is validated handle-relative on every request; nothing is cached across requests.
+    readonly record struct AllInfo(uint Attr,long EndOfFile,uint Links,bool DeletePending,bool Directory,long Created,long Accessed,long Written,int NameLength);
+    AllInfo QueryAllInfo(SafeFileHandle h){
+        const int FileAllInformation=18;
+        const int StatusBufferOverflow=unchecked((int)0x80000005u);
+        if(stats!=null)IdentityQueries++;
+        for(;;){
+            int st=NtQueryInformationFile(h,out _,queryBuf,(uint)queryBuf.Length,FileAllInformation);
+            if(st==StatusBufferOverflow){
+                int nameLen=queryBuf.Length>=100?BinaryPrimitives.ReadInt32LittleEndian(queryBuf.AsSpan(96)):0;
+                int need=100+nameLen;
+                Need(nameLen>0&&need>queryBuf.Length&&need<=1<<20,5);
+                queryBuf=new byte[Math.Max(need,queryBuf.Length*2)];
+                continue;
+            }
+            Need(st>=0,5);
+            int len=BinaryPrimitives.ReadInt32LittleEndian(queryBuf.AsSpan(96));
+            Need(len>0&&100+len<=queryBuf.Length,5);
+            return new AllInfo(BinaryPrimitives.ReadUInt32LittleEndian(queryBuf.AsSpan(32)),
+                BinaryPrimitives.ReadInt64LittleEndian(queryBuf.AsSpan(48)),
+                BinaryPrimitives.ReadUInt32LittleEndian(queryBuf.AsSpan(56)),queryBuf[60]!=0,queryBuf[61]!=0,
+                BinaryPrimitives.ReadInt64LittleEndian(queryBuf),BinaryPrimitives.ReadInt64LittleEndian(queryBuf.AsSpan(8)),
+                BinaryPrimitives.ReadInt64LittleEndian(queryBuf.AsSpan(16)),len);
+        }
+    }
+    bool NameMatches(AllInfo info,byte[]? expected)=>expected!=null&&queryBuf.AsSpan(100,info.NameLength).SequenceEqual(expected);
+    static System.Runtime.InteropServices.ComTypes.FILETIME ToFileTime(long raw)=>new(){dwLowDateTime=unchecked((int)(uint)raw),dwHighDateTime=unchecked((int)(uint)((ulong)raw>>32))};
     string PinKey(PinEntry e)=>e.CachedKey??=QidKey(e.Handle);
     void Qid(BinaryWriter w,bool dir,string key){w.Write((byte)(dir?128:0));w.Write(0u);w.Write(Id(key));}
     void Qid(BinaryWriter w,PinEntry e)=>Qid(w,e.IsDir,PinKey(e));
@@ -288,11 +348,21 @@ internal sealed class NinePShare:IDisposable
         Qid(w,dir,Path.Join(PinKey(pPin),name));
         return (pPin,Path.Combine(parent.Name,name));
     }
-    void VerifyOpenFile(Fid f){
+    AllInfo VerifyOpenFile(Fid f){
         Need(!f.Stale&&f.File!=null&&f.FileVolRelPath!=null,116);
+        if(!writable){
+            Need(f.FileVolRelPathRaw!=null,116);
+            var info=QueryAllInfo(f.File!);
+            Need(NameMatches(info,f.FileVolRelPathRaw),116);
+            Need(!info.DeletePending&&!info.Directory,116);
+            Need(info.Links==1,13);
+            return info;
+        }
+        // Writable grants keep the original verification path unchanged.
         Need(string.Equals(QidKey(f.File!),f.FileVolRelPath,StringComparison.Ordinal),116);
         Need(GetFileStandardInfoByHandle(f.File!,1,out var std,(uint)Marshal.SizeOf<FileStandardInfoWin>())&&std.DeletePending==0&&std.Directory==0,116);
         Need(std.NumberOfLinks==1,13);
+        return default;
     }
     Fid Get(uint id,bool forAccess=true,bool allowLeafSymlink=false)=>GetWithPin(id,forAccess,allowLeafSymlink).fid;
     (Fid fid,PinEntry? pin) GetWithPin(uint id,bool forAccess=true,bool allowLeafSymlink=false){
@@ -310,7 +380,7 @@ internal sealed class NinePShare:IDisposable
     void Str(BinaryWriter w,string s){var b=utf.GetBytes(s);Need(b.Length<=65535,22);w.Write((ushort)b.Length);w.Write(b);}
     byte[] Packet(byte type,ushort tag,Action<BinaryWriter> fill){using var ms=new MemoryStream();using var w=new BinaryWriter(ms);w.Write(0u);w.Write(type);w.Write(tag);fill(w);var b=ms.ToArray();Need(b.Length<=msize,90);BinaryPrimitives.WriteUInt32LittleEndian(b,(uint)b.Length);return b;}
     void ResetFids(){foreach(var f in fids.Values)f.File?.Dispose();fids.Clear();}
-    public void Dispose(){lock(gate){if(disposed)return;disposed=true;try{ResetFids();}finally{rootAnchor?.Dispose();}}}
+    public void Dispose(){lock(gate){if(disposed)return;disposed=true;try{ResetFids();}finally{rootAnchor?.Dispose();var line=StatsLine();if(line!=null)Console.Error.WriteLine(line);}}}
     const uint Create=0x40,Exclusive=0x80,Truncate=0x200,DirectoryOnly=0x10000;
     FileAccess OpenAccess(uint flags,bool create){
         uint mode=flags&3;Need(mode!=3,22);bool modify=create||mode!=0||(flags&(Truncate|Create))!=0;Need(!modify||writable,30);
@@ -331,9 +401,9 @@ internal sealed class NinePShare:IDisposable
         uint nativeAccess=access==FileAccess.Read?0x80000000u:access==FileAccess.Write?0x40000000u:0xc0000000u;
         var next=OpenFileRelativeChecked(parent,leaf,nativeAccess,FileShare.ReadWrite,create);
         // A failed open/check/truncate must not dispose the previous usable fid handle.
-        DirectoryId bound;string volRel;
-        try{bound=Identity(next);Need(create||bound==f.Bound,116);volRel=QidKey(next);if(truncate&&!create)RandomAccess.SetLength(next,0);}catch{next.Dispose();throw;}
-        f.File?.Dispose();f.File=next;f.Access=access;f.Name=path;f.Bound=bound;f.FileVolRelPath=volRel;}
+        DirectoryId bound;string volRel;byte[] volRelRaw;
+        try{bound=Identity(next);Need(create||bound==f.Bound,116);volRel=QidKey(next,out volRelRaw);if(truncate&&!create)RandomAccess.SetLength(next,0);}catch{next.Dispose();throw;}
+        f.File?.Dispose();f.File=next;f.Access=access;f.Name=path;f.Bound=bound;f.FileVolRelPath=volRel;f.FileVolRelPathRaw=volRelRaw;}
     Action PrepareLength(uint fid,uint valid,ulong size){
         const uint length=8,mtime=32,ctime=64;
         Need(writable,30);Need((valid&length)!=0&&(valid&~(length|mtime|ctime))==0,95);Need(size<=long.MaxValue,27);
@@ -453,7 +523,7 @@ internal sealed class NinePShare:IDisposable
         using var placed=RenameEntry(to,tx)!;Need(Identity(placed)==moved,116);Need(policy.AsSpan().SequenceEqual(AccessPolicy(placed)),13);
         // Stage has not published anything yet. Only update the session after NTFS commits.
         return ()=>{ids.Remove(newKey);if(ids.Remove(oldKey,out ulong qid))ids[newKey]=qid;
-            foreach(var f in fids.Values){if(f.Bound==moved){f.Name=to;f.FileVolRelPath=null;}else if(f.Bound==replaced)f.Stale=true;}};}
+            foreach(var f in fids.Values){if(f.Bound==moved){f.Name=to;f.FileVolRelPath=null;f.FileVolRelPathRaw=null;}else if(f.Bound==replaced)f.Stale=true;}};}
     void RenameNoTx(Fid oldDir,string from,Fid newDir,string to,string newKey){
         using var source=RenameEntryNoTx(from)!;var moved=Identity(source);string oldKey=QidKey(source);byte[] policy=AccessPolicy(source);
         DirectoryId? replaced=null;bool hasTarget=false;
@@ -464,14 +534,15 @@ internal sealed class NinePShare:IDisposable
         MoveNoTx(source,oldDir,newDir,Path.GetFileName(to),hasTarget);
         using var placed=RenameEntryNoTx(to)!;Need(Identity(placed)==moved,116);Need(policy.AsSpan().SequenceEqual(AccessPolicy(placed)),13);
         ids.Remove(newKey);if(ids.Remove(oldKey,out ulong qid))ids[newKey]=qid;
-        foreach(var f in fids.Values){if(f.Bound==moved){f.Name=to;f.FileVolRelPath=null;}else if(f.Bound==replaced)f.Stale=true;}}
+        foreach(var f in fids.Values){if(f.Bound==moved){f.Name=to;f.FileVolRelPath=null;f.FileVolRelPathRaw=null;}else if(f.Bound==replaced)f.Stale=true;}}
     void Rename(Fid oldDir,string from,Fid newDir,string to,string newKey){
         if(!supportsTransactions){RenameNoTx(oldDir,from,newDir,to,newKey);return;}
         using var tx=CreateTransaction(0,0,0,0,0,0,0);if(tx.IsInvalid)throw RenameError(Marshal.GetLastWin32Error());
         var publish=StageRename(tx,oldDir,from,newDir,to,newKey);if(publish==null)return;
         if(!CommitTransaction(tx))throw RenameError(Marshal.GetLastWin32Error());publish();} // closing the last uncommitted transaction handle rolls back
     public byte[] Serve(byte[] p){lock(gate)return ServeLocked(p);}
-    byte[] ServeReadWriteFast(byte type,ushort tag,byte[] p){
+    byte[] ServeReadWriteFast(byte type,ushort tag,byte[] p,out long payload){
+        payload=0;
         Need(p.Length>=23,22);
         uint fid=BinaryPrimitives.ReadUInt32LittleEndian(p.AsSpan(7));
         ulong off=BinaryPrimitives.ReadUInt64LittleEndian(p.AsSpan(11));
@@ -488,24 +559,49 @@ internal sealed class NinePShare:IDisposable
         Need(f.File!=null&&(f.Access&(type==118?FileAccess.Write:FileAccess.Read))!=0,9);
         if(type==118){
             if(n>0)RandomAccess.Write(f.File!,p.AsSpan(23,(int)n),(long)off);
+            payload=n;
             var wr=new byte[11];
             BinaryPrimitives.WriteUInt32LittleEndian(wr,11u);wr[4]=119;
             BinaryPrimitives.WriteUInt16LittleEndian(wr.AsSpan(5),tag);
             BinaryPrimitives.WriteUInt32LittleEndian(wr.AsSpan(7),n);
             return wr;
         }
-        var rd=new byte[11+(int)n];
+        // Skip zero-fill of the read reply; the header and returned bytes fully cover the reply.
+        var rd=GC.AllocateUninitializedArray<byte>(11+(int)n);
         int got=n==0?0:RandomAccess.Read(f.File!,rd.AsSpan(11,(int)n),(long)off);
         if(got!=(int)n)Array.Resize(ref rd,11+got);
+        payload=got;
         BinaryPrimitives.WriteUInt32LittleEndian(rd,(uint)rd.Length);rd[4]=117;
         BinaryPrimitives.WriteUInt16LittleEndian(rd.AsSpan(5),tag);
         BinaryPrimitives.WriteUInt32LittleEndian(rd.AsSpan(7),(uint)got);
         return rd;
     }
+    static int MetricIndex(byte type)=>type switch{12 or 14=>0,24=>1,116=>2,118=>3,74=>4,50=>5,_=>-1};
+    void RecordMetric(int op,long bytes,long ticks){if(stats==null)return;stats.Count[op]++;stats.Bytes[op]+=bytes;stats.Ticks[op]+=ticks;}
+    internal bool StatsEnabled=>stats!=null;
+    internal string? StatsLine(){lock(gate){
+        if(stats==null)return null;
+        long total=0;for(int i=0;i<6;i++)total+=stats.Count[i];
+        if(total==0)return null;
+        var sb=new StringBuilder("[9p-stats]");
+        for(int i=0;i<6;i++){
+            long c=stats.Count[i],b=stats.Bytes[i],t=stats.Ticks[i];
+            double ms=t*1000.0/Stopwatch.Frequency,avgUs=c==0?0:t*1000000.0/Stopwatch.Frequency/c;
+            sb.Append(' ').Append(NinePStats.Names[i]).Append("=req:").Append(c).Append(",bytes:").Append(b)
+                .Append(",ms:").Append(ms.ToString("F3",System.Globalization.CultureInfo.InvariantCulture))
+                .Append(",avgUs:").Append(avgUs.ToString("F1",System.Globalization.CultureInfo.InvariantCulture));
+        }
+        return sb.ToString();
+    }}
+    internal long StatCount(int op){lock(gate)return stats?.Count[op]??0;}
+    internal long StatBytes(int op){lock(gate)return stats?.Bytes[op]??0;}
+    internal long StatTicks(int op){lock(gate)return stats?.Ticks[op]??0;}
     byte[] ServeLocked(byte[] p){ushort tag=p.Length>=7?BinaryPrimitives.ReadUInt16LittleEndian(p.AsSpan(5)):(ushort)0xffff;
+        int metric=-1;long metricStart=0,payload=0;
         try{Need(!disposed,13);Need(p.Length>=7&&p.Length<=msize&&BinaryPrimitives.ReadUInt32LittleEndian(p)==p.Length,22);
             byte type=p[4];
-            if(type is 116 or 118)return ServeReadWriteFast(type,tag,p);
+            if(stats!=null){metric=MetricIndex(type);if(metric>=0){metricStart=Stopwatch.GetTimestamp();if(type is not (116 or 118))payload=p.Length-7;}}
+            if(type is 116 or 118){long fastPayload=0;var fastReply=ServeReadWriteFast(type,tag,p,out fastPayload);payload=fastPayload;return fastReply;}
             using var input=new MemoryStream(p,7,p.Length-7,false);using var r=new BinaryReader(input);
             // No handler touches host data or live fids while decoding. Build and bound the entire
             // success reply (including QID reservations) before invoking its one state change.
@@ -539,7 +635,7 @@ internal sealed class NinePShare:IDisposable
                     }
                     bool full=n==walked.Count;if(full){if(id!=nid)CheckNewFid(nid);else Need(f.File==null,16);}
                     w.Write((ushort)walked.Count);foreach(var e in walked)Qid(w,e);
-                    if(!full)return null;var bound=path==root?grantedId:Identity(curPin.Handle);return id==nid?()=>{f.Name=path;f.Bound=bound;f.FileVolRelPath=null;}:()=>fids.Add(nid,new(path,bound));});}
+                    if(!full)return null;var bound=path==root?grantedId:Identity(curPin.Handle);return id==nid?()=>{f.Name=path;f.Bound=bound;f.FileVolRelPath=null;f.FileVolRelPathRaw=null;}:()=>fids.Add(nid,new(path,bound));});}
             case 16:{uint dfid=r.ReadUInt32();string name=Str(r);string symtgt=Str(r);r.ReadUInt32(); // Tsymlink: dfid name symtgt gid
                 return Reply(w=>{Need(writable,30);var (parent,pPin)=GetWithPin(dfid);Need(pPin!.IsDir,20);
                     Need(name is not ("." or ".."),22);ValidateLeafName(name);
@@ -558,23 +654,31 @@ internal sealed class NinePShare:IDisposable
             case 24:{uint fid=r.ReadUInt32();r.ReadUInt64();return Reply(w=>{
                 Need(fids.TryGetValue(fid,out var fObj),9);
                 var f=fObj!;
-                FileInfoWin inf;bool isLink,dir;string key;string? symTarget=null;
+                bool isLink=false,dir;string key;string? symTarget=null;ulong size;long created,accessed,written;
                 if(f.File!=null){
-                    VerifyOpenFile(f);
-                    Need(GetFileInformationByHandle(f.File,out inf),13);
-                    isLink=false;dir=false;key=f.FileVolRelPath!;
+                    if(!writable){
+                        var info=VerifyOpenFile(f);
+                        dir=false;key=f.FileVolRelPath!;
+                        size=(ulong)info.EndOfFile;created=info.Created;accessed=info.Accessed;written=info.Written;
+                    }else{
+                        VerifyOpenFile(f);
+                        Need(GetFileInformationByHandle(f.File,out var inf),13);
+                        dir=false;key=f.FileVolRelPath!;
+                        size=((ulong)inf.High<<32)|inf.Low;created=FtRaw(inf.Created);accessed=FtRaw(inf.Accessed);written=FtRaw(inf.Written);
+                    }
                 }else{
                     var (_,pin)=GetWithPin(fid,allowLeafSymlink:true);
-                    inf=pin!.Info;isLink=pin.IsSymlink;dir=pin.IsDir;symTarget=pin.SymTarget;key=PinKey(pin);
+                    var inf=pin!.Info;isLink=pin.IsSymlink;dir=pin.IsDir;symTarget=pin.SymTarget;key=PinKey(pin);
+                    size=isLink?(ulong)utf.GetByteCount(symTarget!):dir?0UL:(((ulong)inf.High<<32)|inf.Low);
+                    created=FtRaw(inf.Created);accessed=FtRaw(inf.Accessed);written=FtRaw(inf.Written);
                 }
-                ulong size=isLink?(ulong)utf.GetByteCount(symTarget!):dir?0UL:(((ulong)inf.High<<32)|inf.Low);
                 uint mode=isLink?0xA1FFu:(uint)((dir?0x4000:0x8000)|(dir?(writable?0x1ed:0x16d):writable?0x1a4:0x124));
                 // Interactive `chrix shell` runs as default user `mio` (1000:1000). Reporting 1000:1000 lets
                 // `mio` read/write `--share-rw` workspaces and run `git` without dubious-ownership errors,
                 // while root keeps CAP_DAC_OVERRIDE and `--share-ro` stays strictly read-only (0555/0444 + EROFS).
                 const uint shareUid=1000u,shareGid=1000u;
                 w.Write(0x7ffUL);Qid(w,dir,key);w.Write(mode);w.Write(shareUid);w.Write(shareGid);w.Write(1UL);w.Write(0UL);w.Write(size);w.Write(4096UL);w.Write((size+511)/512);
-                ulong at=FileTimeToUnixSec(inf.Accessed),mt=FileTimeToUnixSec(inf.Written),ct=FileTimeToUnixSec(inf.Created);
+                ulong at=FileTimeToUnixSec(accessed),mt=FileTimeToUnixSec(written),ct=FileTimeToUnixSec(created);
                 w.Write(at);w.Write(0UL);w.Write(mt);w.Write(0UL);w.Write(mt);w.Write(0UL);w.Write(ct);w.Write(0UL);w.Write(0UL);w.Write(0UL);return null;});}
             case 26:{uint fid=r.ReadUInt32(),valid=r.ReadUInt32();r.ReadUInt32();r.ReadUInt32();r.ReadUInt32(); // mode, uid, gid
                 ulong size=r.ReadUInt64();r.ReadUInt64();r.ReadUInt64();r.ReadUInt64();r.ReadUInt64(); // atime and mtime (sec, nsec)
@@ -671,6 +775,6 @@ internal sealed class NinePShare:IDisposable
             default:throw new P9Exception(95);}
         }catch(Exception ex)when(ex is P9Exception or IOException or ArgumentException or UnauthorizedAccessException or NotSupportedException){
             int errno=ex switch{P9Exception x=>x.Err,FileNotFoundException or DirectoryNotFoundException=>2,UnauthorizedAccessException=>13,EndOfStreamException or DecoderFallbackException=>22,NotSupportedException=>95,_=>5};return Packet(7,tag,w=>w.Write((uint)errno));}
-        finally{pendingIds.Clear();ReleasePins();}
+        finally{if(metric>=0)RecordMetric(metric,payload,Stopwatch.GetTimestamp()-metricStart);pendingIds.Clear();ReleasePins();}
     }
 }

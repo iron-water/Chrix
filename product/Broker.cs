@@ -311,6 +311,10 @@ internal static class Broker
             Guid netSessionId = owner?.Id ?? Guid.NewGuid();
             Task? rpc = null, reader = null; uint exit = 255;
             bool warmEnteredWait = false;
+            string retireReason = "normal-exit";
+            int revokedCount = 0;
+            string? lastRevokedKind = null;
+            object revokeLock = new();
             try
             {
                 string? winTunDll = null;
@@ -347,6 +351,8 @@ internal static class Broker
                 {
                     control.Revoke = kind =>
                     {
+                        Interlocked.Increment(ref revokedCount);
+                        lock (revokeLock) lastRevokedKind = kind;
                         if (kind == "egress") { secretProxy?.Revoke(); return; }
                         if (kind == "network") { secretProxy?.Revoke(); adminFw?.Dispose(); }
                         session.Revoke(kind);
@@ -419,9 +425,9 @@ internal static class Broker
                         long deadline = Environment.TickCount64 + p.Timeout * 1000L;
                         for (; ; )
                         {
-                            cancel.ThrowIfCancellationRequested();
-                            if (rpc.IsFaulted) rpc.GetAwaiter().GetResult();
-                            if (reader.IsFaulted) reader.GetAwaiter().GetResult();
+                            if (cancel.IsCancellationRequested) { retireReason = "cancelled"; cancel.ThrowIfCancellationRequested(); }
+                            if (rpc.IsFaulted) { retireReason = "worker-error"; rpc.GetAwaiter().GetResult(); }
+                            if (reader.IsFaulted) { retireReason = "worker-error"; reader.GetAwaiter().GetResult(); }
                             if (keys)
                             {
                                 if (!Console.IsOutputRedirected) session.Resize(Math.Clamp(Console.WindowWidth, 1, 1024), Math.Clamp(Console.WindowHeight, 1, 1024));
@@ -439,18 +445,24 @@ internal static class Broker
                                 result = WaitForSingleObject(warmClaim.WorkerWaitHandle, waitMs);
                                 if (result == 0)
                                 {
-                                    if (!GetExitCodeProcess(warmClaim.WorkerWaitHandle, out exit)) throw new IOException("warm worker exit code failed");
+                                    if (!GetExitCodeProcess(warmClaim.WorkerWaitHandle, out exit)) { retireReason = "wait-error"; throw new IOException("warm worker exit code failed"); }
+                                    retireReason = exit == 0 ? "guest-exit" : "guest-nonzero-exit";
                                     break;
                                 }
                             }
                             else
                             {
                                 result = chrix_wait(job, waitMs, out exit);
-                                if (result == 0) break;
+                                if (result == 0)
+                                {
+                                    retireReason = exit == 0 ? "guest-exit" : "guest-nonzero-exit";
+                                    break;
+                                }
                             }
-                            if (result != 258) throw new IOException("wait failed");
+                            if (result != 258) { retireReason = "wait-error"; throw new IOException("wait failed"); }
                             if (Environment.TickCount64 >= deadline)
                             {
+                                retireReason = "timeout";
                                 Console.Error.WriteLine($"[broker-timeout] appContainer=true capabilities=0 workerElevated={workerElev != 0} jobLimit=1 killedByJob=true timeoutSec={p.Timeout}");
                                 throw new TimeoutException("guest deadline");
                             }
@@ -464,10 +476,12 @@ internal static class Broker
                     {
                         SharedCacheService.TryReleaseWarmWorker(warmClaim.WorkerPid);
                         CloseHandle(warmClaim.WorkerWaitHandle);
+                        Console.Error.WriteLine($"[worker-retire] transport=warm-pool workerPid={warmClaim.WorkerPid} reason={retireReason} exit={exit}");
                     }
                     else if (job != 0)
                     {
                         chrix_close(job); // Closing the job wakes the pipe services and cannot leave a detached worker.
+                        Console.Error.WriteLine($"[worker-retire] transport=cold-job workerPid={workerPid} reason={retireReason} exit={exit}");
                     }
                     if (reader != null && !reader.Wait(10000)) throw new IOException("output drain timed out");
                     if (rpc != null && !rpc.Wait(10000)) throw new IOException("resource drain timed out");
@@ -486,7 +500,7 @@ internal static class Broker
                     : ((largePageBacked || sharedAotPath != null || !string.IsNullOrWhiteSpace(p.CpuAffinity) || warmClaim != null || hasPrioPriv) ? "userspace-with-1a-prep" : "userspace-baseline");
                 string netMode = net == null ? "none" : net.TransportMode;
                 string diskCache = p.UnsafeDiskCache ? "unsafe" : "durable";
-                Console.Error.WriteLine($"[broker] appContainer=true capabilities=0 workerElevated={workerElev != 0} jobLimit=1 tier={tier} largePages={largePageBacked} affinity=0x{appliedAff:x} priority=0x{appliedPrio:x} cpuCapPct={sched.CpuRateCapPct} netFast={fastNet} fwRules={adminFw?.ActiveRules ?? 0} sharedAot={sharedAotPath != null} calls={session.Calls} denied={session.Denied} blkCalls={session.BlkCalls} blkAvgUs={(session.BlkCalls==0?0:session.BlkTicks*1000000.0/System.Diagnostics.Stopwatch.Frequency/session.BlkCalls):F1} blkIoUs={(session.BlkCalls==0?0:session.BlkIoTicks*1000000.0/System.Diagnostics.Stopwatch.Frequency/session.BlkCalls):F1} exit={exit} ioPrio={appliedIoPrio} wsBoost={wsBoosted != 0} warmPool={warmClaim != null} gcLargePages={gcLargePages} fastVerify={fastVerifyAny} netMode={netMode} diskCache={diskCache} egressProxy={secretProxy != null} egressInjected={secretProxy?.InjectedRequests ?? 0} egressBlocked={secretProxy?.BlockedRequests ?? 0}");
+                Console.Error.WriteLine($"[broker] appContainer=true capabilities=0 workerElevated={workerElev != 0} jobLimit=1 tier={tier} largePages={largePageBacked} affinity=0x{appliedAff:x} priority=0x{appliedPrio:x} cpuCapPct={sched.CpuRateCapPct} netFast={fastNet} fwRules={adminFw?.ActiveRules ?? 0} sharedAot={sharedAotPath != null} calls={session.Calls} denied={session.Denied} blkCalls={session.BlkCalls} blkAvgUs={(session.BlkCalls==0?0:session.BlkTicks*1000000.0/System.Diagnostics.Stopwatch.Frequency/session.BlkCalls):F1} blkIoUs={(session.BlkCalls==0?0:session.BlkIoTicks*1000000.0/System.Diagnostics.Stopwatch.Frequency/session.BlkCalls):F1} exit={exit} ioPrio={appliedIoPrio} wsBoost={wsBoosted != 0} warmPool={warmClaim != null} gcLargePages={gcLargePages} fastVerify={fastVerifyAny} netMode={netMode} diskCache={diskCache} egressProxy={secretProxy != null} egressInjected={secretProxy?.InjectedRequests ?? 0} egressBlocked={secretProxy?.BlockedRequests ?? 0} retire={retireReason} revoked={Volatile.Read(ref revokedCount)} lastRevoke={lastRevokedKind ?? "none"} warmLease={epoch:N}");
                 if (rangeBlock?.IntegrityFailure != null)
                     throw new InvalidDataException("range block integrity check failed: " + rangeBlock.IntegrityFailure.Message, rangeBlock.IntegrityFailure);
                 if (session.BlkCalls > 0 && (p.Cmdline.Contains("chrix.x64-stats=1", StringComparison.Ordinal) || string.Equals(Environment.GetEnvironmentVariable("CHRIX_BLK_STATS"), "1", StringComparison.Ordinal)))
@@ -504,6 +518,7 @@ internal static class Broker
                 {
                     SharedCacheService.TryReleaseWarmWorker(warmClaim.WorkerPid);
                     CloseHandle(warmClaim.WorkerWaitHandle);
+                    Console.Error.WriteLine($"[worker-retire] transport=warm-pool workerPid={warmClaim.WorkerPid} reason=pre-wait-abort exit={exit}");
                 }
             }
         }

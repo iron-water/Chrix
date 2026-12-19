@@ -3,10 +3,13 @@
 // Loads a pre-compiled Clang -O3 Win64 DLL (chrix-aot.dll) from the trusted worker
 // directory, invokes whole-function AOT slices via normal P/Invoke on the same managed
 // thread stack, and maintains 100% SMC/TLB/architectural coherence with Mmu and Cpu.
+using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
+using System.Text.Json;
 using Chrix.G2;
 
 namespace Chrix.X64;
@@ -31,8 +34,11 @@ internal sealed partial class Cpu
         internal readonly nint Ctx, Handle;
         internal readonly bool HasDynJit, HasProf;
         internal readonly uint Pages, Entries;
-        internal AotLibrary(nint ctx, nint h, uint pages, uint entries, bool hasDynJit, bool hasProf)
-        { Ctx = ctx; Handle = h; Pages = pages; Entries = entries; HasDynJit = hasDynJit; HasProf = hasProf; }
+        internal readonly AotProofState ProofState;
+        internal readonly string ProofDetail;
+        internal AotLibrary(nint ctx, nint h, uint pages, uint entries, bool hasDynJit, bool hasProf,
+                            AotProofState proofState, string proofDetail)
+        { Ctx = ctx; Handle = h; Pages = pages; Entries = entries; HasDynJit = hasDynJit; HasProf = hasProf; ProofState = proofState; ProofDetail = proofDetail; }
         internal int Run(nint state) => g3_aot_run(Ctx, state);
         internal int RunLoop(nint state, ulong initCount, uint loopFlags, ulong[] out6) => g3_aot_run_loop(Ctx, state, initCount, loopFlags, out6);
         internal void MarkCode(uint vcpuId, uint frame) => g3_aot_mark(Ctx, vcpuId, frame);
@@ -162,6 +168,429 @@ internal sealed partial class Cpu
     long aotRunTicks, aotTryCalls, aotSkipNonAot, aotSkipReject, aotZeroDoneFb, aotPosDoneFb, aotYieldCount;
     readonly Dictionary<int, long> aotFbOps = [];
 
+    // PDF 6.2/6.3 loader-side proof tag gate. The DLL exports chrix_aot_rule_identity
+    // (tools/aot/aot_jitcache.h JitRuleIdentity, 48 bytes, unchanged layout) and carries
+    // the adjacent chrix-aot.json sidecar (compilerVersion 9, ruleAbi 1, boolean
+    // incdecJcc/aluJcc/singlePage/ruleStats flags, dllSha256, buildId, arithmeticProof).
+    // The v2 arithmeticProof is {ruleId:'chrix.dynjit.v2', ruleIds:[...4 rules...],
+    // scope, manifestSha256, rulesSha256, solverVersion:'5.5.0', runtimeVerified:false};
+    // developer builds carry arithmeticProof=null and no proof-gated feature bits.
+    // Enabling a proof-gated feature without the matching v2 proof (missing or
+    // mismatched rules/version/digest, or an old proof) rejects the DLL. Legacy DLLs
+    // without the export stay compatible as a controlled fallback, and every rejection
+    // returns null so the checked C# path runs instead.
+    // Host-only: reads no guest memory, normal managed thread stack, same-thread return.
+    internal enum AotProofState { Rejected, Legacy, DevUnproven, ProofVerified }
+    internal enum AotRuleIdentityProbe { ExportMissing, ExportInvalid, ExportValid }
+
+    internal readonly struct AotProofVerdict
+    {
+        internal readonly bool Accepted;
+        internal readonly AotProofState State;
+        internal readonly string Detail;
+        internal AotProofVerdict(bool accepted, AotProofState state, string detail)
+        { Accepted = accepted; State = state; Detail = detail; }
+    }
+
+    internal static class AotProofGate
+    {
+        internal const int IdentityBytes = 48;
+        internal const ushort RuleAbi = 1;
+        internal const int ManifestCompilerVersion = 9;
+        internal const ushort FeatureIncDecJcc = 1, FeatureRuleStats = 2, FeatureAluJcc = 4, FeatureSinglePage = 8;
+        internal const ushort FeatureMask = FeatureIncDecJcc | FeatureRuleStats | FeatureAluJcc | FeatureSinglePage;
+        internal const ushort FeatureProofGated = FeatureIncDecJcc | FeatureAluJcc | FeatureSinglePage;
+        internal const string RequiredShaEnv = "CHRIX_REQUIRED_PROOF_SHA256";
+        internal const string ProofRuleId = "chrix.dynjit.v2";
+        internal const string SolverVersion = "5.5.0";
+        internal const uint SolverVersionPacked = (5u << 16) | (5u << 8);
+        internal static readonly string[] ProofRuleIds =
+        {
+            "x64.incdec-reg.jcc.dead.v1",
+            "x64.alu-reg.jcc.v1",
+            "x64.memory.single-page.v1",
+            "runtime.lifecycle.v1",
+        };
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate int RuleIdentityFn(nint outIdentity);
+
+        enum ManifestRead { Missing, Invalid, Ok }
+
+        sealed class ProofManifest
+        {
+            internal string? DllSha256;
+            internal bool HasCompilerVersion; internal int CompilerVersion;
+            internal bool HasBuildId; internal ulong BuildId;
+            internal bool HasRuleAbi; internal int RuleAbi;
+            internal bool HasIncDecJcc, IncDecJcc, HasRuleStats, RuleStats, HasAluJcc, AluJcc, HasSinglePage, SinglePage;
+            internal bool HasDllBytes; internal long DllBytes;
+            internal bool HasPages; internal long Pages;
+            internal bool HasEntries; internal long Entries;
+            internal bool ProofDeclared; internal string? ProofSha256; internal string? ProofRuleId;
+            internal string[]? ProofRuleIds; internal string? ProofScope;
+            internal string? ProofRulesSha256; internal string? ProofSolverVersion;
+        }
+
+        internal static AotProofVerdict ValidateLoaded(string dllPath, nint moduleHandle, uint pages, uint entries)
+        {
+            AotRuleIdentityProbe probe = ReadRuleIdentity(moduleHandle, out byte[] identity);
+            return Validate(dllPath, probe, identity, pages, entries, Environment.GetEnvironmentVariable(RequiredShaEnv));
+        }
+
+        // P/Invoke-style call of the DLL export on the current managed thread stack; the
+        // 48-byte output lives in a pinned host array (no unsafe, no guest pointer).
+        internal static AotRuleIdentityProbe ReadRuleIdentity(nint moduleHandle, out byte[] identity)
+        {
+            identity = Array.Empty<byte>();
+            if (moduleHandle == IntPtr.Zero) return AotRuleIdentityProbe.ExportMissing;
+            if (!NativeLibrary.TryGetExport(moduleHandle, "chrix_aot_rule_identity", out nint fn) || fn == IntPtr.Zero)
+                return AotRuleIdentityProbe.ExportMissing;
+            byte[] buf = new byte[IdentityBytes];
+            GCHandle pin = default;
+            try
+            {
+                pin = GCHandle.Alloc(buf, GCHandleType.Pinned);
+                int rc = Marshal.GetDelegateForFunctionPointer<RuleIdentityFn>(fn)(pin.AddrOfPinnedObject());
+                if (rc == 0) return AotRuleIdentityProbe.ExportInvalid;
+            }
+            catch { return AotRuleIdentityProbe.ExportInvalid; }
+            finally { if (pin.IsAllocated) pin.Free(); }
+            identity = buf;
+            return AotRuleIdentityProbe.ExportValid;
+        }
+
+        internal static AotProofVerdict Validate(string dllPath, AotRuleIdentityProbe probe, byte[]? identity,
+                                                uint pages, uint entries, string? requiredProofSha)
+        {
+            string? required = null;
+            if (!string.IsNullOrEmpty(requiredProofSha))
+            {
+                string pin = requiredProofSha.Trim().ToLowerInvariant();
+                if (!IsLowerSha256(pin)) return Reject($"{RequiredShaEnv} is not a 64-digit hex SHA-256");
+                required = pin;
+            }
+            ManifestRead mr = ReadManifest(dllPath, out ProofManifest? manifest);
+            if (mr == ManifestRead.Invalid) return Reject("adjacent chrix-aot.json is malformed");
+            bool manifestProof = manifest != null && manifest.ProofDeclared;
+            bool manifestIdentity = manifest != null && (manifest.HasBuildId || manifest.HasRuleAbi);
+
+            if (probe == AotRuleIdentityProbe.ExportInvalid)
+                return Reject("chrix_aot_rule_identity export returned an invalid identity");
+            if (probe == AotRuleIdentityProbe.ExportMissing)
+            {
+                if (manifestProof) return Reject("manifest declares arithmeticProof but DLL has no rule identity export");
+                if (manifestIdentity) return Reject("manifest declares rule identity but DLL has no rule identity export");
+                if (manifest != null && (manifest.IncDecJcc || manifest.RuleStats || manifest.AluJcc || manifest.SinglePage))
+                    return Reject("manifest declares rule features but DLL has no rule identity export");
+                if (manifest != null && manifest.HasCompilerVersion && manifest.CompilerVersion >= ManifestCompilerVersion)
+                    return Reject($"manifest compilerVersion {manifest.CompilerVersion} requires a rule identity export");
+                if (required != null) return Reject($"proof required by {RequiredShaEnv} but DLL has no rule identity export");
+                if (manifest != null)
+                {
+                    string? legacyErr = CheckDllDigest(dllPath, manifest, false);
+                    if (legacyErr != null) return Reject(legacyErr);
+                }
+                return Accept(AotProofState.Legacy, "legacy DLL (no chrix_aot_rule_identity export)");
+            }
+
+            byte[] id = identity ?? Array.Empty<byte>();
+            if (id.Length != IdentityBytes) return Reject("rule identity has an unexpected size");
+            ReadOnlySpan<byte> raw = id;
+            ushort abi = BinaryPrimitives.ReadUInt16LittleEndian(raw);
+            ushort features = BinaryPrimitives.ReadUInt16LittleEndian(raw.Slice(2));
+            uint solver = BinaryPrimitives.ReadUInt32LittleEndian(raw.Slice(4));
+            ulong buildId = BinaryPrimitives.ReadUInt64LittleEndian(raw.Slice(8));
+            ReadOnlySpan<byte> digest = raw.Slice(16, 32);
+            bool digestNonZero = false;
+            foreach (byte b in digest) { if (b != 0) { digestNonZero = true; break; } }
+            if (abi != RuleAbi) return Reject($"rule identity rule_abi {abi} != {RuleAbi}");
+            if (buildId == 0) return Reject("rule identity build_id is zero");
+            if ((features & ~FeatureMask) != 0) return Reject($"rule identity has unknown feature bits 0x{features:x}");
+            if (solver == 0)
+            {
+                if (digestNonZero) return Reject("rule identity carries a proof digest without a solver version");
+                if ((features & FeatureProofGated) != 0) return Reject("rule identity enables proof-gated rules without a proof");
+            }
+            else if (!digestNonZero) return Reject("rule identity carries a solver version without a proof digest");
+            bool declaresProof = solver != 0 || digestNonZero || (features & FeatureProofGated) != 0;
+            string identitySha = Convert.ToHexStringLower(digest);
+
+            if (mr == ManifestRead.Missing)
+            {
+                if (required != null) return Reject($"proof required by {RequiredShaEnv} but adjacent manifest is missing");
+                if (declaresProof) return Reject("DLL declares a proof identity but adjacent manifest is missing");
+                return Accept(AotProofState.DevUnproven, $"unproven developer build build={buildId:x16} features=0x{features:x}");
+            }
+
+            ProofManifest m = manifest!;
+            if (!m.HasCompilerVersion) return Reject("manifest is missing compilerVersion");
+            if (m.CompilerVersion != ManifestCompilerVersion)
+                return Reject($"manifest compilerVersion {m.CompilerVersion} != {ManifestCompilerVersion}");
+            if (!m.HasRuleAbi) return Reject("manifest is missing ruleAbi");
+            if (m.RuleAbi != abi) return Reject($"manifest ruleAbi {m.RuleAbi} != DLL rule identity {abi}");
+            if (!m.HasBuildId) return Reject("manifest is missing buildId");
+            if (m.BuildId != buildId) return Reject($"manifest buildId {m.BuildId:x16} != DLL rule identity {buildId:x16}");
+            if (!m.HasIncDecJcc) return Reject("manifest is missing incdecJcc");
+            if (!m.HasRuleStats) return Reject("manifest is missing ruleStats");
+            if (!m.HasAluJcc) return Reject("manifest is missing aluJcc");
+            if (!m.HasSinglePage) return Reject("manifest is missing singlePage");
+            ushort manifestFeatures = (ushort)((m.IncDecJcc ? FeatureIncDecJcc : 0) | (m.RuleStats ? FeatureRuleStats : 0) |
+                                               (m.AluJcc ? FeatureAluJcc : 0) | (m.SinglePage ? FeatureSinglePage : 0));
+            if (manifestFeatures != features)
+                return Reject($"manifest feature flags 0x{manifestFeatures:x} != DLL rule identity 0x{features:x}");
+            if (m.HasPages && m.Pages != pages)
+                return Reject($"manifest pages {m.Pages} != DLL page count {pages}");
+            if (m.HasEntries && m.Entries != entries)
+                return Reject($"manifest entries {m.Entries} != DLL entry count {entries}");
+            string? digestErr = CheckDllDigest(dllPath, m, declaresProof || required != null);
+            if (digestErr != null) return Reject(digestErr);
+
+            if (!m.ProofDeclared)
+            {
+                if (declaresProof) return Reject("DLL declares a proof identity but manifest arithmeticProof is null");
+                if (required != null) return Reject($"proof required by {RequiredShaEnv} but manifest arithmeticProof is null");
+                return Accept(AotProofState.DevUnproven, $"unproven developer build build={buildId:x16} features=0x{features:x}");
+            }
+
+            // v2 arithmeticProof contract. Old proofs (ruleId x64.incdec-reg.jcc.dead.v1,
+            // no ruleIds/rulesSha256/solverVersion) and any missing or mismatched rule,
+            // version or digest are rejected whenever a proof is declared, which covers
+            // every DLL that enables a proof-gated feature.
+            if (!string.Equals(m.ProofRuleId, ProofRuleId, StringComparison.Ordinal))
+                return Reject($"manifest arithmeticProof ruleId {m.ProofRuleId} != {ProofRuleId} (legacy or unknown proof)");
+            if (m.ProofRuleIds == null) return Reject("manifest arithmeticProof is missing ruleIds");
+            if (m.ProofRuleIds.Length != ProofRuleIds.Length)
+                return Reject($"manifest arithmeticProof ruleIds has {m.ProofRuleIds.Length} entries, expected {ProofRuleIds.Length}");
+            for (int i = 0; i < ProofRuleIds.Length; i++)
+                if (!string.Equals(m.ProofRuleIds[i], ProofRuleIds[i], StringComparison.Ordinal))
+                    return Reject($"manifest arithmeticProof ruleIds[{i}] {m.ProofRuleIds[i]} != {ProofRuleIds[i]}");
+            if (string.IsNullOrWhiteSpace(m.ProofScope)) return Reject("manifest arithmeticProof is missing scope");
+            if (m.ProofRulesSha256 == null) return Reject("manifest arithmeticProof is missing rulesSha256");
+            if (!TryParseSolverVersion(m.ProofSolverVersion, out uint manifestSolver))
+                return Reject("manifest arithmeticProof solverVersion is missing or malformed");
+            if (!string.Equals(m.ProofSolverVersion, SolverVersion, StringComparison.Ordinal) || manifestSolver != SolverVersionPacked)
+                return Reject($"manifest arithmeticProof solverVersion {m.ProofSolverVersion} != {SolverVersion}");
+            if (solver != SolverVersionPacked || manifestSolver != solver)
+                return Reject($"manifest arithmeticProof solverVersion {m.ProofSolverVersion} != DLL rule identity solver {FormatSolver(solver)}");
+            if (!string.Equals(m.ProofSha256, identitySha, StringComparison.Ordinal))
+                return Reject($"manifest arithmeticProof {m.ProofSha256} != DLL rule identity digest {identitySha}");
+            if (required != null && !string.Equals(required, identitySha, StringComparison.Ordinal))
+                return Reject($"{RequiredShaEnv} {required} != DLL proof digest {identitySha}");
+            return Accept(AotProofState.ProofVerified,
+                          $"proof={identitySha} rule={m.ProofRuleId} rules={m.ProofRulesSha256} build={buildId:x16} features=0x{features:x} solver={m.ProofSolverVersion}");
+        }
+
+        static ManifestRead ReadManifest(string dllPath, out ProofManifest? manifest)
+        {
+            manifest = null;
+            string jsonPath;
+            try { jsonPath = Path.ChangeExtension(Path.GetFullPath(dllPath), ".json"); }
+            catch { return ManifestRead.Missing; }
+            if (!File.Exists(jsonPath)) return ManifestRead.Missing;
+            byte[] bytes;
+            try
+            {
+                if (new FileInfo(jsonPath).Length > (4L << 20)) return ManifestRead.Invalid;
+                bytes = File.ReadAllBytes(jsonPath);
+            }
+            catch (IOException) { return ManifestRead.Missing; }
+            catch (UnauthorizedAccessException) { return ManifestRead.Missing; }
+            catch { return ManifestRead.Invalid; }
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(bytes);
+                JsonElement root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) return ManifestRead.Invalid;
+                var m = new ProofManifest();
+                if (root.TryGetProperty("dllSha256", out JsonElement el))
+                {
+                    if (el.ValueKind != JsonValueKind.String) return ManifestRead.Invalid;
+                    string? sha = el.GetString();
+                    if (!IsLowerSha256(sha)) return ManifestRead.Invalid;
+                    m.DllSha256 = sha;
+                }
+                if (root.TryGetProperty("compilerVersion", out el))
+                {
+                    if (el.ValueKind != JsonValueKind.Number || !el.TryGetInt32(out int cv)) return ManifestRead.Invalid;
+                    m.HasCompilerVersion = true; m.CompilerVersion = cv;
+                }
+                if (root.TryGetProperty("buildId", out el))
+                {
+                    if (el.ValueKind != JsonValueKind.String || !TryParseHexU64(el.GetString(), out ulong b))
+                        return ManifestRead.Invalid;
+                    m.HasBuildId = true; m.BuildId = b;
+                }
+                if (root.TryGetProperty("ruleAbi", out el))
+                {
+                    if (el.ValueKind != JsonValueKind.Number || !el.TryGetInt32(out int a)) return ManifestRead.Invalid;
+                    m.HasRuleAbi = true; m.RuleAbi = a;
+                }
+                if (!TryReadBool(root, "incdecJcc", out m.IncDecJcc, out m.HasIncDecJcc)) return ManifestRead.Invalid;
+                if (!TryReadBool(root, "ruleStats", out m.RuleStats, out m.HasRuleStats)) return ManifestRead.Invalid;
+                if (!TryReadBool(root, "aluJcc", out m.AluJcc, out m.HasAluJcc)) return ManifestRead.Invalid;
+                if (!TryReadBool(root, "singlePage", out m.SinglePage, out m.HasSinglePage)) return ManifestRead.Invalid;
+                if (root.TryGetProperty("dllBytes", out el))
+                {
+                    if (el.ValueKind != JsonValueKind.Number || !el.TryGetInt64(out long n) || n < 0)
+                        return ManifestRead.Invalid;
+                    m.HasDllBytes = true; m.DllBytes = n;
+                }
+                if (root.TryGetProperty("pages", out el))
+                {
+                    if (el.ValueKind != JsonValueKind.Number || !el.TryGetInt64(out long n) || n < 0)
+                        return ManifestRead.Invalid;
+                    m.HasPages = true; m.Pages = n;
+                }
+                if (root.TryGetProperty("entries", out el))
+                {
+                    if (el.ValueKind != JsonValueKind.Number || !el.TryGetInt64(out long n) || n < 0)
+                        return ManifestRead.Invalid;
+                    m.HasEntries = true; m.Entries = n;
+                }
+                if (root.TryGetProperty("arithmeticProof", out el) && el.ValueKind != JsonValueKind.Null)
+                {
+                    if (el.ValueKind != JsonValueKind.Object) return ManifestRead.Invalid;
+                    if (!el.TryGetProperty("manifestSha256", out JsonElement shaEl) || shaEl.ValueKind != JsonValueKind.String)
+                        return ManifestRead.Invalid;
+                    string? proofSha = shaEl.GetString();
+                    if (!IsLowerSha256(proofSha) || IsZeroSha(proofSha!)) return ManifestRead.Invalid;
+                    if (!el.TryGetProperty("ruleId", out JsonElement ruleEl) || ruleEl.ValueKind != JsonValueKind.String ||
+                        string.IsNullOrEmpty(ruleEl.GetString())) return ManifestRead.Invalid;
+                    if (!el.TryGetProperty("runtimeVerified", out JsonElement rvEl) ||
+                        (rvEl.ValueKind != JsonValueKind.True && rvEl.ValueKind != JsonValueKind.False))
+                        return ManifestRead.Invalid;
+                    if (rvEl.GetBoolean()) return ManifestRead.Invalid;
+                    if (el.TryGetProperty("scope", out JsonElement scopeEl))
+                    {
+                        if (scopeEl.ValueKind != JsonValueKind.String) return ManifestRead.Invalid;
+                        m.ProofScope = scopeEl.GetString();
+                    }
+                    if (el.TryGetProperty("ruleIds", out JsonElement idsEl))
+                    {
+                        if (idsEl.ValueKind != JsonValueKind.Array) return ManifestRead.Invalid;
+                        var ids = new List<string>();
+                        foreach (JsonElement item in idsEl.EnumerateArray())
+                        {
+                            if (item.ValueKind != JsonValueKind.String) return ManifestRead.Invalid;
+                            string? rid = item.GetString();
+                            if (string.IsNullOrEmpty(rid)) return ManifestRead.Invalid;
+                            ids.Add(rid!);
+                        }
+                        m.ProofRuleIds = ids.ToArray();
+                    }
+                    if (el.TryGetProperty("rulesSha256", out JsonElement rshaEl))
+                    {
+                        if (rshaEl.ValueKind != JsonValueKind.String) return ManifestRead.Invalid;
+                        string? rsha = rshaEl.GetString();
+                        if (!IsLowerSha256(rsha) || IsZeroSha(rsha!)) return ManifestRead.Invalid;
+                        m.ProofRulesSha256 = rsha;
+                    }
+                    if (el.TryGetProperty("solverVersion", out JsonElement svEl))
+                    {
+                        if (svEl.ValueKind != JsonValueKind.String) return ManifestRead.Invalid;
+                        m.ProofSolverVersion = svEl.GetString();
+                    }
+                    m.ProofDeclared = true; m.ProofSha256 = proofSha; m.ProofRuleId = ruleEl.GetString();
+                }
+                manifest = m;
+                return ManifestRead.Ok;
+            }
+            catch (JsonException) { return ManifestRead.Invalid; }
+        }
+
+        static string? CheckDllDigest(string dllPath, ProofManifest manifest, bool requireSha)
+        {
+            long length;
+            try { length = new FileInfo(dllPath).Length; }
+            catch { return "cannot stat AOT DLL for digest check"; }
+            if (manifest.HasDllBytes && manifest.DllBytes != length)
+                return $"DLL size {length} != manifest dllBytes {manifest.DllBytes}";
+            if (manifest.DllSha256 == null)
+                return requireSha ? "manifest is missing dllSha256 for a proof-gated DLL" : null;
+            string? actual = TryHashFile(dllPath);
+            if (actual == null) return "cannot read AOT DLL for dllSha256 check";
+            if (!string.Equals(actual, manifest.DllSha256, StringComparison.Ordinal))
+                return $"DLL sha256 {actual} != manifest dllSha256 {manifest.DllSha256}";
+            return null;
+        }
+
+        static string? TryHashFile(string path)
+        {
+            try
+            {
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
+                                              1 << 16, FileOptions.SequentialScan);
+                return Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(fs));
+            }
+            catch { return null; }
+        }
+
+        static bool TryReadBool(JsonElement root, string name, out bool value, out bool present)
+        {
+            value = false; present = false;
+            if (!root.TryGetProperty(name, out JsonElement el)) return true;
+            present = true;
+            if (el.ValueKind == JsonValueKind.True) { value = true; return true; }
+            if (el.ValueKind == JsonValueKind.False) { value = false; return true; }
+            return false;
+        }
+
+        // Solver versions are packed as major<<16 | minor<<8 | patch, matching
+        // JitRuleIdentity.solver_version. Only the pinned 5.5.0 proof solver is accepted.
+        static bool TryParseSolverVersion(string? s, out uint packed)
+        {
+            packed = 0;
+            if (string.IsNullOrEmpty(s)) return false;
+            string[] parts = s.Split('.');
+            if (parts.Length != 3) return false;
+            if (!TryParseVersionPart(parts[0], 0xFFFF, out int major) ||
+                !TryParseVersionPart(parts[1], 0xFF, out int minor) ||
+                !TryParseVersionPart(parts[2], 0xFF, out int patch)) return false;
+            packed = (uint)((major << 16) | (minor << 8) | patch);
+            return true;
+        }
+
+        static bool TryParseVersionPart(string s, int max, out int value)
+        {
+            value = 0;
+            if (s.Length == 0 || s.Length > 5) return false;
+            foreach (char c in s) if (c < '0' || c > '9') return false;
+            if (!int.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out value)) return false;
+            return value <= max;
+        }
+
+        static string FormatSolver(uint v) => $"{v >> 16}.{(v >> 8) & 0xFF}.{v & 0xFF}";
+
+        static bool TryParseHexU64(string? s, out ulong value)
+        {
+            value = 0;
+            if (string.IsNullOrEmpty(s) || s.Length > 16) return false;
+            foreach (char c in s)
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+            return ulong.TryParse(s, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out value);
+        }
+
+        static bool IsLowerSha256(string? s)
+        {
+            if (s == null || s.Length != 64) return false;
+            foreach (char c in s)
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+            return true;
+        }
+
+        static bool IsZeroSha(string s)
+        {
+            foreach (char c in s) if (c != '0') return false;
+            return true;
+        }
+
+        static AotProofVerdict Accept(AotProofState state, string detail) => new(true, state, detail);
+        static AotProofVerdict Reject(string detail) => new(false, AotProofState.Rejected, detail);
+    }
+
+    internal string AotProofTag => aotLib != null ? aotLib.ProofDetail : "";
+
     static AotLibrary? TryLoadAot(string? explicitPath)
     {
         string? target;
@@ -178,7 +607,15 @@ internal sealed partial class Cpu
         uint[] meta = new uint[4];
         nint ctx = g3_aot_open(target, Environment.GetEnvironmentVariable("CHRIX_NO_DYNJIT") == "1" ? 1u : 0u, meta);
         if (ctx == IntPtr.Zero) return null;
-        return new AotLibrary(ctx, g3_aot_mod(ctx), meta[0], meta[1], meta[2] != 0, meta[3] != 0);
+        nint mod = g3_aot_mod(ctx);
+        // Proof tag gate: a rejected DLL is never entered; the checked C# path stays in charge.
+        AotProofVerdict verdict = AotProofGate.ValidateLoaded(target, mod, meta[0], meta[1]);
+        if (!verdict.Accepted)
+        {
+            Console.Error.WriteLine($"[aot-proof] rejected {target}: {verdict.Detail}");
+            return null;
+        }
+        return new AotLibrary(ctx, mod, meta[0], meta[1], meta[2] != 0, meta[3] != 0, verdict.State, verdict.Detail);
     }
 
     internal bool EnableAot(string? explicitPath = null, bool prefetch = false)

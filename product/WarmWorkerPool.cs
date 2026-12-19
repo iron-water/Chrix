@@ -74,9 +74,16 @@ internal sealed class WarmWorkerPool : IDisposable
         internal readonly uint Machine;
         internal readonly string RuntimeDir;
         internal readonly string? AotPath;
-        internal readonly uint WorkerPid;
+        internal uint WorkerPid;
         internal readonly CancellationTokenSource AbortCts = new();
+        internal string Epoch = "";
+        internal string Digest = "";
+        internal uint BrokerPid;
+        internal long ClaimedAtMs;
         int disposed;
+        int retired;
+
+        internal bool MarkRetired() => Interlocked.Exchange(ref retired, 1) == 0;
 
         internal StandbySlot(RuntimeOwner owner, nint session, AnonymousPipeServerStream actIn, AnonymousPipeServerStream actOut, uint machine, string runtimeDir, string? aotPath, uint workerPid)
         {
@@ -110,11 +117,13 @@ internal sealed class WarmWorkerPool : IDisposable
     readonly string? stageRoot;
     readonly ConcurrentQueue<StandbySlot> ready = new();
     readonly ConcurrentDictionary<uint, StandbySlot> activeClaimed = new();
+    readonly ConcurrentDictionary<string, uint> activeEpochs = new(StringComparer.Ordinal);
+    readonly long[] retireReasons = new long[32];
     readonly CancellationTokenSource stopCts = new();
     readonly SemaphoreSlim refillSignal = new(0, 16);
     readonly Task refillTask;
     int inFlightSpawns;
-    int totalSpawned, totalClaimed;
+    int totalSpawned, totalClaimed, totalRetired;
     bool disposed;
 
     internal int ReadyCount => ready.Count;
@@ -122,6 +131,52 @@ internal sealed class WarmWorkerPool : IDisposable
     internal int TargetSize => targetSize;
     internal int TotalSpawned => Volatile.Read(ref totalSpawned);
     internal int TotalClaimed => Volatile.Read(ref totalClaimed);
+    internal int TotalRetired => Volatile.Read(ref totalRetired);
+
+    void NoteRetire(WorkerRetirementReason reason)
+    {
+        Interlocked.Increment(ref totalRetired);
+        int i = (int)reason;
+        if ((uint)i < (uint)retireReasons.Length) Interlocked.Increment(ref retireReasons[i]);
+    }
+
+    void RetireSlot(StandbySlot slot, WorkerRetirementReason reason)
+    {
+        if (slot.MarkRetired()) NoteRetire(reason);
+        if (slot.Epoch.Length > 0 && activeEpochs.TryGetValue(slot.Epoch, out uint pid) && pid == slot.WorkerPid)
+            activeEpochs.TryRemove(slot.Epoch, out _);
+        slot.Dispose();
+    }
+
+    internal object RetirementStatus()
+    {
+        var reasons = new Dictionary<string, long>(StringComparer.Ordinal);
+        for (int i = 0; i < retireReasons.Length; i++)
+        {
+            long n = Volatile.Read(ref retireReasons[i]);
+            if (n > 0) reasons[WorkerRetirement.Describe((WorkerRetirementReason)i)] = n;
+        }
+        return new { totalRetired = TotalRetired, reasons, activeLeases = activeEpochs.Count };
+    }
+
+    static bool IsHex(string value, int length)
+    {
+        if (value.Length != length) return false;
+        foreach (char c in value)
+            if (!Uri.IsHexDigit(c)) return false;
+        return true;
+    }
+
+    static bool ValidClaimLease(string epoch, string digest, uint ram, string mode, string cmdline)
+    {
+        if (!IsHex(epoch, 32) || !IsHex(digest, 64)) return false;
+        if (mode is not ("interp" or "jit")) return false;
+        if (ram is < 48 or > 1536) return false;
+        if (cmdline.Length > 450) return false;
+        foreach (char c in cmdline)
+            if (c < ' ' || c > '~' || c == '"' || c == '\\') return false;
+        return true;
+    }
 
     internal WarmWorkerPool(string runtimeDir, uint machine, int targetSize, string? aotPath = null, bool allowElevated = false, string? stageRoot = null)
     {
@@ -235,18 +290,31 @@ internal sealed class WarmWorkerPool : IDisposable
         // Verify standby worker is still alive before activating.
         if (chrix_wait(slot.SessionHandle, 0, out _) != 258u /* WAIT_TIMEOUT */)
         {
-            slot.Dispose();
+            RetireSlot(slot, WorkerRetirementReason.StandbyExpired);
             TriggerRefill();
             return new { ok = false, error = "standby slot expired" };
         }
 
+        string epoch = "";
         try
         {
             uint ram = req.GetProperty("ram").GetUInt32();
             string digest = req.GetProperty("digest").GetString() ?? "";
             string cmdline = req.GetProperty("cmdline").GetString() ?? "";
             string mode = req.GetProperty("mode").GetString() ?? "";
-            string epoch = req.GetProperty("epoch").GetString() ?? "";
+            epoch = req.GetProperty("epoch").GetString() ?? "";
+            if (!ValidClaimLease(epoch, digest, ram, mode, cmdline))
+            {
+                RetireSlot(slot, WorkerRetirementReason.ClaimRejected);
+                TriggerRefill();
+                return new { ok = false, error = "warm pool invalid claim lease" };
+            }
+            if (!activeEpochs.TryAdd(epoch, 0))
+            {
+                RetireSlot(slot, WorkerRetirementReason.ClaimRejected);
+                TriggerRefill();
+                return new { ok = false, error = "warm pool lease already active" };
+            }
             nint brokerCin = (nint)req.GetProperty("cin").GetUInt64();
             nint brokerCout = (nint)req.GetProperty("cout").GetUInt64();
             nint brokerReq = (nint)req.GetProperty("req").GetUInt64();
@@ -275,7 +343,8 @@ internal sealed class WarmWorkerPool : IDisposable
                 out nuint cIn, out nuint cOut, out nuint cReq, out nuint cRsp, out nuint cInitrd, out nuint cRam,
                 out nuint brokerWait, out nuint localBrokerWait, out nuint cNetWake) == 0)
             {
-                slot.Dispose();
+                activeEpochs.TryRemove(epoch, out _);
+                RetireSlot(slot, WorkerRetirementReason.ActivationRefused);
                 TriggerRefill();
                 return new { ok = false, error = "standby activation refused" };
             }
@@ -301,6 +370,19 @@ internal sealed class WarmWorkerPool : IDisposable
             slot.ActIn.Dispose();
 
             chrix_query_worker_metrics_ex(slot.SessionHandle, out ulong appliedAff, out uint appliedPrio, out uint workerElev, out uint workerPid, out uint appliedIo, out uint wsBoost);
+            if (workerPid == 0)
+            {
+                activeEpochs.TryRemove(epoch, out _);
+                RetireSlot(slot, WorkerRetirementReason.ActivationRefused);
+                TriggerRefill();
+                return new { ok = false, error = "standby activation refused" };
+            }
+            slot.WorkerPid = workerPid;
+            slot.Epoch = epoch;
+            slot.Digest = digest;
+            slot.BrokerPid = verifiedClientPid;
+            slot.ClaimedAtMs = Environment.TickCount64;
+            activeEpochs[epoch] = workerPid;
             activeClaimed[workerPid] = slot;
             Interlocked.Increment(ref totalClaimed);
 
@@ -314,16 +396,19 @@ internal sealed class WarmWorkerPool : IDisposable
                 claimed = true,
                 workerWaitHandle = (ulong)brokerWait,
                 workerPid,
+                leaseEpoch = epoch,
                 appliedAffinity = appliedAff,
                 appliedPriority = appliedPrio,
                 workerElevated = workerElev,
                 appliedIoPriority = appliedIo,
-                workingSetBoosted = wsBoost
+                workingSetBoosted = wsBoost,
+                retiredTotal = TotalRetired
             };
         }
         catch (Exception ex)
         {
-            slot.Dispose();
+            if (epoch.Length > 0) activeEpochs.TryRemove(epoch, out _);
+            RetireSlot(slot, WorkerRetirementReason.ActivationRefused);
             TriggerRefill();
             return new { ok = false, error = ex.GetBaseException().Message };
         }
@@ -334,27 +419,37 @@ internal sealed class WarmWorkerPool : IDisposable
         if (activeClaimed.TryRemove(workerPid, out var slot))
         {
             // Dispose Job + AppContainer profile retirement asynchronously so the broker returns immediately.
-            _ = Task.Run(() => slot.Dispose());
-            return new { ok = true, released = true, workerPid };
+            _ = Task.Run(() => RetireSlot(slot, WorkerRetirementReason.Release));
+            return new { ok = true, released = true, workerPid, leaseEpoch = slot.Epoch };
         }
         return new { ok = true, released = false, workerPid };
     }
 
     void ReapClaimedSlot(StandbySlot slot, nint localBrokerWait)
     {
+        var reason = WorkerRetirementReason.WorkerExited;
         try
         {
             while (!slot.AbortCts.IsCancellationRequested)
             {
-                if (chrix_wait(slot.SessionHandle, 50, out _) != 258u) break;
-                if (localBrokerWait != 0 && WaitForSingleObject(localBrokerWait, 0) == 0u) break;
+                if (localBrokerWait != 0 && WaitForSingleObject(localBrokerWait, 0) == 0u)
+                {
+                    reason = WorkerRetirementReason.BrokerGone;
+                    break;
+                }
+                if (chrix_wait(slot.SessionHandle, 50, out _) != 258u)
+                {
+                    reason = WorkerRetirementReason.WorkerExited;
+                    break;
+                }
             }
+            if (slot.AbortCts.IsCancellationRequested) reason = WorkerRetirementReason.PoolDisposed;
         }
         finally
         {
             if (localBrokerWait != 0) CloseHandle(localBrokerWait);
             activeClaimed.TryRemove(slot.WorkerPid, out _);
-            slot.Dispose();
+            RetireSlot(slot, reason);
         }
     }
 
@@ -365,11 +460,12 @@ internal sealed class WarmWorkerPool : IDisposable
         stopCts.Cancel();
         try { refillSignal.Release(); } catch { }
         try { refillTask.Wait(3000); } catch { }
-        while (ready.TryDequeue(out var slot)) slot.Dispose();
+        while (ready.TryDequeue(out var slot)) RetireSlot(slot, WorkerRetirementReason.PoolDisposed);
         foreach (var kv in activeClaimed.ToArray())
         {
-            if (activeClaimed.TryRemove(kv.Key, out var s)) s.Dispose();
+            if (activeClaimed.TryRemove(kv.Key, out var s)) RetireSlot(s, WorkerRetirementReason.PoolDisposed);
         }
+        activeEpochs.Clear();
         refillSignal.Dispose();
         stopCts.Dispose();
     }

@@ -35,6 +35,9 @@ import tempfile
 import time
 from pathlib import Path
 
+from host_info import collect_environment
+from pair_stats import paired_summary
+
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 SRC_DIR = HERE / "src"
@@ -46,6 +49,7 @@ DEFAULT_ASSETS = ROOT / ".work" / "w13-aot" / "amd64-assets-git" / "manifest.jso
 DEFAULT_WORK = ROOT / ".work" / "p41-matrix"
 DEFAULT_DISTRO = "Ubuntu-26.04"
 EXPECTED_P32_AOT_SHA = "87112711ebfb651b6ad9762d76dfca564b27e0cf3a5f4649b50845e3a1b4dd91"
+STATES = ("cold", "warm", "persistent", "io-steady")
 
 
 def sha256_file(path: Path) -> str:
@@ -396,6 +400,11 @@ def parse_pm_result(text: str, expected_bench: str) -> dict | None:
                             out[k] = float(v)
                         except ValueError:
                             out[k] = v
+                if (not out.get('digest') or not out.get('unit') or
+                        any(not isinstance(out.get(k), (int, float)) or not math.isfinite(out[k])
+                            for k in ('ms', 'rate')) or out['ms'] <= 0 or out['rate'] < 0 or
+                        any(isinstance(v, float) and not math.isfinite(v) for v in out.values())):
+                    return None
                 return out
     return None
 
@@ -538,39 +547,32 @@ def define_benchmarks() -> list[dict]:
     ]
 
 
-def run_wsl_reference(spec: dict, artifacts: dict, distro: str, rounds: int, share_dir: Path, use_drvfs: bool = False) -> dict:
+def translate_wsl_command(command: str, spec: dict, artifacts: dict, share_dir: Path, use_drvfs: bool = False) -> str:
     w_bin = artifacts.get("wsl_native_opt") or "$HOME/.cache/chrix_p41_opt/pm"
-    cmd = spec["guest_cmd"].replace("/opt/pm", w_bin)
+    cmd = command.replace("/opt/pm", w_bin)
     if spec.get("share_rw"):
         target = win_to_wsl(share_dir) if use_drvfs else "$HOME/.cache/chrix_p41_io_ref"
         cmd = cmd.replace("/mnt/host", target)
         cmd = f'mkdir -p "{target}" && {cmd}'
     elif spec["bench"].startswith("cc1_"):
-        cmd = f'mkdir -p "$HOME/.cache/chrix_p41_cc1" && {cmd.replace("/tmp/cc1out", "$HOME/.cache/chrix_p41_cc1")}'
+        cmd = cmd.replace("/tmp/cc1out", "$HOME/.cache/chrix_p41_cc1")
+        cmd = f'mkdir -p "$HOME/.cache/chrix_p41_cc1" && {cmd}'
+    return cmd
 
-    samples = []
-    for rnd in range(rounds + 1):  # 0 = warmup, 1..rounds = measured
-        t0 = time.perf_counter()
-        p = run_wsl(distro, cmd, timeout=180, check=False)
-        wall_ms = (time.perf_counter() - t0) * 1000.0
-        parsed = parse_pm_result(p.stdout, spec["bench"])
-        if rnd == 0:
-            if p.returncode != 0 or parsed is None:
-                samples.append({"round": 0, "warmup": True, "ok": False, "rc": p.returncode, "stderr": p.stderr[-400:], "stdout": p.stdout[-400:]})
-            continue
-        if p.returncode == 0 and parsed is not None:
-            extra = {k: v for k, v in parsed.items() if k not in ("bench", "ms", "rate", "unit", "digest", "raw")}
-            samples.append({
-                "round": rnd, "ok": True, "rc": 0,
-                "ms": parsed["ms"], "rate": parsed["rate"], "unit": parsed["unit"],
-                "digest": parsed["digest"], "wallMs": round(wall_ms, 1), "extra": extra,
-            })
-        else:
-            samples.append({
-                "round": rnd, "ok": False, "rc": p.returncode,
-                "wallMs": round(wall_ms, 1), "stderr": p.stderr[-400:], "stdout": p.stdout[-400:],
-            })
-    return summarize_samples(samples)
+
+def wsl_sample(spec: dict, artifacts: dict, distro: str, share_dir: Path, use_drvfs: bool = False) -> dict:
+    cmd = translate_wsl_command(spec["guest_cmd"], spec, artifacts, share_dir, use_drvfs)
+
+    t0 = time.perf_counter()
+    p = run_wsl(distro, cmd, timeout=180, check=False)
+    wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    parsed = parse_pm_result(p.stdout, spec["bench"])
+    if p.returncode or parsed is None:
+        return {"ok": False, "rc": p.returncode, "wallMs": wall_ms,
+                "stderr": p.stderr, "stdout": p.stdout}
+    extra = {k: v for k, v in parsed.items() if k not in ("bench", "ms", "rate", "unit", "digest", "raw")}
+    return {"ok": True, "rc": 0, "ms": parsed["ms"], "rate": parsed["rate"],
+            "unit": parsed["unit"], "digest": parsed["digest"], "wallMs": wall_ms, "extra": extra}
 
 
 def run_chrix_single_boot(
@@ -637,8 +639,7 @@ def run_chrix_single_boot(
             return {
                 "ok": False, "rc": -1, "error": f"timeout after {timeout + 30}s",
                 "wallMs": round((time.perf_counter() - t0) * 1000.0, 1),
-                "stdout": (exc.stdout or "")[-500:] if isinstance(exc.stdout, str) else "",
-                "stderr": (exc.stderr or "")[-500:] if isinstance(exc.stderr, str) else "",
+                "stdout": captured_text(exc.stdout), "stderr": captured_text(exc.stderr),
             }
 
         combined = p.stdout + "\n" + p.stderr
@@ -674,6 +675,7 @@ def run_chrix_single_boot(
                 f"digest={parsed.get('digest') if parsed else None} expected={expected_digest}"
             )
             res["logTail"] = combined.splitlines()[-25:]
+            res.update(stdout=p.stdout, stderr=p.stderr)
         elif KEEP_LOG:
             res["logTail"] = [l for l in combined.splitlines() if l.startswith(("[devices]", "[broker]"))]
         return res
@@ -690,295 +692,733 @@ def jitcache_dir_info(jdir: Path) -> dict:
     }
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--runtime", type=Path, default=DEFAULT_RUNTIME, help="Chrix runtime dir (default .work/p32-rt)")
-    ap.add_argument("--assets", type=Path, default=DEFAULT_ASSETS, help="amd64 assets manifest.json")
-    ap.add_argument("--work-dir", type=Path, default=DEFAULT_WORK, help="Scratch directory for compiled ELFs/overlay")
-    ap.add_argument("--distro", default=DEFAULT_DISTRO, help="WSL2 reference distro")
-    ap.add_argument("--rounds", type=int, default=3, help="Measured rounds per mode (in addition to 1 warmup)")
-    ap.add_argument("--only", default="", help="Comma-separated substring filter on benchmark ids")
-    ap.add_argument("--skip-build", action="store_true", help="Reuse already-built binaries and bench-overlay.ext4")
-    ap.add_argument("--out", type=Path, default=None, help="JSON report output path")
-    ap.add_argument("--admin-opt-in", action="store_true", help="Pass --admin-opt-in to chrix boot (required when this shell is elevated)")
-    ap.add_argument("--keep-log", action="store_true", help="Keep the [devices]/[broker] log tail for successful boots too")
-    ap.add_argument("--ninep-msize", type=int, default=0, help="A/B knob: remount /mnt/host with this 9P msize before share_rw benchmarks (0 = boot default)")
-    args = ap.parse_args()
-    global ADMIN_OPT_IN
-    ADMIN_OPT_IN = args.admin_opt_in
-    global KEEP_LOG
-    KEEP_LOG = args.keep_log
+def captured_text(value):
+    return value.decode('utf-8', 'replace') if isinstance(value, bytes) else value or ''
 
-    rt = args.runtime.resolve()
-    cli = rt / "chrix.exe"
-    rt_worker = rt / "worker"
-    aot_dll = rt / "x64" / "chrix-aot.dll"
-    if not cli.is_file() or not aot_dll.is_file():
-        print(f"ERROR: missing runtime files under {rt}", file=sys.stderr)
-        return 2
-    aot_sha = sha256_file(aot_dll)
-    worker_aot_sha = sha256_file(rt_worker / "chrix-aot.dll") if (rt_worker / "chrix-aot.dll").is_file() else ""
-    print(f"[runtime] {rt}")
-    print(f"[runtime] x64/chrix-aot.dll sha256={aot_sha} (expected p32={EXPECTED_P32_AOT_SHA}, match={aot_sha == EXPECTED_P32_AOT_SHA})")
 
-    assets_manifest_path = args.assets.resolve()
-    assets_dir = assets_manifest_path.parent
-    manifest = json.loads(assets_manifest_path.read_text(encoding="utf-8"))
-    base_cpio = assets_dir / manifest["Initrd"]
+def sample(call, expected=None):
+    try:
+        row = call()
+    except subprocess.TimeoutExpired as exc:
+        return {'ok': False, 'error': f'timeout after {exc.timeout}s', 'rc': -1,
+                'stdout': captured_text(exc.stdout), 'stderr': captured_text(exc.stderr)}
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {'ok': False, 'error': str(exc), 'rc': None}
+    if row['ok'] and (not row.get('digest') or (expected is not None and row['digest'] != expected)):
+        row.update(ok=False, error=f"digest={row.get('digest')} expected={expected}")
+    return row
 
-    work_dir = args.work_dir.resolve()
-    work_dir.mkdir(parents=True, exist_ok=True)
-    if args.skip_build and (work_dir / "bench-overlay.ext4").is_file():
-        bin_dir = work_dir / "stage" / "upper" / "opt" / "pm"
-        w_bin = win_to_wsl(bin_dir)
-        r_sync = run_wsl(
-            args.distro,
-            f'WSL_OPT="$HOME/.cache/chrix_p41_opt/pm" && rm -rf "$WSL_OPT" && mkdir -p "$HOME/.cache/chrix_p41_opt" && cp -a "{w_bin}" "$WSL_OPT" && echo "WSL_OPT=$WSL_OPT"',
-            timeout=60,
-            check=True,
+
+def collect_mode(state, rounds, reference, candidate, digest, checkpoint):
+    """One independent reference per measured boot. Do not pool cold and warm."""
+    state.update(status='running', pairs=[])
+    for number in range(1, rounds + 1):
+        order = ['wsl2', 'chrix'] if number % 2 else ['chrix', 'wsl2']
+        pair = {'round': number, 'order': order}
+        state['pairs'].append(pair)
+        for backend in order:
+            row = sample(reference if backend == 'wsl2' else candidate, digest)
+            row['round'] = number
+            pair[backend] = row
+            checkpoint()
+    state['statistics'] = paired_summary(state['pairs'])
+    stats = state['statistics']
+    invalid = stats['invalidRounds'] or (rounds >= 10 and not stats['eligible'])
+    state['status'] = 'failed' if invalid else 'complete'
+    return tuple(summarize_samples([p[name] for p in state['pairs']]) for name in ('wsl2', 'chrix'))
+
+
+def expand_live_command(template: str, spec: dict) -> str:
+    cmd = template or spec['guest_cmd']
+    return (cmd.replace('{guest_cmd}', spec['guest_cmd'])
+               .replace('{bench}', spec['bench'])
+               .replace('{id}', spec['id']))
+
+
+def share_slot(share_dir: Path) -> str:
+    anchor = Path(share_dir).resolve().anchor
+    if len(anchor) == 3 and anchor[1] == ':' and anchor[0].isalpha():
+        return anchor[0].lower()
+    return 'host'
+
+
+def chrix_live_command(command: str, spec: dict, share_dir) -> str:
+    if spec.get('share_rw') and share_dir is not None:
+        return command.replace('/mnt/host', '/mnt/' + share_slot(Path(share_dir)))
+    return command
+
+
+def normalized_digest(text: str) -> str:
+    normalized = (text or '').replace('\r\n', '\n').replace('\r', '\n').strip()
+    return hashlib.sha256(normalized.encode('utf-8', 'replace')).hexdigest()
+
+
+class WslLiveSession:
+    """Long-lived WSL2 bash process: the persistent/steady-state reference."""
+
+    def __init__(self, args, spec, artifacts, share, command, expected_digest=None):
+        self.args = args
+        self.spec = spec
+        self.artifacts = artifacts
+        self.share = share
+        self.command = command
+        self.expected_digest = expected_digest
+        self.proc = None
+        self.executions = 0
+        self._seq = 0
+
+    def start(self):
+        self.proc = subprocess.Popen(
+            ['wsl', '-d', self.args.distro, '--exec', 'bash', '--noprofile', '--norc'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding='utf-8', errors='replace',
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        ready = self._run('printf __PM_WSL_READY__')
+        if not ready['ok'] or '__PM_WSL_READY__' not in ready.get('output', ''):
+            raise RuntimeError('WSL2 persistent shell did not become ready: ' + ready.get('output', '')[-200:])
+        return self
+
+    def _run(self, command, timeout=180):
+        self._seq += 1
+        marker = f'__PM_END_{os.getpid()}_{self._seq}__'
+        script = "{ " + command + "\n}; printf '\\n" + marker + "%d\\n' $?\n"
+        t0 = time.perf_counter()
+        self.proc.stdin.write(script)
+        self.proc.stdin.flush()
+        lines = []
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                raise RuntimeError('WSL2 persistent shell closed unexpectedly')
+            if line.startswith(marker):
+                raw_rc = line[len(marker):].strip()
+                rc = int(raw_rc) if raw_rc.lstrip('-').isdigit() else 1
+                break
+            lines.append(line)
+        ms = (time.perf_counter() - t0) * 1000.0
+        output = ''.join(lines)
+        if output.endswith('\n'):
+            output = output[:-1]
+        return {'ok': rc == 0, 'rc': rc, 'ms': round(max(ms, 0.001), 3),
+                'hostMs': round(ms, 3), 'output': output}
+
+    def exec(self, command, timeout=180):
+        self.executions += 1
+        return self._run(command, timeout)
+
+    def evidence(self):
+        return {'kind': 'wsl2-live-bash', 'boots': 0, 'executions': self.executions,
+                'persistentShell': True}
+
+    def close(self):
+        if self.proc is None:
+            return
+        try:
+            if self.proc.poll() is None:
+                self.proc.stdin.write('exit\n')
+                self.proc.stdin.flush()
+                try:
+                    self.proc.wait(10)
+                except subprocess.TimeoutExpired:
+                    self.proc.terminate()
+                    self.proc.wait(10)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+        finally:
+            for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except OSError:
+                    pass
+            self.proc = None
+
+
+class ChrixLiveSession:
+    """Product-runner live guest session: chrix create/start/session/stop."""
+
+    def __init__(self, args, artifacts, manifest, spec, work, share, command, expected_digest=None):
+        self.args = args
+        self.artifacts = artifacts
+        self.manifest = manifest
+        self.spec = spec
+        self.work = Path(work)
+        self.share = share
+        self.command = command
+        self.expected_digest = expected_digest
+        self.proc = None
+        self.sess = None
+        self.env = None
+        self.dir = None
+        self.name = None
+        self.boots = 0
+        self.executions = 0
+        self.persistent_shell = False
+        self._seq = 0
+        self._log = None
+
+    def _cli(self):
+        return str(self.args.runtime / 'chrix.exe')
+
+    def start(self):
+        self.dir = Path(tempfile.mkdtemp(prefix=f"pm-live-{self.spec['id']}-", dir=str(self.work)))
+        home = self.dir / 'home'
+        home.mkdir()
+        assets_dir = self.args.assets.parent
+        blank = Path(self.artifacts['overlay']).resolve()
+        manifest = dict(self.manifest)
+        manifest.update(
+            Version=manifest.get('Version', 1),
+            Architecture=manifest.get('Architecture', 'amd64'),
+            Initrd=str((assets_dir / self.manifest['Initrd']).resolve()),
+            InitrdSha=self.manifest.get('InitrdSha', ''),
+            Root=str((assets_dir / self.manifest['Root']).resolve()),
+            RootSha=self.manifest['RootSha'],
+            Blank=str(blank),
+            BlankSha=sha256_file(blank),
         )
-        wsl_opt = next((ln.split("=", 1)[1].strip() for ln in r_sync.stdout.splitlines() if ln.startswith("WSL_OPT=")), "$HOME/.cache/chrix_p41_opt/pm")
-        artifacts = {
-            "overlay": work_dir / "bench-overlay.ext4",
-            "bin_dir": bin_dir,
-            "lib_dir": bin_dir / "lib",
-            "csrc_dir": bin_dir / "src",
-            "wsl_native_opt": wsl_opt,
-            "gcc_info": "reused",
-            "binaries": {
-                n: sha256_file(bin_dir / n)
-                for n in ("pm_vec", "pm_crypto", "pm_cpu_db", "pm_mem_io", "pm_compile", "cc1")
-                if (bin_dir / n).is_file()
-            },
-        }
-    else:
-        print("[build] Compiling C benchmarks, verifying emitted ISA, staging cc1 + 16 C units + ext4 ...", flush=True)
-        artifacts = build_artifacts(work_dir, args.distro)
-    print(f"[build] ready: {artifacts['gcc_info']}", flush=True)
+        live_manifest = self.dir / 'live-assets.json'
+        live_manifest.write_text(json.dumps(manifest, indent=2), encoding='utf-8')
+        env = {k: v for k, v in os.environ.items()
+               if not k.upper().startswith(('CHRIX_', 'KW_', 'UNKERNEL_', 'DOTNET_'))}
+        env['CHRIX_HOME'] = str(home)
+        env['CHRIX_RUNTIME'] = str(self.args.runtime / 'worker')
+        env['CHRIX_ASSETS'] = str(live_manifest)
+        self.env = env
+        base = re.sub(r'[^a-z0-9-]', '-', self.spec['id'].lower()).strip('-') or 'bench'
+        self.name = ('pm-' + base[:26] + '-' + os.urandom(2).hex())[:40]
+        profile = 'trusted' if self.spec.get('share_rw') else 'restricted'
+        create = [self._cli(), 'create', self.name, profile, '--arch', 'amd64', '--offline',
+                  '--ram', str(self.spec['ram']), '--cpus', str(self.spec['cpus'])]
+        if self.spec.get('share_rw') and self.share is not None:
+            create += ['--share-rw', str(self.share)]
+        p = subprocess.run(create, cwd=self.dir, env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=180,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        if p.returncode != 0:
+            raise RuntimeError(f'chrix create failed rc={p.returncode}: {(p.stderr or p.stdout)[-400:]}')
+        self._log = (self.dir / 'start.log').open('xb')
+        self.proc = subprocess.Popen(
+            [self._cli(), 'start', self.name, 'jit', '--ram', str(self.spec['ram']), '--cpus', str(self.spec['cpus'])],
+            cwd=self.dir, env=env, stdin=subprocess.DEVNULL, stdout=self._log,
+            stderr=subprocess.STDOUT, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        deadline = time.monotonic() + 180
+        ready = False
+        while time.monotonic() < deadline and self.proc.poll() is None:
+            r = subprocess.run([self._cli(), 'exec', self.name, 'printf chrix-ready', '--timeout', '4'],
+                               cwd=self.dir, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                               timeout=30, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            if r.returncode == 0 and r.stdout.strip() == b'chrix-ready':
+                ready = True
+                break
+            time.sleep(0.3)
+        if not ready:
+            raise RuntimeError(f'live guest did not become ready (rc={self.proc.poll()})')
+        self.boots = 1
+        self.sess = subprocess.Popen(
+            [self._cli(), 'session', self.name, '--shell'], cwd=self.dir, env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding='utf-8', errors='replace',
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        ping = self._rpc({'op': 'ping'})
+        if not ping.get('ok') or not ping.get('persistentShell'):
+            raise RuntimeError('chrix session ping failed')
+        self.persistent_shell = True
+        return self
 
+    def _rpc(self, obj):
+        self._seq += 1
+        payload = dict(obj)
+        payload.setdefault('id', self._seq)
+        line = json.dumps(payload, separators=(',', ':')) + '\n'
+        t0 = time.perf_counter()
+        self.sess.stdin.write(line)
+        self.sess.stdin.flush()
+        response = self.sess.stdout.readline()
+        ms = (time.perf_counter() - t0) * 1000.0
+        if not response:
+            err = ''
+            try:
+                err = self.sess.stderr.read()[:400]
+            except (OSError, ValueError):
+                pass
+            raise RuntimeError(f'chrix session closed unexpectedly: {err}')
+        try:
+            data = json.loads(response)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f'chrix session returned invalid JSON: {response[:200]}') from exc
+        data['_hostMs'] = round(max(ms, 0.001), 3)
+        return data
+
+    def exec(self, command, timeout=120):
+        self.executions += 1
+        resp = self._rpc({'op': 'exec', 'command': command,
+                          'timeout': int(min(max(timeout, 1), 120)), 'shell': True})
+        host_ms = resp.pop('_hostMs', 0.0)
+        if 'error' in resp:
+            return {'ok': False, 'rc': None, 'ms': host_ms, 'hostMs': host_ms,
+                    'error': str(resp['error']), 'output': ''}
+        output = resp.get('output', '') or ''
+        rc = resp.get('exit')
+        res = {'ok': rc == 0, 'rc': rc, 'ms': host_ms, 'hostMs': host_ms,
+               'elapsedMs': resp.get('elapsedMs'), 'output': output}
+        if rc != 0:
+            res['error'] = f'exit {rc}'
+        return res
+
+    def evidence(self):
+        return {'kind': 'chrix-live-session', 'boots': self.boots, 'executions': self.executions,
+                'persistentShell': self.persistent_shell, 'guestName': self.name, 'command': self.command}
+
+    def close(self):
+        try:
+            if self.sess is not None:
+                try:
+                    if self.sess.poll() is None:
+                        self._rpc({'op': 'close'})
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                    pass
+                try:
+                    self.sess.stdin.close()
+                except (OSError, ValueError):
+                    pass
+                try:
+                    self.sess.wait(10)
+                except subprocess.TimeoutExpired:
+                    self.sess.terminate()
+                    self.sess.wait(10)
+                self.sess = None
+        finally:
+            try:
+                if self.proc is not None:
+                    if self.proc.poll() is None and self.name:
+                        try:
+                            subprocess.run([self._cli(), 'stop', self.name], cwd=self.dir, env=self.env,
+                                           stdin=subprocess.DEVNULL, capture_output=True, timeout=230,
+                                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+                        try:
+                            self.proc.wait(30)
+                        except subprocess.TimeoutExpired:
+                            self.proc.terminate()
+                            self.proc.wait(10)
+                    self.proc = None
+            finally:
+                if self._log is not None:
+                    try:
+                        self._log.close()
+                    except OSError:
+                        pass
+                    self._log = None
+
+
+def live_probe(session, command, spec, expected_digest, state_name):
+    try:
+        raw = session.exec(command)
+    except subprocess.TimeoutExpired as exc:
+        return {'ok': False, 'rc': -1, 'error': f'timeout after {exc.timeout}s',
+                'stdout': captured_text(exc.stdout), 'stderr': captured_text(exc.stderr)}
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {'ok': False, 'rc': None, 'error': str(exc)}
+    if not isinstance(raw, dict):
+        return {'ok': False, 'rc': None, 'error': 'session returned no sample'}
+    if not raw.get('ok'):
+        out = {'ok': False, 'rc': raw.get('rc'), 'error': raw.get('error', 'session sample failed')}
+        if raw.get('ms') is not None:
+            out['wallMs'] = raw.get('ms')
+        if raw.get('output'):
+            out['stdout'] = str(raw.get('output'))[-4000:]
+        return out
+    output = raw.get('output', '') or ''
+    parsed = parse_pm_result(output, spec['bench'])
+    if state_name == 'io-steady':
+        if parsed is None:
+            return {'ok': False, 'rc': raw.get('rc', 0), 'error': 'PM_RESULT missing in steady-state output',
+                    'stdout': output[-4000:]}
+        extra = {k: v for k, v in parsed.items() if k not in ('bench', 'ms', 'rate', 'unit', 'digest', 'raw')}
+        if raw.get('elapsedMs') is not None:
+            extra['sessionElapsedMs'] = raw['elapsedMs']
+        row = {'ok': True, 'rc': raw.get('rc', 0), 'ms': parsed['ms'], 'rate': parsed['rate'],
+               'unit': parsed['unit'], 'digest': parsed['digest'], 'wallMs': raw.get('ms', parsed['ms'])}
+        if extra:
+            row['extra'] = extra
+        return row
+    digest = parsed['digest'] if parsed is not None else normalized_digest(output)
+    row = {'ok': True, 'rc': raw.get('rc', 0), 'ms': raw.get('ms', 0.001),
+           'hostMs': raw.get('hostMs', raw.get('ms', 0.001)), 'digest': digest, 'unit': 'ms'}
+    if parsed is not None:
+        extra = {k: v for k, v in parsed.items() if k not in ('bench', 'ms', 'rate', 'unit', 'digest', 'raw')}
+        extra['commandMs'] = parsed['ms']
+        row['rate'] = parsed['rate']
+        row['extra'] = extra
+    return row
+
+
+def collect_live_state(state, rounds, reference_session, guest_session, reference_cmd, guest_cmd,
+                       digest, checkpoint, state_name, spec):
+    for number in range(1, rounds + 1):
+        order = ['wsl2', 'chrix'] if number % 2 else ['chrix', 'wsl2']
+        pair = {'round': number, 'order': order}
+        state['pairs'].append(pair)
+        for backend in order:
+            session = reference_session if backend == 'wsl2' else guest_session
+            command = reference_cmd if backend == 'wsl2' else guest_cmd
+            row = sample(lambda s=session, c=command: live_probe(s, c, spec, digest, state_name), digest)
+            row['round'] = number
+            pair[backend] = row
+            checkpoint()
+    state['statistics'] = paired_summary(state['pairs'])
+    stats = state['statistics']
+    invalid = bool(stats['invalidRounds']) or (rounds >= 10 and not stats['eligible'])
+    evidence = guest_session.evidence()
+    problems = []
+    if evidence.get('executions', 0) < rounds:
+        problems.append(f'executions={evidence.get("executions")} < rounds={rounds}')
+    if evidence.get('boots') != 1:
+        problems.append(f'single guest process required (boots={evidence.get("boots")})')
+    if problems:
+        invalid = True
+        state['error'] = '; '.join(problems)
+    state['status'] = 'failed' if invalid else 'complete'
+
+
+def measure_live_state(entry, state, spec, args, artifacts, manifest, work, share, checkpoint, state_name, template):
+    if args.rounds < 2:
+        state.update(status='failed',
+                     error=f'{state_name} requires at least 2 repeated samples in one guest process (got {args.rounds})')
+        checkpoint()
+        return
+    command = expand_live_command(template, spec)
+    reference_cmd = translate_wsl_command(command, spec, artifacts, share)
+    guest_cmd = chrix_live_command(command, spec, share)
+    state.update(status='running', pairs=[])
+    reference = None
+    guest = None
+    try:
+        reference = WslLiveSession(args, spec, artifacts, share, reference_cmd)
+        reference.start()
+        guest = ChrixLiveSession(args, artifacts, manifest, spec, work, share, guest_cmd)
+        guest.start()
+        warm_ref = sample(lambda: live_probe(reference, reference_cmd, spec, None, state_name))
+        state['warmup'] = warm_ref
+        warm_guest = sample(lambda: live_probe(guest, guest_cmd, spec, None, state_name))
+        state['guestWarmup'] = warm_guest
+        checkpoint()
+        if not warm_ref['ok'] or not warm_guest['ok']:
+            state.update(status='failed', error='live warmup failed')
+            return
+        if warm_ref.get('digest') != warm_guest.get('digest'):
+            state.update(status='failed', error='live warmup digest mismatch')
+            return
+        digest = warm_ref['digest']
+        state['session'] = {**guest.evidence(),
+                            'referenceKind': reference.evidence().get('kind'),
+                            'command': command}
+        collect_live_state(state, args.rounds, reference, guest, reference_cmd, guest_cmd,
+                           digest, checkpoint, state_name, spec)
+        evidence = guest.evidence()
+        state['session'].update(boots=evidence.get('boots'), executions=evidence.get('executions'),
+                                persistentShell=evidence.get('persistentShell'))
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        state.update(status='failed', error=f'{type(exc).__name__}: {exc}')
+    finally:
+        for session in (guest, reference):
+            if session is not None:
+                try:
+                    session.close()
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                    pass
+        checkpoint()
+
+
+def state_completeness(state, rounds, profile, state_name):
+    reasons = []
+    if not isinstance(state, dict):
+        return ['state_missing']
+    if state.get('status') != 'complete':
+        reasons.append(f'status={state.get("status")}')
+    pairs = state.get('pairs')
+    if not isinstance(pairs, list) or len(pairs) != rounds:
+        reasons.append(f'pairs={len(pairs) if isinstance(pairs, list) else "missing"} expected={rounds}')
+    stats = state.get('statistics')
+    if not isinstance(stats, dict):
+        reasons.append('statistics_missing')
+    else:
+        if stats.get('invalidRounds'):
+            reasons.append(f'invalid_rounds={len(stats.get("invalidRounds"))}')
+        if stats.get('validPairs') != rounds:
+            reasons.append(f'validPairs={stats.get("validPairs")} expected={rounds}')
+        if stats.get('totalRounds') != rounds:
+            reasons.append(f'totalRounds={stats.get("totalRounds")} expected={rounds}')
+        if profile != 'diagnostic' and stats.get('eligible') is not True:
+            reasons.append('not_eligible')
+        if rounds >= 10:
+            if not isinstance(stats.get('ratioMedian'), (int, float)):
+                reasons.append('ratioMedian_missing')
+            if not isinstance(stats.get('ratioP95'), (int, float)):
+                reasons.append('ratioP95_missing')
+            ci = stats.get('ratioCI95')
+            if not (isinstance(ci, list) and len(ci) == 2
+                    and all(isinstance(x, (int, float)) for x in ci)):
+                reasons.append('ratioCI95_missing')
+    if state_name in ('persistent', 'io-steady'):
+        if rounds < 2:
+            reasons.append('single_sample_not_allowed')
+        session = state.get('session')
+        if not isinstance(session, dict):
+            reasons.append('session_evidence_missing')
+        else:
+            if not (isinstance(session.get('kind'), str) and session['kind'].strip()):
+                reasons.append('session_kind_missing')
+            if not (isinstance(session.get('command'), str) and session['command'].strip()):
+                reasons.append('session_command_missing')
+            if session.get('boots') != 1:
+                reasons.append(f'session_boots={session.get("boots")} expected=1')
+            executions = session.get('executions')
+            if not isinstance(executions, int) or executions < rounds:
+                reasons.append(f'session_executions={executions} expected>={rounds}')
+            if session.get('persistentShell') is not True:
+                reasons.append('persistent_shell_not_confirmed')
+    return reasons
+
+
+def entry_completeness(entry, rounds, profile):
+    result = {}
+    for name in STATES:
+        reasons = state_completeness(entry['states'][name], rounds, profile, name)
+        result[name] = {'ok': not reasons, 'reasons': reasons}
+    return result
+
+
+def measure(entry, spec, args, artifacts, manifest, work, share, checkpoint):
+    def reference():
+        return wsl_sample(spec, artifacts, args.distro, share)
+
+    first = entry['referenceWarmup'] = sample(reference)
+    checkpoint()
+    if not first['ok']:
+        entry['error'] = 'reference warmup failed'
+        return
+    digest = entry['expectedDigest'] = first['digest']
+    if args.reference_only or spec.get('share_rw'):
+        filesystems = []
+        if args.reference_only:
+            filesystems.append(False)
+        if spec.get('share_rw'):
+            filesystems.append(True)
+        for drvfs in filesystems:
+            key = 'wsl2DrvFs9p' if drvfs else 'wsl2'
+            rows = []
+            if drvfs:
+                entry['drvfsWarmup'] = sample(lambda: wsl_sample(spec, artifacts, args.distro, share, True), digest)
+                if not entry['drvfsWarmup']['ok']:
+                    entry['error'] = 'DrvFs warmup failed'
+                    return
+            for i in range(1, args.rounds + 1):
+                row = sample(lambda: wsl_sample(spec, artifacts, args.distro, share, drvfs), digest)
+                rows.append(dict(row, round=i))
+                entry[key] = summarize_samples(rows)
+                checkpoint()
+            if entry[key]['failedCount']:
+                entry['error'] = f'{key} failed or inconsistent oracle'
+                return
+    if args.reference_only:
+        entry['referencePassed'] = True
+        return
+
+    remount = ''
+    if spec.get('share_rw') and args.ninep_msize > 0:
+        remount = (f'umount /mnt/host\nmount -t 9p -o rw,nosuid,nodev,noexec,trans=virtio,version=9p2000.L,cache=none,msize={args.ninep_msize} host /mnt/host\n'
+                   "grep ' /mnt/host ' /proc/mounts\n")
+    script = f"#!/bin/sh\nset -e\n{remount}{spec['guest_cmd']}\n"
+    cpio, job_sha = build_job_cpio(args.assets.parent / manifest['Initrd'], script, work / 'job.cpio')
+    entry['jobSha256'] = job_sha
+    warm = work / 'jitcache'
+
+    def boot(mode, telemetry=False):
+        return run_chrix_single_boot(
+            args.runtime / 'chrix.exe', args.runtime / 'worker', args.assets.parent, manifest,
+            artifacts['overlay'], cpio, job_sha, spec, work, mode, warm if mode == 'warm' else None,
+            telemetry, share if spec.get('share_rw') else None, digest)
+
+    for mode in ('cold', 'warm'):
+        state = entry['states'][mode]
+        state['warmup'] = sample(lambda: boot(mode), digest)
+        if mode == 'warm':
+            info = entry['jitcacheDir'] = jitcache_dir_info(warm)
+            if not info['totalBytes']:
+                state['error'] = 'no cache materialized by fill boot'
+        if not state['warmup']['ok'] or 'error' in state:
+            state['status'] = 'failed'
+            checkpoint()
+            continue
+        ref, guest = collect_mode(state, args.rounds, reference, lambda: boot(mode), digest, checkpoint)
+        label = mode.title()
+        entry['wsl2' if mode == 'cold' else 'wsl2Warm'] = ref
+        entry[f'chrix{label}Jitcache'] = guest
+        # Preserve the diagnostic ratio of medians separately from paired statistics.
+        entry[f'ratio{label}VsWsl2'] = (round(guest['msMedian'] / ref['msMedian'], 2)
+                                       if state['status'] == 'complete' else None)
+        if mode == 'warm' and entry.get('wsl2DrvFs9p') and state['status'] == 'complete':
+            entry['ratioWarmVsWsl2DrvFs9p'] = round(guest['msMedian'] / entry['wsl2DrvFs9p']['msMedian'], 2)
+    for mode in ('cold', 'warm'):
+        state = entry['states'][mode]
+        if state['status'] != 'complete':
+            continue
+        telemetry = entry['telemetry' + mode.title()] = sample(lambda: boot(mode, True), digest)
+        if not telemetry['ok'] or not telemetry.get('telemetry', {}).get('x64Stats'):
+            state.update(status='failed', error='telemetry boot failed or x64 stats missing')
+    for state_name, template in (('persistent', getattr(args, 'persistent_cmd', '')),
+                                  ('io-steady', getattr(args, 'io_steady_cmd', ''))):
+        measure_live_state(entry, entry['states'][state_name], spec, args, artifacts, manifest,
+                           work, share, checkpoint, state_name, template)
+    entry['completeness'] = entry_completeness(entry, args.rounds, args.profile)
+    entry['passed'] = all(item['ok'] for item in entry['completeness'].values())
+
+
+def save_report(path, report):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(report, indent=2, allow_nan=False, ensure_ascii=False) + '\n'
+    with tempfile.NamedTemporaryFile('w', dir=path.parent, delete=False, encoding='utf-8') as f:
+        f.write(payload)
+    Path(f.name).replace(path)
+
+
+def run_matrix(args, report, checkpoint):
+    rt, assets = args.runtime, args.assets
     specs = define_benchmarks()
     if args.only:
-        pats = [p.strip() for p in args.only.split(",") if p.strip()]
-        specs = [s for s in specs if any(p in s["id"] or p in s["cat"] for p in pats)]
-        if not specs:
-            print(f"ERROR: --only {args.only!r} matched 0 benchmarks", file=sys.stderr)
-            return 2
+        pats = [p.strip() for p in args.only.split(',') if p.strip()]
+        specs = [s for s in specs if any(p in s['id'] or p in s['cat'] for p in pats)]
+    if not specs:
+        raise ValueError(f'--only {args.only!r} matched 0 benchmarks')
+    for spec in specs:
+        family = 'io' if spec.get('share_rw') or spec['bench'] == 'sqlite_disk' else 'cpu'
+        report['workloads'][family].append(spec['id'])
+        report['benchmarks'].append({
+            'id': spec['id'], 'category': spec['cat'], 'family': family, 'bench': spec['bench'],
+            'cpus': spec['cpus'], 'ramMiB': spec['ram'], 'passed': False,
+            'states': {name: {'status': 'not-measured'} for name in STATES},
+        })
+    manifest = None
+    if not args.reference_only:
+        required = [rt / 'chrix.exe', rt / 'x64/chrix-aot.dll', assets]
+        missing = [str(p) for p in required if not p.is_file()]
+        if not (rt / 'worker').is_dir():
+            missing.append(str(rt / 'worker'))
+        if missing:
+            report['missing'] = missing
+            raise FileNotFoundError('missing runtime files or assets: ' + ', '.join(missing))
+        manifest = json.loads(assets.read_text(encoding='utf-8-sig'))
+        for key in ('Initrd', 'Root'):
+            if not (assets.parent / manifest[key]).is_file():
+                raise FileNotFoundError(assets.parent / manifest[key])
+        worker_aot = rt / 'worker/chrix-aot.dll'
+        if manifest.get('InitrdSha') and sha256_file(assets.parent / manifest['Initrd']) != manifest['InitrdSha']:
+            raise ValueError('initrd SHA-256 mismatch')
+        report.update(aotDllSha256=sha256_file(rt / 'x64/chrix-aot.dll'),
+                      workerAotDllSha256=sha256_file(worker_aot) if worker_aot.is_file() else '',
+                      rootSha256=manifest['RootSha'])
+    report['status'] = 'building'
+    checkpoint()
+    work_dir = args.work_dir.resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    if args.skip_build:
+        overlay = work_dir / 'bench-overlay.ext4'
+        bin_dir = work_dir / 'stage/upper/opt/pm'
+        binaries = {n: sha256_file(bin_dir / n) for n in ('pm_vec', 'pm_crypto', 'pm_cpu_db', 'pm_mem_io', 'pm_compile', 'cc1')}
+        if not overlay.is_file():
+            raise FileNotFoundError(overlay)
+        w_bin = win_to_wsl(bin_dir)
+        sync = run_wsl(args.distro,
+            f'WSL_OPT="$HOME/.cache/chrix_p41_opt/pm" && rm -rf "$WSL_OPT" && mkdir -p "$HOME/.cache/chrix_p41_opt" && cp -a "{w_bin}" "$WSL_OPT" && echo "WSL_OPT=$WSL_OPT"', timeout=60)
+        artifacts = {'overlay': overlay, 'binaries': binaries, 'gcc_info': 'reused',
+                     'wsl_native_opt': next(ln.split('=', 1)[1] for ln in sync.stdout.splitlines() if ln.startswith('WSL_OPT='))}
+    else:
+        artifacts = build_artifacts(work_dir, args.distro)
+    report.update(status='running', binariesSha256=artifacts['binaries'], gcc=artifacts['gcc_info'],
+                  overlaySha256=sha256_file(artifacts['overlay']),
+                  hostCpu=run_wsl(args.distro, 'lscpu | grep -m1 "Model name" | cut -d: -f2', check=False).stdout.strip(),
+                  wslKernel=run_wsl(args.distro, 'uname -mr', check=False).stdout.strip())
+    for spec, entry in zip(specs, report['benchmarks']):
+        print(f"[matrix] {spec['id']}", flush=True)
+        with tempfile.TemporaryDirectory(dir=work_dir, prefix=spec['id'] + '-') as tmp:
+            work = Path(tmp)
+            share = work / 'share'
+            share.mkdir()
+            measure(entry, spec, args, artifacts, manifest, work, share, checkpoint)
+        checkpoint()
+    key = 'referencePassed' if args.reference_only else 'passed'
+    ok = all(entry.get(key) for entry in report['benchmarks'])
+    report['allPassed'] = ok and not args.reference_only
+    report['status'] = ('reference-only' if args.reference_only else 'complete') if ok else 'failed'
+    return 0 if ok else 1
 
-    # Warm WSL2 once and record host CPU model
-    host_cpu = run_wsl(args.distro, 'lscpu | grep -m1 "Model name" | sed "s/.*:[[:space:]]*//"', check=False).stdout.strip()
-    wsl_kernel = run_wsl(args.distro, "uname -mr", check=False).stdout.strip()
 
+PROFILE_ROUNDS = {'diagnostic': 3, 'candidate': 10, 'release': 20}
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--runtime', type=Path, default=DEFAULT_RUNTIME)
+    ap.add_argument('--assets', type=Path, default=DEFAULT_ASSETS)
+    ap.add_argument('--work-dir', type=Path, default=DEFAULT_WORK)
+    ap.add_argument('--distro', default=DEFAULT_DISTRO)
+    ap.add_argument('--profile', choices=PROFILE_ROUNDS, default='diagnostic')
+    ap.add_argument('--rounds', type=int, help='Measured pairs per cache state (defaults 3, 10, 20)')
+    ap.add_argument('--reference-only', action='store_true', help='Check WSL2 oracle repeatability without a Chrix runtime')
+    ap.add_argument('--only', default='', help='Comma-separated substring filter on benchmark ids')
+    ap.add_argument('--skip-build', action='store_true', help='Reuse already-built binaries and bench-overlay.ext4')
+    ap.add_argument('--out', type=Path)
+    ap.add_argument('--admin-opt-in', action='store_true')
+    ap.add_argument('--keep-log', action='store_true')
+    ap.add_argument('--ninep-msize', type=int, default=0)
+    ap.add_argument('--persistent-cmd', default='',
+                    help='Real command executed repeatedly in one persistent guest session; placeholders {guest_cmd}/{bench}/{id} are expanded (default: benchmark guest command)')
+    ap.add_argument('--io-steady-cmd', default='',
+                    help='Real command executed repeatedly after device/9P/network connection is established; must print PM_RESULT (default: benchmark guest command)')
+    args = ap.parse_args(argv)
+    minimum = PROFILE_ROUNDS[args.profile]
+    if args.rounds is None:
+        args.rounds = minimum
+    if args.rounds < (1 if args.profile == 'diagnostic' else minimum):
+        ap.error('insufficient rounds for selected profile')
+    if args.reference_only and args.profile != 'diagnostic':
+        ap.error('--reference-only is diagnostic only')
+    global ADMIN_OPT_IN, KEEP_LOG
+    ADMIN_OPT_IN, KEEP_LOG = args.admin_opt_in, args.keep_log
+    args.runtime, args.assets = args.runtime.resolve(), args.assets.resolve()
+    target = args.out or args.work_dir / ('reference.json' if args.reference_only else 'report.json')
     report = {
-        "schema": 1,
-        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "runtime": str(rt),
-        "aotDllSha256": aot_sha,
-        "workerAotDllSha256": worker_aot_sha,
-        "assetsManifest": str(assets_manifest_path),
-        "rootSha256": manifest["RootSha"],
-        "hostCpu": host_cpu,
-        "wslDistro": args.distro,
-        "wslKernel": wsl_kernel,
-        "rounds": args.rounds,
-        "binariesSha256": artifacts["binaries"],
-        "benchmarks": [],
-        "allPassed": True,
+        'schema': 2, 'timestamp': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'status': 'preflight',
+        'profile': args.profile, 'rounds': args.rounds, 'referenceOnly': args.reference_only,
+        'runtime': str(args.runtime), 'assetsManifest': str(args.assets), 'wslDistro': args.distro,
+        'environment': {}, 'workloads': {'cpu': [], 'io': [], 'npm': [], 'agent': []},
+        'benchmarks': [], 'allPassed': False, 'g5': {'status': 'unverified', 'targetRatio': 2.0},
     }
 
-    job_dir = work_dir / "jobs"
-    job_dir.mkdir(exist_ok=True)
-    share_root = work_dir / "share-rw"
-    share_root.mkdir(exist_ok=True)
-    jc_root = work_dir / "jitcache"
-    if jc_root.exists():
-        shutil.rmtree(jc_root, ignore_errors=True)
-    jc_root.mkdir(exist_ok=True)
+    def checkpoint():
+        save_report(target, report)
 
-    for idx, spec in enumerate(specs, 1):
-        bid = spec["id"]
-        print(f"\n[{idx}/{len(specs)}] === {bid} (cat={spec['cat']}, cpus={spec['cpus']}, ram={spec['ram']}) ===", flush=True)
-        b_share = share_root / bid
-        if b_share.exists():
-            shutil.rmtree(b_share, ignore_errors=True)
-        b_share.mkdir(parents=True, exist_ok=True)
-
-        # 1. WSL2 reference (native Linux FS; and also DrvFs /mnt/c 9P for 9P benchmarks)
-        wsl_ref = run_wsl_reference(spec, artifacts, args.distro, args.rounds, b_share, use_drvfs=False)
-        wsl_drvfs = None
-        if spec.get("share_rw"):
-            wsl_drvfs = run_wsl_reference(spec, artifacts, args.distro, args.rounds, b_share, use_drvfs=True)
-
-        exp_digest = wsl_ref.get("digest") if wsl_ref.get("okCount", 0) > 0 else None
-        print(
-            f"  [WSL2]   ok={wsl_ref['okCount']}/{wsl_ref['count']} ms={wsl_ref.get('msMedian')} "
-            f"[{wsl_ref.get('msMin')}..{wsl_ref.get('msMax')}] rate={wsl_ref.get('rateMedian')} {wsl_ref.get('unit','')} "
-            f"digest={exp_digest}",
-            flush=True,
-        )
-        if wsl_drvfs is not None:
-            print(
-                f"  [WSL9P]  ok={wsl_drvfs['okCount']}/{wsl_drvfs['count']} ms={wsl_drvfs.get('msMedian')} "
-                f"rate={wsl_drvfs.get('rateMedian')} {wsl_drvfs.get('unit','')}",
-                flush=True,
-            )
-
-        # Build job.cpio for this benchmark
-        remount = ""
-        if spec.get("share_rw") and args.ninep_msize > 0:
-            remount = (f"umount /mnt/host\nmount -t 9p -o rw,nosuid,nodev,noexec,trans=virtio,version=9p2000.L,cache=none,msize={args.ninep_msize} host /mnt/host\n"
-                       "grep ' /mnt/host ' /proc/mounts\n")
-        job_script = f"#!/bin/sh\nset -e\n{remount}{spec['guest_cmd']}\n"
-        job_cpio, job_sha = build_job_cpio(base_cpio, job_script, job_dir / f"{bid}.cpio")
-
-        # 2. Chrix Cold jitcache: 1 warmup + N measured boots (CHRIX_NO_JITCACHE=1)
-        cold_samples = []
-        cold_warmup = run_chrix_single_boot(
-            cli, rt_worker, assets_dir, manifest, artifacts["overlay"], job_cpio, job_sha,
-            spec, work_dir, "cold", None, False, b_share if spec.get("share_rw") else None, exp_digest,
-        )
-        if not cold_warmup["ok"]:
-            cold_warmup["round"] = 0
-            cold_warmup["warmup"] = True
-            cold_samples.append(cold_warmup)
-        for r in range(1, args.rounds + 1):
-            s = run_chrix_single_boot(
-                cli, rt_worker, assets_dir, manifest, artifacts["overlay"], job_cpio, job_sha,
-                spec, work_dir, "cold", None, False, b_share if spec.get("share_rw") else None, exp_digest,
-            )
-            s["round"] = r
-            cold_samples.append(s)
-        cold_sum = summarize_samples(cold_samples)
-        print(
-            f"  [Cold]   ok={cold_sum['okCount']}/{cold_sum['count']} ms={cold_sum.get('msMedian')} "
-            f"[{cold_sum.get('msMin')}..{cold_sum.get('msMax')}] wall={cold_sum.get('wallMsMedian')}ms "
-            f"rate={cold_sum.get('rateMedian')} {cold_sum.get('unit','')}",
-            flush=True,
-        )
-
-        # 3. Chrix Warm jitcache: 1 cache-fill warmup into isolated CHRIX_JITCACHE_DIR + N measured boots
-        b_jc = jc_root / bid
-        warm_samples = []
-        warm_fill = run_chrix_single_boot(
-            cli, rt_worker, assets_dir, manifest, artifacts["overlay"], job_cpio, job_sha,
-            spec, work_dir, "warm", b_jc, False, b_share if spec.get("share_rw") else None, exp_digest,
-        )
-        jc_info = jitcache_dir_info(b_jc)
-        if not warm_fill["ok"]:
-            warm_fill["round"] = 0
-            warm_fill["warmup"] = True
-            warm_samples.append(warm_fill)
-        for r in range(1, args.rounds + 1):
-            s = run_chrix_single_boot(
-                cli, rt_worker, assets_dir, manifest, artifacts["overlay"], job_cpio, job_sha,
-                spec, work_dir, "warm", b_jc, False, b_share if spec.get("share_rw") else None, exp_digest,
-            )
-            s["round"] = r
-            warm_samples.append(s)
-        warm_sum = summarize_samples(warm_samples)
-        print(
-            f"  [Warm]   ok={warm_sum['okCount']}/{warm_sum['count']} ms={warm_sum.get('msMedian')} "
-            f"[{warm_sum.get('msMin')}..{warm_sum.get('msMax')}] wall={warm_sum.get('wallMsMedian')}ms "
-            f"rate={warm_sum.get('rateMedian')} {warm_sum.get('unit','')} (jc={jc_info['files']} files, {jc_info['totalBytes']//1024} KiB)",
-            flush=True,
-        )
-
-        # 4. Dedicated telemetry boots (chrix.x64-stats=1): cold + warm (to capture fallback counts & jitcache dynComp delta)
-        tel_cold = run_chrix_single_boot(
-            cli, rt_worker, assets_dir, manifest, artifacts["overlay"], job_cpio, job_sha,
-            spec, work_dir, "cold", None, True, b_share if spec.get("share_rw") else None, exp_digest,
-        )
-        tel_warm = run_chrix_single_boot(
-            cli, rt_worker, assets_dir, manifest, artifacts["overlay"], job_cpio, job_sha,
-            spec, work_dir, "warm", b_jc, True, b_share if spec.get("share_rw") else None, exp_digest,
-        )
-        tc_x64 = tel_cold.get("telemetry", {}).get("x64Stats", {})
-        tw_x64 = tel_warm.get("telemetry", {}).get("x64Stats", {})
-        tc_dev = tel_cold.get("telemetry", {}).get("devices", {})
-        print(
-            f"  [Stats]  aotCov={tc_dev.get('aotCoveragePct')}% steps={tc_dev.get('retired')} "
-            f"fbExits={tc_x64.get('totalFallbackExits')} (pos={tc_x64.get('aotPosFb')}, zero={tc_x64.get('aotZeroFb')}, skipRej={tc_x64.get('aotSkipRej')}) "
-            f"dynComp={tc_x64.get('dynComp')}->{tw_x64.get('dynComp')} oneMs={tc_x64.get('oneMs')} topFb=[{tc_x64.get('topAotFb','')[:80]}]",
-            flush=True,
-        )
-
-        bench_passed = (
-            wsl_ref.get("okCount") == args.rounds
-            and cold_sum.get("okCount") == args.rounds
-            and cold_sum.get("failedCount", 0) == 0
-            and warm_sum.get("okCount") == args.rounds
-            and warm_sum.get("failedCount", 0) == 0
-            and tel_cold["ok"]
-            and tel_warm["ok"]
-            and (wsl_drvfs is None or wsl_drvfs.get("okCount") == args.rounds)
-        )
-        if not bench_passed:
-            report["allPassed"] = False
-
-        ratio_cold = (
-            round(cold_sum["msMedian"] / wsl_ref["msMedian"], 2)
-            if cold_sum.get("msMedian") and wsl_ref.get("msMedian")
-            else None
-        )
-        ratio_warm = (
-            round(warm_sum["msMedian"] / wsl_ref["msMedian"], 2)
-            if warm_sum.get("msMedian") and wsl_ref.get("msMedian")
-            else None
-        )
-        ratio_vs_drvfs = (
-            round(warm_sum["msMedian"] / wsl_drvfs["msMedian"], 2)
-            if wsl_drvfs and warm_sum.get("msMedian") and wsl_drvfs.get("msMedian")
-            else None
-        )
-
-        entry = {
-            "id": bid,
-            "category": spec["cat"],
-            "bench": spec["bench"],
-            "cpus": spec["cpus"],
-            "ramMiB": spec["ram"],
-            "passed": bench_passed,
-            "expectedDigest": exp_digest,
-            "wsl2": wsl_ref,
-            "wsl2DrvFs9p": wsl_drvfs,
-            "chrixColdJitcache": cold_sum,
-            "chrixWarmJitcache": warm_sum,
-            "jitcacheDir": jc_info,
-            "ratioColdVsWsl2": ratio_cold,
-            "ratioWarmVsWsl2": ratio_warm,
-            "ratioWarmVsWsl2DrvFs9p": ratio_vs_drvfs,
-            "telemetryCold": tel_cold,
-            "telemetryWarm": tel_warm,
-        }
-        report["benchmarks"].append(entry)
-
-        # Save incremental report after every benchmark so partial progress is never lost
-        out_path = args.out if args.out else (work_dir / "report.json")
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-
-    # Clean up temp share dirs
-    shutil.rmtree(share_root, ignore_errors=True)
-
-    print("\n=== P4.1 NON-NPM PERFORMANCE MATRIX SUMMARY ===", flush=True)
-    print(f"{'ID':22s} | {'WSL2 ms':>8s} | {'Cold ms':>8s} | {'Warm ms':>8s} | {'Warm/WSL':>8s} | {'Rate (Warm)':>15s} | {'AOT%':>7s} | {'FB Exits':>9s} | {'Pass'}")
-    print("-" * 116)
-    for b in report["benchmarks"]:
-        w_ms = b["wsl2"].get("msMedian", -1)
-        c_ms = b["chrixColdJitcache"].get("msMedian", -1)
-        h_ms = b["chrixWarmJitcache"].get("msMedian", -1)
-        rat = f"{b['ratioWarmVsWsl2']:.2f}x" if b["ratioWarmVsWsl2"] is not None else "ERR"
-        rate_s = f"{b['chrixWarmJitcache'].get('rateMedian', 0):.2f} {b['chrixWarmJitcache'].get('unit', '')}"
-        dev = b["telemetryCold"].get("telemetry", {}).get("devices", {})
-        x64 = b["telemetryCold"].get("telemetry", {}).get("x64Stats", {})
-        print(
-            f"{b['id']:22s} | {w_ms:8.2f} | {c_ms:8.2f} | {h_ms:8.2f} | {rat:>8s} | {rate_s:>15s} | "
-            f"{dev.get('aotCoveragePct', 0):6.2f}% | {x64.get('totalFallbackExits', -1):9d} | {'PASS' if b['passed'] else 'FAIL'}"
-        )
-
-    out_path = args.out if args.out else (work_dir / "report.json")
-    print(f"\nReport written to: {out_path} (allPassed={report['allPassed']})", flush=True)
-    return 0 if report["allPassed"] else 1
+    try:
+        report['environment'] = collect_environment(ROOT, args.runtime, args.assets)
+        rc = run_matrix(args, report, checkpoint)
+    except (OSError, ValueError, RuntimeError, KeyError, StopIteration, subprocess.SubprocessError) as exc:
+        phase = report['status']
+        rc = 2 if phase == 'preflight' else 1
+        report.update(status='blocked' if rc == 2 else 'failed', failedPhase=phase,
+                      error=f'{type(exc).__name__}: {exc}', allPassed=False)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            report.update(stdout=captured_text(exc.stdout), stderr=captured_text(exc.stderr))
+        print(report['error'], file=sys.stderr)
+    checkpoint()
+    print(f"[matrix] {report['status']} allPassed={report['allPassed']} G5=unverified {target}")
+    return rc
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     sys.exit(main())

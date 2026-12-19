@@ -80,3 +80,39 @@ Defender activity and the WSL2 VM's own resource allocation are not controlled h
   not part of either side's number.
 - `--pairs` below 8 leaves the paired-median interval too wide to interpret.
 - A guest without `git` produces a partial exam (`skipped`), and `passed` stays false.
+
+## Profiles, pairing, persistent session and real scenarios
+
+`--profile diagnostic` (8 pairs default), `candidate` (>= 10) and `release` (>= 20)
+set the interleaved sample size. Every measured attempt stays in `rows`; `paired`
+reuses `tests/perf-matrix/pair_stats.py` over the raw rows of each workload
+(round 0 is warm-up, failed sides keep their error text, ratios only appear for
+an eligible sample with >= 10 valid pairs, both orders, alternating order and
+one digest). `g5Verified` is always `false` and `g5.status` stays `unverified`:
+this exam never certifies G5.
+
+`--persistent` additionally measures the persistent `chrix session` channel
+separately from cold `chrix run` commands (`report.persistent`); each row
+exposes `timing.hostToGuestMs`, `createMs`, `guestMs` and `returnMs` where the
+runner can measure them and `failureClass` for every failure.
+
+Real npm / TypeScript / FUI workloads are enabled by explicit local paths and
+are reported as `blocked` (never faked) when missing:
+
+- `--npm-root DIR`: offline project directory with `package.json` and `node_modules`
+- `--typescript-root DIR`: local TypeScript toolchain/project directory
+- `--fui-root DIR`: FUI Linux root (`current.txt` + `versions/<ver>`, or version dir)
+
+```powershell
+python -B tests/agent-ops/run.py --bundle $bundle --bundle-pin $pin `
+  --input-pin $inputPin --profile release --persistent `
+  --npm-root $npmRoot --typescript-root $tsRoot --fui-root $fuiRoot `
+  --distro Ubuntu-26.04 --pairs 20
+
+python -B -m unittest discover -s tests/agent-ops -p "test_*.py" -v
+```
+
+The release gate (`tests/perf-matrix/release_gate.py --agent ...`) requires a
+`profile=release` report whose four Agent ops (`grep-tree`, `find-count`,
+`python-scan`, `git-status`) and all three real scenarios (`npm`, `typescript`,
+`fui`) are `passed`.

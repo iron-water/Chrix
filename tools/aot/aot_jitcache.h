@@ -6,7 +6,7 @@
 #include <stddef.h>
 
 /*
- * chrix-jitcache-v1: Broker-compiled persistent RO guest trace cache.
+ * chrix-jitcache-v2: Broker-compiled persistent RO guest trace cache.
  *
  * Security invariants:
  * - Only the trusted Broker reads/writes the persistent cache file and compiles traces
@@ -18,7 +18,13 @@
  */
 
 #define CHRIX_JITCACHE_MAGIC       0x4A434843u /* 'CHCJ' */
-#define CHRIX_JITCACHE_VER         1u
+#define CHRIX_JITCACHE_VER         2u
+#define CHRIX_RULE_ABI             1u
+#define JIT_RULE_INCDEC_JCC        1u
+#define JIT_RULE_STATS             2u
+#define JIT_RULE_ALU_JCC           4u
+#define JIT_RULE_SINGLE_PAGE       8u
+#define JIT_PROOF_FEATURES         (JIT_RULE_INCDEC_JCC | JIT_RULE_ALU_JCC | JIT_RULE_SINGLE_PAGE)
 #define CHRIX_JITMISS_MAGIC        0x4D434843u /* 'CHCM' */
 #define CHRIX_JITCACHE_MAX_BYTES   (192u * 1024u * 1024u)
 #define CHRIX_JITMISS_SEC_BYTES    (16u * 1024u * 1024u)
@@ -31,6 +37,33 @@
 #define JITC_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
 #endif
 
+/* Exact rule and build identity. Solver version is packed as major/minor/patch.
+ * Zero version and zero digest explicitly identify an unverified developer build. */
+typedef struct JitRuleIdentity {
+    uint16_t rule_abi;
+    uint16_t features;
+    uint32_t solver_version;
+    uint64_t build_id;
+    uint8_t  manifest[32];
+} JitRuleIdentity;
+JITC_STATIC_ASSERT(sizeof(JitRuleIdentity) == 48, "JitRuleIdentity size");
+
+static inline int jitc_identity_valid(const JitRuleIdentity *id) {
+    if (!id || id->rule_abi != CHRIX_RULE_ABI || !id->build_id ||
+        (id->features & ~(JIT_PROOF_FEATURES | JIT_RULE_STATS))) return 0;
+    uint32_t nonzero = 0;
+    for (unsigned i = 0; i < 32u; ++i) nonzero |= id->manifest[i];
+    if (id->solver_version) return nonzero != 0u;
+    return !nonzero && !(id->features & JIT_PROOF_FEATURES);
+}
+
+static inline int jitc_identity_equal(const JitRuleIdentity *a, const JitRuleIdentity *b) {
+    if (a->build_id != b->build_id || a->rule_abi != b->rule_abi ||
+        a->features != b->features || a->solver_version != b->solver_version) return 0;
+    for (unsigned i = 0; i < 32u; ++i) if (a->manifest[i] != b->manifest[i]) return 0;
+    return 1;
+}
+
 typedef struct JitCacheHdr {
     uint32_t magic;       /* CHRIX_JITCACHE_MAGIC */
     uint32_t version;     /* CHRIX_JITCACHE_VER */
@@ -39,8 +72,9 @@ typedef struct JitCacheHdr {
     uint32_t n_slots;     /* power of 2 open-address slot count */
     uint32_t n_records;   /* number of JitTplHdr records packed after hash table */
     uint32_t recs_off;    /* byte offset of first JitTplHdr record (8B aligned) */
+    JitRuleIdentity identity;
 } JitCacheHdr;
-JITC_STATIC_ASSERT(sizeof(JitCacheHdr) == 32, "JitCacheHdr size");
+JITC_STATIC_ASSERT(sizeof(JitCacheHdr) == 80, "JitCacheHdr size");
 
 typedef struct JitCacheSlot {
     uint64_t h[4];        /* 32-byte SHA-256 of the 4 KiB RO guest code page */
@@ -97,10 +131,33 @@ typedef struct JitTplHdr {
     uint16_t n_entries;   /* entry BB descriptors */
     uint16_t n_relocs;    /* relocations */
     uint16_t n_links;     /* per-vCPU DynLinkSlots consumed */
-    uint16_t pad16;
+    uint16_t key_flags;
     uint32_t page_next_off; /* 0 = single record on page; else circular ring byte offset in blob to next JitTplHdr sharing (sha256, flags) */
+    JitRuleIdentity identity;
+    uint64_t page_sha[4];
+    uint64_t checksum;
 } JitTplHdr;
-JITC_STATIC_ASSERT(sizeof(JitTplHdr) == 24, "JitTplHdr size");
+JITC_STATIC_ASSERT(sizeof(JitTplHdr) == 112, "JitTplHdr size");
+
+/* Detect accidental corruption of keys, offsets, relocations and code. The
+ * broker rewrites page_next_off at merge time. Each sibling is checked anew.
+ * This checksum does not authenticate the source of a cache file. */
+static inline uint64_t jitc_checksum(const JitTplHdr *th) {
+    const uint8_t *p = (const uint8_t *)th;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < offsetof(JitTplHdr, page_next_off); ++i) h = (h ^ p[i]) * 0x100000001b3ULL;
+    for (size_t i = offsetof(JitTplHdr, identity); i < offsetof(JitTplHdr, checksum); ++i) h = (h ^ p[i]) * 0x100000001b3ULL;
+    for (size_t i = sizeof(*th); i < th->rec_bytes; ++i) h = (h ^ p[i]) * 0x100000001b3ULL;
+    return h;
+}
+
+/* Call only on a validated record (at least one entry). */
+static inline int jitc_matches_key(const JitTplHdr *th, const uint64_t *sha, uint16_t off, uint16_t flags) {
+    const JitTplEntry *first = (const JitTplEntry *)(th + 1);
+    return first->start_off == off && th->key_flags == flags &&
+           th->page_sha[0] == sha[0] && th->page_sha[1] == sha[1] &&
+           th->page_sha[2] == sha[2] && th->page_sha[3] == sha[3];
+}
 
 typedef struct JitMissPage {
     uint8_t sha256[32];
@@ -130,14 +187,27 @@ typedef struct JitMissHdr {
 JITC_STATIC_ASSERT(sizeof(JitMissHdr) <= CHRIX_JITMISS_SEC_BYTES, "JitMissHdr must fit in 8 MiB miss section");
 
 static inline void jitc_copy(void *dst, const void *src, size_t n) {
+    /* Relocation payloads and captured instruction bytes may be unaligned. */
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
-    while (n >= 8u) {
-        uint64_t v = *(const uint64_t *)s;
-        *(uint64_t *)d = v;
-        d += 8u; s += 8u; n -= 8u;
-    }
     while (n--) *d++ = *s++;
+}
+
+enum JitCacheStatus {
+    JITC_OK, JITC_SIZE, JITC_VERSION, JITC_BUILD, JITC_IDENTITY, JITC_LAYOUT,
+    JITC_KEY_MISS, JITC_RECORD, JITC_MATERIALIZE, JITC_HIT, JITC_STATUS_COUNT
+};
+
+static inline unsigned jitc_check_header(const JitCacheHdr *h, uint64_t bytes, uint64_t tag) {
+    if (!h || bytes < sizeof(*h) || bytes > CHRIX_JITCACHE_MAX_BYTES || h->total_bytes != bytes) return JITC_SIZE;
+    if (h->magic != CHRIX_JITCACHE_MAGIC || h->version != CHRIX_JITCACHE_VER) return JITC_VERSION;
+    if (!tag || h->build_tag != tag) return JITC_BUILD;
+    if (!jitc_identity_valid(&h->identity)) return JITC_IDENTITY;
+    if (!h->n_slots || h->n_slots > (1u << 22) || (h->n_slots & (h->n_slots - 1u)) ||
+        !h->n_records || h->n_records >= h->n_slots || (h->recs_off & 7u) ||
+        sizeof(*h) + (uint64_t)h->n_slots * sizeof(JitCacheSlot) > h->recs_off ||
+        h->recs_off + (uint64_t)h->n_records * sizeof(JitTplHdr) > bytes) return JITC_LAYOUT;
+    return JITC_OK;
 }
 
 static inline uint64_t jitc_slot_hash(const uint64_t h[4], uint16_t off, uint16_t flags) {
@@ -153,30 +223,50 @@ static inline uint64_t jitc_slot_hash(const uint64_t h[4], uint16_t off, uint16_
 static inline const JitTplHdr *jitcache_validate_tpl(
     const uint8_t *base, uint32_t recs_off, uint32_t total_bytes, uint32_t ro)
 {
-    if (ro < recs_off || (uint64_t)ro + sizeof(JitTplHdr) > total_bytes) return NULL;
+    if (!base || (ro & 7u) || ro < recs_off || (uint64_t)ro + sizeof(JitTplHdr) > total_bytes) return NULL;
     const JitTplHdr *th = (const JitTplHdr *)(base + ro);
     uint64_t need = (uint64_t)sizeof(JitTplHdr) +
         (uint64_t)th->n_entries * sizeof(JitTplEntry) +
         (uint64_t)th->n_relocs * sizeof(JitTplReloc) +
         (uint64_t)th->code_len;
-    if (th->rec_bytes < need || (uint64_t)ro + th->rec_bytes > total_bytes) return NULL;
-    if (th->n_entries == 0u || th->code_len == 0u) return NULL;
+    if (th->rec_bytes != ((need + 7u) & ~7ULL) || (uint64_t)ro + th->rec_bytes > total_bytes ||
+        th->rec_bytes > 65536u || !th->n_entries || th->n_entries > 24u || th->n_relocs > 512u ||
+        th->n_links > 512u || th->code_len < 4u || th->main_len > th->code_len || th->key_flags > 15u ||
+        !jitc_identity_valid(&th->identity) || jitc_checksum(th) != th->checksum) return NULL;
+    const JitTplEntry *ents = (const JitTplEntry *)(th + 1);
+    const JitTplReloc *rels = (const JitTplReloc *)(ents + th->n_entries);
+    const uint8_t *code = (const uint8_t *)(rels + th->n_relocs);
+    if (ents[0].code_off != 0u) return NULL;
+    for (uint32_t i = 0; i < th->n_entries; ++i) {
+        if (ents[i].start_off >= 4096u || ents[i].code_off > th->code_len - 4u) return NULL;
+        const uint8_t *at = code + ents[i].code_off;
+        if (at[0] != 0xf3 || at[1] != 0x0f || at[2] != 0x1e || at[3] != 0xfa) return NULL;
+    }
+    for (uint32_t i = 0; i < th->n_relocs; ++i) {
+        const JitTplReloc *r = rels + i;
+        if ((uint64_t)r->code_off + (r->kind == JIT_RELOC_RSB_IMM64 ? 8u : 4u) > th->code_len) return NULL;
+        if (r->kind == JIT_RELOC_SLAB0_REL32) {
+            if (!(r->arg16 >= JSTUB_EXIT && r->arg16 <= JSTUB_CROSS) &&
+                !(r->arg16 >= JSTUB_RD_BASE && r->arg16 < JSTUB_REP_STOS_BASE + 4u)) return NULL;
+        } else if (r->kind == JIT_RELOC_LINK_DISP32) {
+            if (r->arg16 >= th->n_links) return NULL;
+        } else if (r->kind == JIT_RELOC_RSB_IMM64) {
+            if (r->arg32 >= th->code_len) return NULL;
+        } else return NULL;
+    }
     return th;
 }
 
-static inline const JitTplHdr *jitcache_lookup(
+static inline const JitTplHdr *jitcache_lookup_checked(
     const uint8_t *base, uint32_t bytes, uint64_t expected_build_tag,
-    const uint8_t sha[32], uint16_t off, uint16_t flags)
+    const uint8_t sha[32], uint16_t off, uint16_t flags, unsigned *status)
 {
-    if (!base || bytes < (uint32_t)sizeof(JitCacheHdr) || off >= 4096u) return NULL;
-    JitCacheHdr hdr;
-    jitc_copy(&hdr, base, sizeof(hdr));
-    if (hdr.magic != CHRIX_JITCACHE_MAGIC || hdr.version != CHRIX_JITCACHE_VER) return NULL;
-    if (expected_build_tag != 0ULL && hdr.build_tag != expected_build_tag) return NULL;
-    if (hdr.total_bytes > bytes || hdr.total_bytes < (uint32_t)sizeof(JitCacheHdr)) return NULL;
-    if (hdr.n_slots == 0u || (hdr.n_slots & (hdr.n_slots - 1u)) != 0u) return NULL;
-    uint64_t tab_bytes = (uint64_t)hdr.n_slots * sizeof(JitCacheSlot);
-    if ((uint64_t)sizeof(JitCacheHdr) + tab_bytes > hdr.recs_off || hdr.recs_off > hdr.total_bytes) return NULL;
+    if (status) *status = JITC_KEY_MISS;
+    if (!base || ((uintptr_t)base & 7u) || !sha || off >= 4096u || flags > 15u) return NULL;
+    const JitCacheHdr *h = (const JitCacheHdr *)base;
+    unsigned rc = jitc_check_header(h, bytes, expected_build_tag);
+    if (rc) { if (status) *status = rc; return NULL; }
+    const JitCacheHdr hdr = *h;
 
     uint64_t kh[4];
     jitc_copy(kh, sha, 32u);
@@ -190,10 +280,21 @@ static inline const JitTplHdr *jitcache_lookup(
         if (ro == 0u) return NULL;
         if (sl->off == off && sl->flags == flags &&
             sl->h[0] == kh[0] && sl->h[1] == kh[1] && sl->h[2] == kh[2] && sl->h[3] == kh[3]) {
-            return jitcache_validate_tpl(base, hdr.recs_off, hdr.total_bytes, ro);
+            const JitTplHdr *th = jitcache_validate_tpl(base, hdr.recs_off, hdr.total_bytes, ro);
+            if (!th || !jitc_identity_equal(&th->identity, &hdr.identity) || !jitc_matches_key(th, kh, off, flags)) {
+                if (status) *status = JITC_RECORD;
+                return NULL;
+            }
+            if (status) *status = JITC_OK;
+            return th;
         }
     }
     return NULL;
+}
+
+static inline const JitTplHdr *jitcache_lookup(const uint8_t *base, uint32_t bytes, uint64_t tag,
+                                              const uint8_t sha[32], uint16_t off, uint16_t flags) {
+    return jitcache_lookup_checked(base, bytes, tag, sha, off, flags, NULL);
 }
 
 #endif /* AOT_JITCACHE_H */
