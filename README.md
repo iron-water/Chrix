@@ -57,3 +57,7 @@ Building the CLI alone does **not** build a bootable Linux environment. The nati
 | [`tools/`](tools/) and [`tests/`](tests/) | Build scripts, probes and test fixtures |
 
 Chrix runs an adapted Linux kernel (`COPYING`) alongside Chrix's x86-64/ARM64 execution engines and Windows broker. Keep the per-file license identifiers and component notices; the [GPLv2 text](COPYING) applies to the components that identify it and does not replace the terms of third-party dependencies.
+
+## License
+
+[APACHE2.0NC-1.0](LICENSE) — Apache 2.0 terms with an Anthropic, PBC exclusion (https://github.com/tacticodotai/apache2.0nc). Components that identify themselves as GPL-2.0 (the adapted Linux kernel and related code) remain under the [GPLv2 text](COPYING); per-file SPDX identifiers and third-party notices stay as they are.

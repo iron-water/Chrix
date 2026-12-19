@@ -48,3 +48,7 @@ dotnet run --project product/Chrix.csproj -c Release --no-build -- --help
 这两条命令不需要客体镜像，也不会生成完整运行包。编译原生内核与工作进程还需要 Visual Studio x64 C++ 工具链、Python、匹配的上游源码和 Linux 构建输入；可选网络辅助程序使用 Go。命令行和 broker 在 [`product/`](product/)，执行器与设备在 [`native/`](native/)，构建与测试入口在 [`tools/`](tools/) 和 [`tests/`](tests/)。
 
 Chrix 基于适配版 Linux 内核与自研执行/宿主桥接组件构建。各组件按自身许可标识使用，并保留各源码目录说明及适用的 [GPLv2 许可文本](COPYING)。
+
+## 许可
+
+[APACHE2.0NC-1.0](LICENSE) —— Apache 2.0 条款 + 排除 Anthropic, PBC 使用（https://github.com/tacticodotai/apache2.0nc）。以 GPL-2.0 标识的组件（适配版 Linux 内核及相关代码）仍适用 [GPLv2 许可文本](COPYING)；各文件 SPDX 标识与第三方声明保持不变。
