@@ -1,54 +1,100 @@
 # Chrix
 
-[English](README.md)
+[English](README.md) · [快速上手](https://github.com/iron-water/Chrix/wiki/Getting-Started-zh-CN) · [中文 Wiki](https://github.com/iron-water/Chrix/wiki/Home-zh-CN) · [常见问题](https://github.com/iron-water/Chrix/wiki/FAQ-zh-CN)
 
-Chrix 在普通 Windows x64 进程中运行 Linux 内核。内核编译为 x64 原生代码，Linux 用户程序则由独立的 C# 执行器运行。系统调用交给 Linux 内核处理，不翻译成 Windows 调用；运行时不启动 WSL 或虚拟机。
+**在 Windows x64 上运行 Linux 程序，无需开启硬件虚拟化。** Chrix 把适配过的 Linux 内核加载到 Windows 工作进程中，由该内核处理 Linux 系统调用。Broker 管理环境、可写磁盘及获准共享的 Windows 资源。原生后端运行时不依赖 WSL、Hyper-V、WHP 或 Chrix 内核驱动。
 
-**核心目标是无需 Hyper-V 即可在 Windows 原生运行完整 Linux 内核与用户态能力。** WSL2 单独作为 Windows 开发体验与性能参照。Android 内核适配、系统镜像和 APK 运行放在通用 Linux、执行引擎、设备和平台能力之后，不抢占前面这些工作。
+你可以从 PowerShell 调用 Linux 工具，在多次启动间保留开发环境，或把运行中的 amd64 环境分出副本，让多个任务从同一份内存状态开始。
 
-在 Windows x64 的原生后端，**ARM64** 可启动带 systemd 的 Ubuntu 26.04，以及 Alpine 和 Debian 用户空间；**x86-64** 可直接运行原版未修改的 **Ubuntu 26.04.1 amd64（glibc 2.43）**——包含常用用户态工具、原生 Linux x64 Node.js/npm、Go 二进制（`esbuild`、`tsc`）、具名持久环境（`--arch amd64`）、9P 目录共享、可信 IPv4 回环网络及 Ubuntu `systemd` PID 1——以及 Ubuntu klibc 工具和 Alpine 3.24.4 原版 musl（`awk`/`sort`/`gzip`/`apk`/`jq`）。原生 x86-64 默认经离线 AOT 原生 DLL 与受检在线 DynJIT 执行：两者把客体指令翻译成宿主 x86-64 代码，代码页按 W^X 先可写、编译完成后翻可执行发布（从不申请 `PAGE_EXECUTE_READWRITE`）。**原始客体字节永不直接执行**，每次客体访存仍走受检软 MMU；受检 C# 解释器、位置无关托管 IL 基本块层与固定同 ISA 算术叶函数保留为语义参考与环境不满足时的回退（无翻译 DLL、宿主不足 x86-64-v3、翻译器被禁用或DLL 身份不匹配）。运行时不使用 QEMU Linux-user 或 WSL。只运行可信代码，进程隔离不是安全认证。
+> **开发版仅供本机可信负载使用。** 仓库提供源码和构建工具。启动 Linux 还需要配套的运行包和客体镜像。只有源码时，请先看[构建与测试](#构建与测试)。
 
-## 已有运行包时如何启动
+## 运行第一条命令
 
-本仓库提供源码，不附带可启动的镜像。若已有与 `worker/`、`assets/` 匹配的 `chrix.exe`，在包目录中打开**非管理员** PowerShell：
+在已准备的 Ubuntu amd64 运行包目录中，以**普通用户身份打开 PowerShell 7**。使用框架依赖型构建时还需要 Windows x64 .NET 11 运行时。确认存在 `chrix.exe`、`worker/`、`x64/chrix-kernel.dll`、`assets/amd64/manifest.json` 及清单引用的文件。保留相互匹配的原生 DLL。示例用一个终端完成，请选尚未使用的环境名。
 
 ```powershell
-.\chrix.exe create demo restricted
-.\chrix.exe start demo
+.\chrix.exe list
+.\chrix.exe create demo restricted --arch amd64 --offline --cpus 2 --ram 512
+.\chrix.exe live start demo --detach
+.\chrix.exe live status demo
+.\chrix.exe live exec demo --id hello -- /bin/sh -c 'printf "hello from Linux\n"'
+$LASTEXITCODE
 ```
 
-保持该终端开启，在同一目录另开终端：
+`status` 返回的 `running` 应为 `true`，接着应看到 `hello from Linux` 和退出码 `0`。`--detach` 等到客体代理响应后才返回。普通的 `start demo jit` 和省略 `--detach` 的 `live start demo` 都会占用当前终端，后续命令需在第二个终端执行。只有以 live 模式启动的环境才能创建热检查点。
+
+`restricted` 禁用网卡，禁止可写宿主共享和端口发布。省略配置名时，`create` 默认使用启用网络的 `trusted`。示例未授予任何宿主目录。要在这里结束，请运行 `./chrix.exe stop demo`。继续体验热检查点时，请让它保持运行。
+
+## 从当前状态分叉，或恢复到早先的检查点
+
+先在客体的内存文件系统写入 `before`，创建检查点，再改成 `after`。`fork` 捕获分叉时的状态。`restore` 读取之前的标签，父机停机后也能用。两个子机名和检查点标签都要用新名字。
 
 ```powershell
-.\chrix.exe exec demo 'readlink /proc/1/exe'
+.\chrix.exe live exec demo --id seed -- /bin/sh -c 'echo before > /dev/shm/chrix-note'
+.\chrix.exe live checkpoint demo baseline
+.\chrix.exe live checkpoints demo
+.\chrix.exe live exec demo --id change -- /bin/sh -c 'echo after > /dev/shm/chrix-note'
+.\chrix.exe live fork demo task-now
+.\chrix.exe live exec task-now --id read-now -- /bin/cat /dev/shm/chrix-note
 .\chrix.exe stop demo
+.\chrix.exe live restore demo baseline task-then
+.\chrix.exe live exec task-then --id read-then -- /bin/cat /dev/shm/chrix-note
 ```
 
-Ubuntu 镜像会返回 `/usr/lib/systemd/systemd`。`restricted` 默认没有网卡，也不会共享宿主目录。`snapshot` 仍是已停机磁盘格式。amd64 另提供 `live checkpoint`、`live fork` 和 `live restore`，保存 RAM、Linux 内核状态与设备队列，在新 Worker 中重新绑定宿主资源。恢复时已有 TCP 流会重置，监听 socket 会保留。文件复制、端口转发和本地 MCP 的用法见 `chrix.exe --help`。
+预期 **`task-now` 输出 `after`，`task-then` 输出 `before`**。每台子机都有新的受限 Worker 和独立可写盘。执行下列清理命令前，请先复制要保留的成果。**`live drop` 会停止并删除指定的 live 子机。** 已停机的父环境与具名检查点仍留在磁盘上。
 
-## 开发版已能做什么
+```powershell
+.\chrix.exe live drop task-now
+.\chrix.exe live drop task-then
+```
 
-- [直接运行 Linux 应用](tests/linux-apps/)：`chrix shell demo` 打开独立的客体终端；`chrix run demo -- /usr/bin/sort ...` 原样传递参数，区分标准输出、错误和退出码。`upload`/`download` 可分块复制文件且不覆盖已有目标。可选的本地 X11 查看器显示客体应用真实像素，并把键鼠输入送回应用，不依赖 Windows X server。
+live 模式限 amd64 客体，要求没有宿主共享、端口转发或额外宿主授权。恢复会保留客体任务与监听套接字，重置已建立的 TCP 流并更换启动 ID。检查点含敏感的内存与磁盘内容，请在原机、同一 Windows 用户和匹配的运行包下使用。[活机器指南](https://github.com/iron-water/Chrix/wiki/Live-Machine-zh-CN)
 
-- [发行版、包管理和服务手册](tests/software/)：Windows 原生支持创建 ARM64 或 `--arch amd64` 的 Ubuntu 26.04 具名环境，也可注册固定 Alpine/Debian、离线装包、管理客体服务；可选的 ARM64 客体内兼容套件仍保留对照。
-- [Python](sdk/python/) 和 [Windows Node SDK](sdk/js/) 走原生 broker。另有[浏览器本地运行时](sdk/browser/)和[便携 Node 后端](sdk/js/portable.mjs)：Chrix 的 Wasm 软件 CPU 已在桌面浏览器里运行 Alpine 和 Debian，验证了四个虚拟 CPU 和热恢复。浏览器用自己的私有存储，不连远程 Linux；手机浏览器实机未认证。
-- [ARM64 容器测试](tests/oci/) 运行客体自己的 `runc`、`containerd` 和 Docker Engine 29.1.3。离线镜像中的进程确实是 PID 1，在 daemon 重启前后都返回 37。另已实测 `overlay2` 和命名卷持久化；可选容器内核能限制进程数、CPU 和内存。Windows 的显式回环端口经 Docker 抵达容器，撤权后拒绝新连接。此结果不涵盖 Docker Desktop、公网 NAT 或 VPN。
-- Windows 原生内核**不是** UP-only：支持 1–8 个 vCPU（`--cpus`，`CONFIG_NR_CPUS=8`），带真实 secondary vCPU 线程、quiesce 与每 vCPU 代码缓存，创建环境仍保留 1 核默认值。amd64 已支持 `live checkpoint`、`live fork` 和 `live restore`，在新 Worker 中恢复客体 RAM、内核状态、设备队列与运行中进程，并重新绑定宿主资源。已有 TCP 流会在恢复时重置，监听 socket 保留。[Ubuntu 原生 amd64 glibc 动态加载门禁](tests/x64/XMM.md)已通过配对 XFP3 内核与受检同 ISA 算术叶函数，并完成空缓存冻结 Preact/Vite/TypeScript/ESLint/esbuild `npm install` 与 `verify.mjs` 实跑。G5 性能验收、干净无虚拟化机器验证、独立安全审查及分发许可审查仍未闭合。
-- [双基线对照](tests/parity/)在 Chrix 与参照环境之间运行同一份 Linux ELF 工作负载（含 AMD64 对照 WSL2），持续验证功能覆盖与性能表现。目前清单还在补全，两项实测不能换算成整体百分比。Android 是后续方向，不是 Windows 运行时的依赖。
+## 按任务选择入口
 
-## 编译命令行工具
+| 目标 | 入口 | 行为 |
+| --- | --- | --- |
+| 普通环境交互 | `start demo jit`，另开终端运行 `shell demo` | 打开客体 PTY。配套的完整 amd64 Ubuntu 镜像可用 `start demo jit --init systemd`。 |
+| 自动化执行 | `run demo -- /usr/bin/id` | 原样传递参数，分离输出流，返回客体退出码。`exec` 接受 shell 命令字符串。 |
+| 传输文件 | `upload demo .\in.txt /tmp/in.txt` | `upload` 和 `download` 分块写入新目标。共享宿主目录需要单独授权。 |
+| 复制停机盘 | `snapshot demo clean` 后执行 `restore demo clean demo-copy` | 创建保留磁盘内容的新环境。要保留运行中进程，请走 live 流程。 |
+| 安装软件和运行服务 | [Linux 软件手册](tests/software/README.md) | 先确认客体架构、发行版与镜像前提。 |
+| 嵌入应用 | [Python](sdk/python/README.md) · [Node.js](sdk/js/README.md) · [浏览器](sdk/browser/README.md) | Windows SDK 通过本机 Broker 通信。便携 Node 和浏览器后端使用 Wasm。 |
+| 接入智能体 | [CLI 与 SDK 示例](https://github.com/iron-water/Chrix/wiki/CLI-and-SDK-zh-CN) · [FuFuCode](https://github.com/iron-water/Chrix/wiki/FuFuCode-Integration-zh-CN) | 可选适配器支持客体执行、取消、工作区历史与 Git 变更。 |
 
-在 Windows x64 上安装 .NET 11 SDK 后，从源码根目录运行：
+## 运行原理
+
+[CLI 和 Broker](product/) 管理宿主策略与磁盘句柄。每个环境的内核、设备和用户态执行引擎位于独立的 [Worker](native/g3/) 进程内。该环境的 Linux 进程共享这个 Worker。可选网络辅助程序运行在 Broker 一侧。
+
+| 执行路径 | 开发版覆盖 | 限制 |
+| --- | --- | --- |
+| Windows x64 上的 Linux amd64 | Ubuntu glibc、Alpine musl、Node/npm、systemd 和 [SMP](tests/smp/README.md) | 1–8 个 vCPU，最多 8192 MiB，受宿主资源准入限制。支持热恢复和冷盘恢复。 |
+| Windows x64 上的 Linux ARM64 | Ubuntu、Alpine、Debian 与部分[客体容器场景](tests/oci/README.md) | 需 ARM64 资产，最多 1536 MiB。Windows 上仅支持冷盘恢复。 |
+| 浏览器与便携 Node | 本地 Wasm 软件 CPU，独立存储和快照格式 | 与 Windows Worker 的快照不互通。移动浏览器尚未验收。 |
+
+[amd64 引擎](native/x64/) 使用 [DynJIT](tools/aot/aot_dynjit.h) 把客体指令翻译成经过检查的宿主代码。生成代码时页面可写，发布后切换为可执行。访存经过软件 MMU。内核映射提示与物理帧代际用于淘汰失效的翻译结果。[Broker 缓存](native/g3/jitcache-broker.hpp) 可以跨次运行复用翻译产物。C# 解释器、IL 块、HostMath 与匹配的离线 AOT 保留为回退路径。[架构详解](https://github.com/iron-water/Chrix/wiki/Architecture-zh-CN)
+
+## 构建与测试
+
+在 Windows x64 的源码根目录使用[仓库指定的 .NET 11 SDK](global.json)。以下命令无需启动客体。
 
 ```powershell
 dotnet build product/Chrix.csproj -c Release
 dotnet run --project product/Chrix.csproj -c Release --no-build -- --help
+dotnet build native/g3/managed/Chrix.Worker.csproj -c Release
+dotnet run --project tests/live/codec/HotSnapshotCodec.Tests.csproj -c Release
 ```
 
-这两条命令不需要客体镜像，也不会生成完整运行包。编译原生内核与工作进程还需要 Visual Studio x64 C++ 工具链、Python、匹配的上游源码和 Linux 构建输入；可选网络辅助程序使用 Go。命令行和 broker 在 [`product/`](product/)，执行器与设备在 [`native/`](native/)，构建与测试入口在 [`tools/`](tools/) 和 [`tests/`](tests/)。
+要生成可启动目录，[打包脚本](tools/chrix-build.ps1) 还需要原生工具链、内核和匹配的镜像输入。项目使用 Python、MSVC C17/C++20，可选网络组件使用 Go 1.27。[构建指南](https://github.com/iron-water/Chrix/wiki/Build-and-Test-zh-CN) 说明输入路径、`-RequireComplete` 和整包测试。[编解码测试](tests/live/codec/README.md) 在内存中检查快照记录。[生命周期测试](tests/live/live_machine_test.py) 和[持续负载分叉测试](tests/live/busy_fork.py) 会启动真实客体。
 
-Chrix 基于适配版 Linux 内核与自研执行/宿主桥接组件构建。各组件按自身许可标识使用，并保留各源码目录说明及适用的 [GPLv2 许可文本](COPYING)。
+**FuFuCode** 需要带[注册接线](integrations/FuFuCode/Host/README.md)的宿主构建、`FUFUCODE_CHRIX=1`，并在[托管工作区](integrations/FuFuCode/Workspace/README.md)选择 `provider` 为 `chrix`。仅进入该托管视图的会话会使用[客体命令](integrations/FuFuCode/Shell/README.md)。视图内的路径映射失败时，命令直接报错，不会转到 Windows shell 执行。
 
-## 许可
+## 验证范围
 
-[APACHE2.0NC-1.0](LICENSE) —— Apache 2.0 条款 + 排除 Anthropic, PBC 使用（https://github.com/tacticodotai/apache2.0nc）。以 GPL-2.0 标识的组件（适配版 Linux 内核及相关代码）仍适用 [GPLv2 许可文本](COPYING)；各文件 SPDX 标识与第三方声明保持不变。
+开发基线 [568690b](https://github.com/iron-water/Chrix/commit/568690ba1217f946214b376301e71c1443dc9cec) 在本机通过了进程恢复、子机独立写入、命令取消与损坏检查点拒绝测试，也在 4 GiB、8 GiB 配置下跑通了八核编译负载。[性能矩阵](tests/perf-matrix/README.md) 与[智能体日常操作](tests/agent-ops/README.md) 分开衡量。G5 正式性能验收、禁用虚拟化的干净主机验收、独立安全审查与再分发审查仍未完成。[安全与限制](https://github.com/iron-water/Chrix/wiki/Security-and-Limitations-zh-CN)
+
+[本机性能数据](https://github.com/iron-water/Chrix/wiki/Performance-zh-CN) 列出了三对 npm 计时与一次四核热分叉的原始结果。主机与打包要求见[干净主机验收清单](tests/clean-host/checks.md)和[离线包输入说明](tests/public-build/inputs.md)。
+
+## 许可证
+
+根目录 [LICENSE](LICENSE) 为自定义 `APACHE2.0NC-1.0`，第 10 条载有 Anthropic 排除条款。各组件请核对逐文件 SPDX 标识、适用的 [GPLv2 文本](COPYING) 和第三方声明。客体镜像另有许可条款。
