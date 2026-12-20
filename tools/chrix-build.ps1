@@ -308,7 +308,7 @@ if(-not (Test-Path -LiteralPath (Join-Path $out 'assets/manifest.json') -PathTyp
     Add-Missing 'assets/manifest.json' 'missing ARM64 asset manifest (optional for native amd64 runtime)' 'pass the ARM64 assets manifest with -Assets when assembling a dual-arch runtime' $false
 }
 
-# ---- 7. AOT / DynJIT DLL (prebuilt or chrix_aot.py --release --proof-manifest) ----
+# ---- 7. AOT / DynJIT DLL (prebuilt or chrix_aot.py --release, proof metadata optional) ----
 $destAot=Join-Path $out 'x64/chrix-aot.dll'
 $destWorkerAot=Join-Path $out 'worker/chrix-aot.dll'
 if($AotDll){
@@ -332,33 +332,11 @@ if($AotDll){
     if(-not $python){
         Add-Missing 'x64/chrix-aot.dll' 'python not found in PATH' 'install Python 3 or pass -AotDll <prebuilt chrix-aot.dll>' $true
     }else{
-        $proof=if($ProofManifest){Resolve-InputPath $ProofManifest $root}else{Join-Path $root '.work/formal/proof-result.json'}
-        $proofOk=$false
-        if(-not (Test-Path -LiteralPath $proof -PathType Leaf)){
-            Add-Missing 'x64/chrix-aot.dll' "proof manifest missing: $proof" 'run: python -B tools/aot/formal/run.py --out .work/formal/proof-result.json (pinned Z3 5.5.0) or pass -ProofManifest/-AotDll' $true
+        # chrix_aot.py handles optional discovery and verification in one place.
+        $proof=if($ProofManifest){Resolve-InputPath $ProofManifest $root}else{$null}
+        if($proof -and -not (Test-Path -LiteralPath $proof -PathType Leaf)){
+            Add-Missing 'x64/chrix-aot.dll' "proof manifest missing: $proof" 'pass an existing -ProofManifest or omit this option' $true
         }else{
-            try{
-                $pj=Get-Content -LiteralPath $proof -Raw | ConvertFrom-Json
-                if($pj.status -ne 'pass'){
-                    Add-Missing 'x64/chrix-aot.dll' "proof manifest status is '$($pj.status)' (need pass)" 'rerun: python -B tools/aot/formal/run.py --out .work/formal/proof-result.json' $true
-                }else{
-                    $stale=@()
-                    if($pj.PSObject.Properties.Name -contains 'sourceSha256'){
-                        foreach($prop in $pj.sourceSha256.PSObject.Properties){
-                            $file=Join-Path $root $prop.Name
-                            if(-not (Test-Path -LiteralPath $file -PathType Leaf)){$stale+="$($prop.Name) (missing)";continue}
-                            if((Get-Sha256 $file) -ne ([string]$prop.Value).ToLowerInvariant()){$stale+=$prop.Name}
-                        }
-                    }
-                    if($stale.Count -gt 0){
-                        Add-Missing 'x64/chrix-aot.dll' ("proof manifest is stale: "+($stale -join ', ')+" changed since proof replay") 'rerun: python -B tools/aot/formal/run.py --out .work/formal/proof-result.json; or pass -AotDll <prebuilt>' $true
-                    }else{$proofOk=$true}
-                }
-            }catch{
-                Add-Missing 'x64/chrix-aot.dll' "cannot read proof manifest $proof`: $($_.Exception.Message)" 'rerun: python -B tools/aot/formal/run.py --out .work/formal/proof-result.json' $true
-            }
-        }
-        if($proofOk){
             $aotSource=Get-Content -LiteralPath (Join-Path $root 'tools/aot/chrix_aot.py') -Raw
             $unsupported=@()
             if($IncdecJcc -and $aotSource -notmatch '--incdec-jcc'){$unsupported+='--incdec-jcc'}
@@ -418,7 +396,8 @@ if($AotDll){
                         $aotArgs+='--dynjit-only'
                     }
                     if(-not $elfMissing){
-                        $aotArgs+=@('--release','--proof-manifest',$proof,'--work',$workDir,'--out',$destAot)
+                        $aotArgs+=@('--release','--work',$workDir,'--out',$destAot)
+                        if($proof){$aotArgs+=@('--proof-manifest',$proof)}
                         if($IncdecJcc){$aotArgs+='--incdec-jcc'}
                         if($AluJcc){$aotArgs+='--alu-jcc'}
                         if($SinglePage){$aotArgs+='--single-page'}

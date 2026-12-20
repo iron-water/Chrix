@@ -13,17 +13,19 @@ namespace Chrix.X64;
 
 internal sealed partial class Cpu
 {
-    readonly Vector128<byte>[] xmm=new Vector128<byte>[16];
     bool xmmLoaded,xmmDirty;
 
+    // xmm is the pinned AotState view (Engine.Aot.cs AotXmmView), so these flags only track
+    // which copy is authoritative: xmmLoaded = the view holds live data (AOT writes land in
+    // it directly and TryRunAot marks it loaded+dirty on exit), otherwise Packet/nativeBox
+    // wins and LoadXmm brings the words back. xmmDirty = the view owes a flush.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    void MarkXmmDirty(){xmmDirty=true;aotXmmSynced=false;}
+    void MarkXmmDirty(){xmmDirty=true;}
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     void EnsureXmm(bool dirty){
-        if(aotXmmPending)PullAotXmm();
-        else if(!xmmLoaded)LoadXmm();
-        if(dirty){xmmDirty=true;aotXmmSynced=false;}
+        if(!xmmLoaded)LoadXmm();
+        if(dirty)xmmDirty=true;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

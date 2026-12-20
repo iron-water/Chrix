@@ -3,6 +3,9 @@
 // time-travel rollback, atomic winning-branch promotion, and handle-safe discard/prune cleanup.
 // Strictly honors docs/design/hot-restore.md: stopped cold-disk snapshots + ReFS block-clone /
 // NTFS sparse-range clone + existing WarmWorkerPool/overlayfs. Zero unsafe code, zero Fiber state.
+// Fan-out parallelism is at the environment level: every branch is an independent guest carrying
+// its own vCPU count (1..8, default 1) instead of splitting one guest across single-core stand-ins.
+// See docs/adr/0016-smp-is-not-up-only.md.
 using System.Diagnostics;
 using System.Text.Json;
 using System.Text.RegularExpressions;

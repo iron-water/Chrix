@@ -182,7 +182,11 @@ internal static class Program
             Console.Error.WriteLine("[devices] "+FormatDevicesJson(rc,machine,cpus,jit,g3_large_pages_active()!=0,(ulong)bs.TotalRetired,(ulong)bs.TotalCompiled,bs.AnyAot,(ulong)bs.TotalAotSteps,bs.AnyHostMath,(ulong)bs.TotalMathSteps,(ulong)bs.TotalHandoffs,bus.Accesses,ds));
             if(bs.Audit!=null)Console.Error.WriteLine("[audit-summary] "+bs.Audit.ToJson());
             if(stats){double ms(long t)=>Math.Round(t*1000.0/System.Diagnostics.Stopwatch.Frequency,1);Console.Error.WriteLine($"[worker-stats] totalMs={ms(System.Diagnostics.Stopwatch.GetTimestamp()-bs.TBoot)} runMs={ms(bs.RunTicks)} kernelMs={ms(bs.KernelTicks)} ioMs={ms(bs.IoTicks)} copyMs={ms(bs.CopyTicks)} handoffs={bs.TotalHandoffs} csHandoffs={bs.TotalCsHandoffs}");}
-            if(bs.Cpu0X64!=null&&stats)Console.Error.WriteLine("[x64-stats] "+bs.Cpu0X64.StatsLine());
+            if(bs.Cpu0X64!=null&&stats){
+                Console.Error.WriteLine("[x64-stats] "+bs.Cpu0X64.StatsLine()+(cpus>1?" vcpu=0":""));
+                if(allSecJoined&&bs.SecError==null)
+                    Console.Error.WriteLine("[x64-execution] "+Chrix.X64.Cpu.ExecutionLine(bs.X64Cpus));
+            }
             if(bs.Cpu0X64!=null&&hotPages)bs.Cpu0X64.DumpHotPages(Console.Error);
             return rc;
         }finally{
@@ -203,13 +207,15 @@ internal static class Program
         Dma? sharedDma;
         internal long TotalRetired,TotalCompiled,TotalAotSteps,TotalMathSteps,TotalHandoffs,TotalCsHandoffs;
         internal bool AnyAot,AnyHostMath;
-        internal Chrix.X64.Cpu? Cpu0X64;
+        internal readonly Chrix.X64.Cpu?[] X64Cpus;
+        internal Chrix.X64.Cpu? Cpu0X64=>X64Cpus[0];
         long syscalls,faults,nextSample;
         internal readonly long TBoot;
         internal long KernelTicks,IoTicks,RunTicks;
         internal long CopyTicks=>0;
         internal Exception? SecError;
         internal BootState(uint mib,uint cpus,bool jit,bool refMode,bool noAot,bool prefetchAot,bool stats,bool decodeDiag,bool syscallDiag,bool hotPages,bool aotTrace,bool auditMode,DeviceBus bus,Func<byte[],bool>? observe){
+            X64Cpus=new Chrix.X64.Cpu?[cpus];
             Mib=mib;Cpus=cpus;Jit=jit;RefMode=refMode;NoAot=noAot;PrefetchAot=prefetchAot;
             Stats=stats;DecodeDiag=decodeDiag;SyscallDiag=syscallDiag;HotPages=hotPages;AotTrace=aotTrace;AuditMode=auditMode;
             Bus=bus;Observe=observe;Audit=auditMode?new AuditRecorder():null;TBoot=stats?System.Diagnostics.Stopwatch.GetTimestamp():0;
@@ -306,10 +312,12 @@ internal static class Program
             if(Marshal.ReadInt32(box)!=1||(pktSize!=920&&pktSize!=1184&&pktSize!=1336)||Field(48)>uint.MaxValue||Field(56)==0||Field(72)!=(bs.Mib<<20))throw new InvalidDataException("CPU packet");
             if(x64==null){
                 x64=new(bs.GetRam((nint)Field(56),checked((uint)Field(64)),bs.Mib<<20,checked((uint)Field(80)))){VcpuId=vcpuId,EnableIl=bs.Jit,ReportFirstUnknown=bs.DecodeDiag,DiagnoseSyscalls=bs.SyscallDiag,DiagnoseStats=bs.Stats&&vcpuId==0,DiagnoseHotPages=bs.HotPages&&vcpuId==0,DiagnoseAotTrace=bs.AotTrace&&vcpuId==0};
-                if(!bs.RefMode){x64.EnableHostMath();if(bs.Jit&&!bs.NoAot)x64.EnableAot(prefetch:bs.PrefetchAot);}
-                if(vcpuId==0)bs.Cpu0X64=x64;
+                if(bs.RefMode){x64.EnableBlocks=false;x64.EnableIl=false;}
+                else{x64.EnableHostMath();if(bs.Jit&&!bs.NoAot)x64.EnableAot(prefetch:bs.PrefetchAot);}
+                if(bs.Stats)x64.StartExecutionStats();
+                bs.X64Cpus[vcpuId]=x64;
             }
-            x64.M.Context(Field(8),(uint)Field(16));
+            x64.M.Context(Field(8),Field(16));
             x64.IrqWordPtr=g2_irq_ptr();
             ulong curRsp=(ulong)Marshal.ReadInt64(box,120+248);
             bool bumpSlice=needCodeBump||(curRsp!=prevRsp&&x64.M.RangeTouchesCodeFrame(curRsp,2048));

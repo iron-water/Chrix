@@ -3,7 +3,9 @@
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 import json
-root=Path('/opt/chrix-qualification');allowed=json.loads((root/'registry.json').read_bytes());allowed['/ready']='ready'
+import sys
+root=Path(sys.argv[1] if len(sys.argv)==2 else '/opt/chrix-qualification')
+allowed=json.loads((root/'registry.json').read_bytes());allowed['/ready']='ready'
 class Handler(BaseHTTPRequestHandler):
     def reply(self,body):
         key=allowed.get(self.path);f=root/'tarballs'/(key or 'absent')

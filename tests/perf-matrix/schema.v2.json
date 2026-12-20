@@ -16,7 +16,12 @@
     "benchmarks": {"type": "array", "items": {"$ref": "#/$defs/benchmark"}},
     "allPassed": {"type": "boolean"},
     "g5": {"type": "object", "required": ["status", "targetRatio"], "properties": {
-      "status": {"const": "unverified"}, "targetRatio": {"type": "number", "exclusiveMinimum": 0}}},
+      "status": {"const": "unverified"}, "targetRatio": {"type": "number", "exclusiveMinimum": 0},
+      "ladder": {"type": "object", "properties": {
+        "tier1": {"type": "number", "exclusiveMinimum": 0},
+        "tier2": {"type": "number", "exclusiveMinimum": 0},
+        "tier3": {"type": "number", "exclusiveMinimum": 0},
+        "target": {"type": "number", "exclusiveMinimum": 0}}}}},
     "missing": {"type": "array", "items": {"type": "string"}},
     "failedPhase": {"enum": ["preflight", "building", "running"]},
     "error": {"type": "string"}, "stdout": {"type": "string"}, "stderr": {"type": "string"},
@@ -98,7 +103,7 @@
         "ms": {"type": "number", "exclusiveMinimum": 0}, "rate": {"type": "number", "minimum": 0},
         "unit": {"type": "string"}, "digest": {"type": "string", "minLength": 1},
         "wallMs": {"type": "number", "minimum": 0}, "extra": {"type": "object"},
-        "telemetry": {"type": "object"}, "error": {"type": "string"},
+        "telemetry": {"type": "object", "properties": {"execution": {"$ref": "#/$defs/executionTelemetry"}}}, "error": {"type": "string"},
         "logTail": {"type": "array", "items": {"type": "string"}},
         "stdout": {"type": "string"}, "stderr": {"type": "string"}
       }
@@ -149,6 +154,45 @@
       "properties": {
         "files": {"type": "integer", "minimum": 0}, "totalBytes": {"type": "integer", "minimum": 0},
         "names": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "instructionCounts": {
+      "type": "object", "required": ["total", "aot", "dynjit", "block", "il", "one"],
+      "properties": {
+        "total": {"type": "integer", "minimum": 0}, "aot": {"type": "integer", "minimum": 0},
+        "dynjit": {"type": "integer", "minimum": 0}, "block": {"type": "integer", "minimum": 0},
+        "il": {"type": "integer", "minimum": 0}, "one": {"type": "integer", "minimum": 0}
+      }
+    },
+    "exitReasonCounts": {
+      "type": "object", "required": ["smc", "markcode", "fallback", "fault", "syscall", "budget"],
+      "properties": {
+        "smc": {"type": "integer", "minimum": 0}, "markcode": {"type": "integer", "minimum": 0},
+        "fallback": {"type": "integer", "minimum": 0}, "fault": {"type": "integer", "minimum": 0},
+        "syscall": {"type": "integer", "minimum": 0}, "budget": {"type": "integer", "minimum": 0},
+        "total": {"type": "integer", "minimum": 0}
+      },
+      "additionalProperties": {"type": "integer", "minimum": 0}
+    },
+    "smcByPage": {
+      "type": "object", "required": ["total", "pageCount", "pages"],
+      "properties": {
+        "total": {"type": "integer", "minimum": 0}, "pageCount": {"type": "integer", "minimum": 0},
+        "pages": {"type": "object",
+          "patternProperties": {"^0x[0-9a-f]+$": {"type": "integer", "minimum": 1}},
+          "additionalProperties": false},
+        "duplicates": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "executionTelemetry": {
+      "type": "object",
+      "properties": {
+        "instructionCounts": {"$ref": "#/$defs/instructionCounts"},
+        "exitReasonCounts": {"$ref": "#/$defs/exitReasonCounts"},
+        "aotSyncContext": {"type": "integer", "minimum": 0},
+        "managedReturns": {"type": "integer", "minimum": 0},
+        "smcByPage": {"$ref": "#/$defs/smcByPage"},
+        "sources": {"type": "object"}, "parseErrors": {"type": "array", "items": {"type": "string"}}
       }
     }
   }

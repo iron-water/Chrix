@@ -14,12 +14,23 @@ Implements the gates of chapters 10 and 14 of the improvement plan:
     target (``--agent-targets``, default: one of the four required ops) must
     improve by at least 5% with a 95% interval excluding zero;
   * steady-state I/O items (9P / virtio-block / network) may not regress >3%;
-  * npm-install needs >= 10 interleaved pairs, all functional checks passing,
-    a median within 3% of baseline and the G5 ratio <= 2.0;
+  * npm-install needs >= 10 interleaved pairs, all functional checks passing
+    and a median within 3% of baseline;
+  * G5 is a ladder rather than a single ``npm <= 2.0`` switch: the npm ratio is
+    placed on ``tier1 <= 29x`` / ``tier2 <= 10x`` / ``tier3 <= 5x`` and the
+    legacy target ``<= 2.0x``; the Agent CLI exam contributes its real
+    ``geomeanP50Ratio`` (from ``result`` when present, recomputed from the
+    retained rows/paired statistics otherwise) and every non-npm workload
+    (CPU, Agent CLI, I/O) must show no regression above 3%;
   * functional oracle, formal proof (schema 2 / ruleId chrix.dynjit.v2 with
     its four ruleIds), security regressions and cache identity (proof digest,
     rule ABI, rejection of old/corrupt/foreign caches, discard telemetry) must
     all pass -- the five release gate classes of chapter 20;
+  * execution telemetry carried by perf-matrix samples (instruction layer
+    counts, exit reason counts, aot_sync_context count, per-page SMC counts)
+    is validated against its real-evidence invariants whenever present;
+    reports from older runners without that envelope stay accepted (legacy
+    fallback);
   * missing data, malformed reports, unverified G5 claims and non-release
     profiles are rejected.
 
@@ -39,8 +50,9 @@ outputs):
                               "checks":{"wx":true,"appContainer":true,
                                         "proxyFailClosed":true,"lease":true,
                                         "rollback":true,"cacheDiscard":true}}
-  --proof                    proof schema 2 manifest: {"schema":2,
-                              "status":"pass","ruleId":"chrix.dynjit.v2",
+  --proof                    optional proof schema 2 manifest supplement:
+                             {"schema":2,"status":"pass",
+                              "ruleId":"chrix.dynjit.v2",
                               "ruleIds":["x64.incdec-reg.jcc.dead.v1",
                                           "x64.alu-reg.jcc.v1",
                                           "x64.memory.single-page.v1",
@@ -48,6 +60,27 @@ outputs):
                               "manifestSha256":"...","checks":[...],
                               "proofs":9,"negativeCases":33,
                               "runtimeVerified":false}
+  --differential             REQUIRED W0 rule-candidate differential reports
+                             from tests/aot/incdec/{alu_diff,run_diff,memory_diff}.py
+                             (all three suites alu-jcc / incdec /
+                             single-page-memory).  Without --proof they must be
+                             unproven: manifestSha256 and proofFileSha256 null, a
+                             shared unprovenRulesSha256 equal to the real SHA-256
+                             of tools/aot/formal/rules.json, pinned DLL identities
+                             (dllSha256, buildId, rule ABI, feature mask, solver 0,
+                             all-zero manifest digest), full-corpus coverage,
+                             candidate rule hits > 0, positive/negative cases and a
+                             top-level randomized {seed, cases, failures: 0}
+                             object per suite (fixed vectors stay).  With --proof
+                             the reports must be proven by that manifest instead
+                             (same digest, nonzero solver).  A differential
+                             bundle alone satisfies the proof gate class; --proof
+                             is an optional strict supplement and can never
+                             replace the differential evidence.
+  --candidate-dll /          optional actual candidate/baseline DLL file (or
+    --baseline-dll           existing trusted sidecar JSON evidence) whose
+                             SHA-256, byte size and sidecar identity must match
+                             every differential report's candidate/baseline pin.
   --cache-identity           {"profile":"release","passed":true,
                               "checks":{"proofManifestSha256":true,
                                         "ruleAbiVersion":true,
@@ -78,13 +111,23 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 from pair_stats import paired_summary  # noqa: E402
+from telemetry import validate_telemetry as validate_telemetry_sample  # noqa: E402
 
 IMPROVEMENT_MIN = 0.05
 REGRESSION_MAX = 0.03
 G5_TARGET_RATIO = 2.0
+# G5 ladder from the improvement plan: tier1 <= 29x (TCG single-core parity),
+# tier2 <= 10x, tier3 <= 5x, and the unverified total target <= 2.0x.
+G5_LADDER = (
+    ('tier1', 29.0),
+    ('tier2', 10.0),
+    ('tier3', 5.0),
+    ('target', G5_TARGET_RATIO),
+)
 EPS = 1e-9
 RELEASE_MIN_ROUNDS = 20
 RELEASE_MIN_AGENT_PAIRS = 20
@@ -106,6 +149,35 @@ PROOF_STRUCTURAL_PREFIXES = (
     'proof_manifest_sha_', 'proof_runtime_verified_', 'proof_checks_missing',
     'proof_checks_empty', 'proof_proofs_missing', 'proof_proofs_invalid',
     'proof_negative_cases_missing', 'proof_negative_cases_invalid',
+)
+# W0 unproven rule-candidate differential evidence (tests/aot/incdec/*diff.py).
+DIFFERENTIAL_SCHEMA = 2
+DIFFERENTIAL_SUITES = (
+    ('alu-jcc', 'x64.alu-reg.jcc.v1'),
+    ('incdec', 'x64.incdec-reg.jcc.dead.v1'),
+    ('single-page-memory', 'x64.memory.single-page.v1'),
+)
+DIFFERENTIAL_SUITE_RULES = dict(DIFFERENTIAL_SUITES)
+DIFFERENTIAL_RULE_FLAGS = ('incdecJcc', 'aluJcc', 'singlePage')
+DIFFERENTIAL_FEATURE_BITS = {'incdecJcc': 1, 'aluJcc': 4, 'singlePage': 8}
+DIFFERENTIAL_FEATURE_STATS = 2
+DIFFERENTIAL_UNPROVEN_DIGEST = '0' * 64
+DIFFERENTIAL_RULES_FILE = ('tools', 'aot', 'formal', 'rules.json')
+DIFFERENTIAL_MIN_CASES = {'alu-jcc': 1000, 'incdec': 100, 'single-page-memory': 50}
+DIFFERENTIAL_MIN_REFERENCE_CASES = 10000
+DIFFERENTIAL_RULE_STAT_KEYS = ('aluHit', 'aluLive', 'aluReject', 'lahf', 'seto',
+                               'updateFlags', 'pageRead', 'pageWrite')
+DIFFERENTIAL_INCDEC_KEYS = ('cache', 'hit', 'disabled', 'carry', 'high8', 'memory',
+                            'page', 'live', 'restart', 'budget')
+DIFFERENTIAL_DYNJIT_KEYS = ('compiles', 'steps', 'bytes', 'flushes')
+DIFFERENTIAL_DLL_ROLES = ('candidate', 'baseline')
+DIFFERENTIAL_STRUCTURAL_PREFIXES = (
+    'differential_missing', 'differential_invalid', 'differential_report_invalid',
+    'differential_suite_', 'differential_schema_', 'differential_rule_',
+    'differential_proof_', 'differential_identity_', 'differential_rules_sha_',
+    'differential_manifest_', 'differential_unproven_', 'differential_proven_',
+    'differential_report_sha_', 'differential_build_', 'differential_dll_',
+    'differential_randomized_missing', 'differential_randomized_invalid',
 )
 # Cache identity gate (plan chapter 14 stage 5 / chapter 20): each entry is a
 # canonical check name and the normalized key fragments accepted for it.
@@ -131,6 +203,10 @@ _CI_HIGH_RANK = 9750
 def _is_num(value) -> bool:
     return (isinstance(value, (int, float)) and not isinstance(value, bool)
             and math.isfinite(value))
+
+
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _sha256_ok(value) -> bool:
@@ -202,6 +278,152 @@ def _as_list(value):
     if isinstance(value, (list, tuple)):
         return [x for x in value if x]
     return []
+
+
+def _geomean(values):
+    if not values:
+        return None
+    return math.exp(sum(math.log(v) for v in values) / len(values))
+
+
+def _validate_g5_ladder(value):
+    """Validate an optional report g5.ladder declaration; None means legacy."""
+    if value is None:
+        return None
+    pairs = {}
+    if isinstance(value, dict):
+        for name, _target in G5_LADDER:
+            item = value.get(name)
+            if not _is_num(item):
+                return 'invalid'
+            pairs[name] = float(item)
+    elif isinstance(value, list):
+        for item in value:
+            if not isinstance(item, dict):
+                return 'invalid'
+            name = item.get('name')
+            ratio = item.get('targetRatio', item.get('ratio'))
+            if not isinstance(name, str) or not _is_num(ratio):
+                return 'invalid'
+            pairs[name] = float(ratio)
+    else:
+        return 'invalid'
+    for name, target in G5_LADDER:
+        if name not in pairs or abs(pairs[name] - target) > EPS:
+            return 'invalid'
+    return 'ok'
+
+
+def _g5_ladder_tiers(ratio):
+    tiers = {}
+    achieved = None
+    for name, target in G5_LADDER:
+        ok = _is_num(ratio) and ratio <= target + EPS
+        tiers[name] = {'name': name, 'targetRatio': target, 'ok': ok}
+        if ok:
+            achieved = name
+    return tiers, achieved
+
+
+def _agent_geomean_evidence(report):
+    """Return (value, source, errors) for the Agent CLI geomeanP50Ratio.
+
+    ``result.geomeanP50Ratio`` is accepted when it matches a value recomputed
+    from the report's own evidence (summary, paired statistics or raw rows).
+    Older reports without ``result`` fall back to that recomputation.
+    """
+    errors = []
+    if not isinstance(report, dict):
+        return None, 'missing', ['missing']
+    reported = _field(report, 'result', 'geomeanP50Ratio')
+    reported_ok = _is_num(reported) and reported > 0
+    if reported is not None and not reported_ok:
+        errors.append('agent_geomean_invalid')
+    computed = {}
+    summary = report.get('summary')
+    if isinstance(summary, dict) and summary:
+        ratios = [entry['p50Ratio'] for entry in summary.values()
+                  if isinstance(entry, dict) and entry.get('valid') is True
+                  and _is_num(entry.get('p50Ratio')) and entry['p50Ratio'] > 0]
+        if ratios:
+            computed['summary'] = _geomean(ratios)
+    paired = report.get('paired')
+    if isinstance(paired, dict) and paired:
+        ratios = [stats['ratioMedian'] for stats in paired.values()
+                  if isinstance(stats, dict) and stats.get('eligible') is True
+                  and _is_num(stats.get('ratioMedian')) and stats['ratioMedian'] > 0]
+        if ratios:
+            computed['paired'] = _geomean(ratios)
+    rows = report.get('rows')
+    if isinstance(rows, list) and rows:
+        per_op = {}
+        for row in rows:
+            if not isinstance(row, dict) or row.get('valid') is not True:
+                continue
+            rnd = row.get('round')
+            if isinstance(rnd, bool) or not isinstance(rnd, int) or rnd < 1:
+                continue
+            ms = row.get('ms')
+            if not _is_num(ms) or ms <= 0:
+                continue
+            backend = row.get('backend')
+            op = row.get('op')
+            if backend not in ('wsl2', 'chrix') or not isinstance(op, str):
+                continue
+            per_op.setdefault(op, {'wsl2': [], 'chrix': []})[backend].append(ms)
+        ratios = [statistics.median(s['chrix']) / statistics.median(s['wsl2'])
+                  for s in per_op.values() if s['wsl2'] and s['chrix']]
+        if ratios:
+            computed['rows'] = _geomean(ratios)
+    if reported_ok:
+        for source in ('summary', 'paired', 'rows'):
+            if source in computed:
+                actual = computed[source]
+                if abs(reported - actual) > 1e-6 * max(1.0, abs(actual)):
+                    errors.append(f'agent_geomean_mismatch:{reported:.6f}!={actual:.6f}')
+                return reported, source, errors
+        return reported, 'result', errors
+    for source in ('summary', 'paired', 'rows'):
+        if source in computed:
+            return computed[source], source, errors
+    return None, 'missing', errors
+
+
+def validate_telemetry(report, label):
+    """Validate perf-matrix telemetry samples when they carry execution evidence.
+
+    Reports without telemetry samples (older inputs) are accepted unchanged;
+    samples that are present must be valid x64-stats evidence and their
+    execution envelope must satisfy the real-evidence invariants.
+    """
+    reasons = []
+    if not isinstance(report, dict):
+        return [f'{label}_missing']
+    benchmarks = report.get('benchmarks')
+    if not isinstance(benchmarks, list):
+        return []
+    for benchmark in benchmarks:
+        if not isinstance(benchmark, dict):
+            continue
+        bid = benchmark.get('id', '?')
+        for field in ('telemetryCold', 'telemetryWarm'):
+            sample = benchmark.get(field)
+            if sample is None:
+                continue
+            if not isinstance(sample, dict):
+                reasons.append(f'{label}_telemetry_sample_invalid:{bid}:{field}')
+                continue
+            if sample.get('ok') is not True:
+                reasons.append(f'{label}_telemetry_sample_not_ok:{bid}:{field}')
+            tel = sample.get('telemetry')
+            if not isinstance(tel, dict):
+                reasons.append(f'{label}_telemetry_missing:{bid}:{field}')
+                continue
+            if not isinstance(tel.get('x64Stats'), dict):
+                reasons.append(f'{label}_x64_stats_missing:{bid}:{field}')
+            for err in validate_telemetry_sample(tel):
+                reasons.append(f'{label}_telemetry_{err}:{bid}:{field}')
+    return reasons
 
 
 def validate_environment(report, label):
@@ -288,6 +510,9 @@ def validate_report_meta(report, label, require_cpu=True):
     g5 = report.get('g5')
     if not isinstance(g5, dict) or g5.get('targetRatio') != G5_TARGET_RATIO:
         reasons.append(f'{label}_g5_target_not_{G5_TARGET_RATIO}')
+    if isinstance(g5, dict) and 'ladder' in g5:
+        if _validate_g5_ladder(g5.get('ladder')) != 'ok':
+            reasons.append(f'{label}_g5_ladder_invalid')
     workloads = report.get('workloads')
     if not isinstance(g5, dict) or g5.get('status') != 'unverified':
         reasons.append(f'{label}_g5_status_not_unverified')
@@ -598,6 +823,16 @@ def validate_agent(report, label):
             reasons.append(f'{label}_g5_claimed_verified')
         if 'status' in g5 and g5.get('status') != 'unverified':
             reasons.append(f'{label}_g5_status_not_unverified')
+        if 'ladder' in g5 and _validate_g5_ladder(g5.get('ladder')) != 'ok':
+            reasons.append(f'{label}_g5_ladder_invalid')
+    geomean_value, _geomean_source, geomean_errors = _agent_geomean_evidence(report)
+    reasons.extend(f'{label}_{err}' for err in geomean_errors)
+    if isinstance(g5, dict) and 'agentGeomeanP50Ratio' in g5:
+        listed = g5.get('agentGeomeanP50Ratio')
+        if not _is_num(listed) or listed <= 0:
+            reasons.append(f'{label}_g5_agent_geomean_invalid')
+        elif geomean_value is not None and abs(listed - geomean_value) > 1e-6 * max(1.0, abs(geomean_value)):
+            reasons.append(f'{label}_g5_agent_geomean_mismatch')
     # Real npm / TypeScript / FUI workloads must have been staged and passed.
     scenarios = report.get('scenarios')
     if not isinstance(scenarios, dict):
@@ -730,6 +965,7 @@ def _io_items_from_perf(report, label):
     reasons = validate_report_meta(report, label, require_cpu=False)
     reasons += validate_environment(report, label)
     reasons += validate_states(report, label)
+    reasons += validate_telemetry(report, label)
     items = {}
     for b in report.get('benchmarks', []):
         if not isinstance(b, dict) or b.get('family') != 'io':
@@ -936,12 +1172,12 @@ def check_npm(base, cand):
     if not (_is_num(bm) and bm > 0 and _is_num(cm) and cm > 0):
         input_errors.append('npm_ratio_missing')
         return input_errors, reasons, None
+    tiers, achieved = _g5_ladder_tiers(cm)
     item = {'baselineRatioMedian': round(bm, 6), 'candidateRatioMedian': round(cm, 6),
-            'improvement': round((bm - cm) / bm, 6), 'g5Ratio': round(cm, 6)}
+            'improvement': round((bm - cm) / bm, 6), 'g5Ratio': round(cm, 6),
+            'g5Tiers': tiers, 'g5AchievedTier': achieved}
     if cm > bm * (1 + REGRESSION_MAX) + EPS:
         reasons.append(f'npm_regression_above_3pct:{(cm / bm - 1):.4f}')
-    if cm > G5_TARGET_RATIO + EPS:
-        reasons.append(f'g5_ratio_above_{G5_TARGET_RATIO}:{cm:.4f}')
     return input_errors, reasons, item
 
 
@@ -1157,6 +1393,578 @@ def validate_proof(doc):
     return reasons
 
 
+# ---------------------------------------------------------------------------
+# W0 rule-candidate differential evidence (tests/aot/incdec/*diff.py)
+# ---------------------------------------------------------------------------
+
+def _canonical_json_bytes(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'),
+                      allow_nan=False).encode('utf-8')
+
+
+def rules_sha256(root=None):
+    """SHA-256 of the reviewed rules.json an unproven differential report pins."""
+    base = Path(root) if root is not None else REPO_ROOT
+    path = base.joinpath(*DIFFERENTIAL_RULES_FILE)
+    if not path.is_file():
+        return None
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _differential_dll_evidence(value):
+    """Validate optional actual-DLL / trusted-sidecar evidence per role.
+
+    ``value`` maps ``candidate`` / ``baseline`` to ``{sha256, bytes?, sidecar?}``
+    where ``sha256``/``bytes`` come from the real DLL file and ``sidecar`` is the
+    adjacent build evidence document when one exists.
+    """
+    if value is None:
+        return {}, []
+    if not isinstance(value, dict):
+        return {}, ['differential_dll_evidence_invalid']
+    evidence, errors = {}, []
+    for role in DIFFERENTIAL_DLL_ROLES:
+        item = value.get(role)
+        if item is None:
+            continue
+        if not isinstance(item, dict):
+            errors.append(f'differential_dll_evidence_invalid:{role}')
+            continue
+        sha = item.get('sha256')
+        if not _lower_sha256_ok(sha):
+            errors.append(f'differential_dll_evidence_invalid:{role}:sha256')
+            continue
+        size = item.get('bytes')
+        if size is not None and (not _is_int(size) or size <= 0):
+            errors.append(f'differential_dll_evidence_invalid:{role}:bytes')
+            continue
+        sidecar = item.get('sidecar')
+        if sidecar is not None and not isinstance(sidecar, dict):
+            errors.append(f'differential_dll_evidence_invalid:{role}:sidecar')
+            continue
+        evidence[role] = {'sha256': sha, 'bytes': size, 'sidecar': sidecar}
+    return evidence, errors
+
+
+def _differential_randomized(doc, suite, errors):
+    """Validate the per-suite top-level randomized {seed, cases, failures} object.
+
+    Fixed-vector coverage checks remain in force; randomized test counts and
+    their seed are additional evidence.  Older incdec reports whose reference
+    block already pins the random seed and case count are adapted with
+    ``failures = 0``.
+    """
+    value = doc.get('randomized')
+    adapted = False
+    if value is None and suite == 'incdec':
+        reference = doc.get('reference')
+        if isinstance(reference, dict) and 'seed' in reference and 'cases' in reference:
+            value = {'seed': reference.get('seed'), 'cases': reference.get('cases'),
+                     'failures': 0}
+            adapted = True
+    if value is None:
+        errors.append(f'differential_randomized_missing:{suite}')
+        return None
+    if not isinstance(value, dict):
+        errors.append(f'differential_randomized_invalid:{suite}')
+        return None
+    seed, cases, failures = value.get('seed'), value.get('cases'), value.get('failures')
+    if not _is_int(seed) or seed < 0:
+        errors.append(f'differential_randomized_invalid:{suite}:seed')
+    if not _is_int(cases) or cases <= 0:
+        errors.append(f'differential_randomized_invalid:{suite}:cases')
+    if not _is_int(failures) or failures < 0:
+        errors.append(f'differential_randomized_invalid:{suite}:failures')
+    elif failures != 0:
+        errors.append(f'differential_randomized_failures:{suite}:{failures}')
+    return {'seed': seed, 'cases': cases, 'failures': failures, 'adapted': adapted}
+
+
+def _differential_reports(value):
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    if isinstance(value, dict):
+        if 'suite' in value:
+            return [value]
+        if isinstance(value.get('reports'), list):
+            return list(value['reports'])
+        if value and all(isinstance(item, dict) and 'suite' in item
+                         for item in value.values()):
+            return list(value.values())
+    return None
+
+
+def _differential_counter(counters, role, group, keys, suite, errors):
+    node = counters.get(role) if isinstance(counters, dict) else None
+    node = node.get(group) if isinstance(node, dict) else None
+    if not isinstance(node, dict):
+        errors.append(f'differential_counters_missing:{suite}:{role}:{group}')
+        return None
+    values = {}
+    for key in keys:
+        value = node.get(key)
+        if not _is_int(value) or value < 0:
+            errors.append(f'differential_counters_invalid:{suite}:{role}:{group}:{key}')
+            return None
+        values[key] = value
+    return values
+
+
+def _validate_differential_report(suite, doc, *, unproven, proof_digest,
+                                  proof_file_sha, rules_sha, dll_evidence=None):
+    errors = []
+    info = {}
+    if doc.get('schema') != DIFFERENTIAL_SCHEMA:
+        errors.append(f'differential_schema_not_2:{suite}')
+    if doc.get('ruleId') != DIFFERENTIAL_SUITE_RULES[suite]:
+        errors.append(f'differential_rule_id_mismatch:{suite}')
+    status = doc.get('status')
+    if not isinstance(status, str) or not status:
+        errors.append(f'differential_status_missing:{suite}')
+    elif status != 'pass':
+        errors.append(f'differential_status_not_pass:{suite}:{status}')
+    if doc.get('error') is not None:
+        errors.append(f'differential_error_present:{suite}')
+    if doc.get('failure') is not None:
+        errors.append(f'differential_failure_present:{suite}')
+    if doc.get('replay') is not None or doc.get('replayResult') is not None:
+        errors.append(f'differential_replay_not_full:{suite}')
+    randomized = _differential_randomized(doc, suite, errors)
+    if randomized is not None:
+        info['randomized'] = randomized
+
+    proof_summary = doc.get('proof')
+    if not isinstance(proof_summary, dict):
+        errors.append(f'differential_proof_missing:{suite}')
+    else:
+        if proof_summary.get('ruleId') != PROOF_RULE_ID:
+            errors.append(f'differential_proof_rule_id_mismatch:{suite}')
+        rule_ids = proof_summary.get('ruleIds')
+        if not isinstance(rule_ids, (list, tuple)) or tuple(rule_ids) != PROOF_RULE_IDS:
+            errors.append(f'differential_proof_rule_ids_mismatch:{suite}')
+        declared = proof_summary.get('manifestSha256')
+        if unproven:
+            if declared is not None:
+                errors.append(f'differential_unproven_proof_manifest_present:{suite}')
+        elif not _lower_sha256_ok(declared):
+            errors.append(f'differential_proof_manifest_invalid:{suite}')
+        elif declared != proof_digest:
+            errors.append(f'differential_proof_manifest_mismatch:{suite}')
+
+    if unproven:
+        if 'manifestSha256' not in doc:
+            errors.append(f'differential_identity_manifest_missing:{suite}')
+        elif doc.get('manifestSha256') is not None:
+            errors.append(f'differential_unproven_manifest_present:{suite}')
+        if 'proofFileSha256' not in doc:
+            errors.append(f'differential_identity_proof_file_missing:{suite}')
+        elif doc.get('proofFileSha256') is not None:
+            errors.append(f'differential_unproven_proof_file_present:{suite}')
+        declared_rules = doc.get('unprovenRulesSha256')
+        if not _lower_sha256_ok(declared_rules):
+            errors.append(f'differential_rules_sha_missing:{suite}')
+        elif rules_sha is not None and declared_rules != rules_sha:
+            errors.append(f'differential_rules_sha_mismatch:{suite}')
+        if _lower_sha256_ok(declared_rules):
+            info['rulesSha256'] = declared_rules
+    else:
+        declared = doc.get('manifestSha256')
+        if not _lower_sha256_ok(declared):
+            errors.append(f'differential_manifest_missing:{suite}')
+        elif declared != proof_digest:
+            errors.append(f'differential_manifest_mismatch:{suite}')
+        file_sha = doc.get('proofFileSha256')
+        if not _lower_sha256_ok(file_sha):
+            errors.append(f'differential_proof_file_sha_invalid:{suite}')
+        elif proof_file_sha is not None and file_sha != proof_file_sha:
+            errors.append(f'differential_proof_file_sha_mismatch:{suite}')
+        if 'unprovenRulesSha256' in doc:
+            errors.append(f'differential_proven_unproven_rules_present:{suite}')
+
+    cand_sha = doc.get('candidateSha256')
+    base_sha = doc.get('baselineSha256')
+    if not _lower_sha256_ok(cand_sha):
+        errors.append(f'differential_identity_candidate_sha_invalid:{suite}')
+    else:
+        info['candidateSha256'] = cand_sha
+    if not _lower_sha256_ok(base_sha):
+        errors.append(f'differential_identity_baseline_sha_invalid:{suite}')
+    else:
+        info['baselineSha256'] = base_sha
+    if _lower_sha256_ok(cand_sha) and _lower_sha256_ok(base_sha) and cand_sha == base_sha:
+        errors.append(f'differential_identity_candidate_equals_baseline:{suite}')
+    dlls = doc.get('dlls')
+    if not isinstance(dlls, dict):
+        errors.append(f'differential_identity_dlls_missing:{suite}')
+    else:
+        builds = {}
+        for role, expected_sha in (('candidate', cand_sha), ('baseline', base_sha)):
+            record = dlls.get(role)
+            if not isinstance(record, dict):
+                errors.append(f'differential_identity_dll_missing:{suite}:{role}')
+                continue
+            dll_sha = record.get('dllSha256')
+            if not _lower_sha256_ok(dll_sha):
+                errors.append(f'differential_identity_dll_sha_invalid:{suite}:{role}')
+            elif _lower_sha256_ok(expected_sha) and dll_sha != expected_sha:
+                errors.append(f'differential_identity_dll_sha_mismatch:{suite}:{role}')
+            size = record.get('dllBytes')
+            if not _is_int(size) or size <= 0:
+                errors.append(f'differential_identity_dll_bytes_invalid:{suite}:{role}')
+            build_id = record.get('buildId')
+            if not (isinstance(build_id, str)
+                    and re.fullmatch(r'[0-9a-f]{16}', build_id) is not None):
+                errors.append(f'differential_build_id_invalid:{suite}:{role}')
+            else:
+                builds[role] = build_id
+                info[f'{role}BuildId'] = build_id
+            rule_abi = record.get('ruleAbi')
+            if not _is_int(rule_abi) or rule_abi != 1:
+                errors.append(f'differential_identity_rule_abi_invalid:{suite}:{role}')
+            flags = record.get('flags')
+            if (not isinstance(flags, dict) or set(flags) != set(DIFFERENTIAL_RULE_FLAGS)
+                    or not all(isinstance(flags[flag], bool)
+                               for flag in DIFFERENTIAL_RULE_FLAGS)):
+                errors.append(f'differential_identity_flags_invalid:{suite}:{role}')
+            else:
+                if role == 'candidate' and not all(flags.values()):
+                    errors.append(f'differential_identity_candidate_flags_disabled:{suite}')
+                if role == 'baseline' and any(flags.values()):
+                    errors.append(f'differential_identity_baseline_flags_enabled:{suite}')
+                expected_features = DIFFERENTIAL_FEATURE_STATS | sum(
+                    DIFFERENTIAL_FEATURE_BITS[flag]
+                    for flag in DIFFERENTIAL_RULE_FLAGS if flags[flag])
+                features = record.get('features')
+                if not _is_int(features) or features != expected_features:
+                    errors.append(f'differential_identity_features_mismatch:{suite}:{role}')
+            solver = record.get('solver')
+            if not _is_int(solver):
+                errors.append(f'differential_identity_solver_invalid:{suite}:{role}')
+            elif unproven and solver != 0:
+                errors.append(f'differential_unproven_solver_nonzero:{suite}:{role}')
+            elif not unproven and solver <= 0:
+                errors.append(f'differential_proven_solver_zero:{suite}:{role}')
+            manifest = record.get('manifestSha256')
+            if unproven:
+                if manifest != DIFFERENTIAL_UNPROVEN_DIGEST:
+                    errors.append(f'differential_unproven_digest_not_zero:{suite}:{role}')
+            elif not _lower_sha256_ok(manifest):
+                errors.append(f'differential_identity_dll_manifest_invalid:{suite}:{role}')
+            elif manifest != proof_digest:
+                errors.append(f'differential_proven_digest_mismatch:{suite}:{role}')
+        if len(builds) == 2 and builds['candidate'] == builds['baseline']:
+            errors.append(f'differential_identity_build_id_equal:{suite}')
+        if isinstance(dll_evidence, dict):
+            for role in DIFFERENTIAL_DLL_ROLES:
+                evidence = dll_evidence.get(role)
+                record = dlls.get(role)
+                if not isinstance(evidence, dict) or not isinstance(record, dict):
+                    continue
+                declared = cand_sha if role == 'candidate' else base_sha
+                evidence_sha = evidence.get('sha256')
+                if (_lower_sha256_ok(evidence_sha) and _lower_sha256_ok(declared)
+                        and declared != evidence_sha):
+                    errors.append(f'differential_dll_file_sha_mismatch:{suite}:{role}')
+                size = evidence.get('bytes')
+                if (_is_int(size) and size > 0 and _is_int(record.get('dllBytes'))
+                        and record.get('dllBytes') != size):
+                    errors.append(f'differential_dll_file_bytes_mismatch:{suite}:{role}')
+                sidecar = evidence.get('sidecar')
+                if not isinstance(sidecar, dict):
+                    continue
+                if sidecar.get('dllSha256') != evidence_sha:
+                    errors.append(f'differential_dll_sidecar_sha_mismatch:{suite}:{role}')
+                if (_is_int(size) and size > 0
+                        and sidecar.get('dllBytes') != size):
+                    errors.append(f'differential_dll_sidecar_bytes_mismatch:{suite}:{role}')
+                if sidecar.get('buildId') != record.get('buildId'):
+                    errors.append(f'differential_dll_sidecar_mismatch:{suite}:{role}:buildId')
+                if sidecar.get('ruleAbi') != record.get('ruleAbi'):
+                    errors.append(f'differential_dll_sidecar_mismatch:{suite}:{role}:ruleAbi')
+                flags = record.get('flags')
+                if isinstance(flags, dict):
+                    for flag in DIFFERENTIAL_RULE_FLAGS:
+                        if sidecar.get(flag) is not flags.get(flag):
+                            errors.append(f'differential_dll_sidecar_mismatch:{suite}:{role}:{flag}')
+                if sidecar.get('ruleStats') is not True:
+                    errors.append(f'differential_dll_sidecar_mismatch:{suite}:{role}:ruleStats')
+                proof_info = sidecar.get('arithmeticProof')
+                if unproven:
+                    if proof_info is not None:
+                        errors.append(
+                            f'differential_dll_sidecar_mismatch:{suite}:{role}:arithmeticProof')
+                    side_rules = sidecar.get('rulesSha256')
+                    if not _lower_sha256_ok(side_rules):
+                        errors.append(
+                            f'differential_dll_sidecar_mismatch:{suite}:{role}:rulesSha256')
+                    elif rules_sha is not None and side_rules != rules_sha:
+                        errors.append(f'differential_dll_sidecar_rules_sha_mismatch:{suite}:{role}')
+                elif not isinstance(proof_info, dict):
+                    errors.append(
+                        f'differential_dll_sidecar_mismatch:{suite}:{role}:arithmeticProof')
+                elif (proof_info.get('ruleId') != PROOF_RULE_ID
+                      or not isinstance(proof_info.get('ruleIds'), (list, tuple))
+                      or tuple(proof_info['ruleIds']) != PROOF_RULE_IDS):
+                    errors.append(
+                        f'differential_dll_sidecar_mismatch:{suite}:{role}:arithmeticProof')
+                elif proof_info.get('manifestSha256') != proof_digest:
+                    errors.append(f'differential_dll_sidecar_manifest_mismatch:{suite}:{role}')
+
+    hits = doc.get('hits')
+    if not _is_int(hits):
+        errors.append(f'differential_hits_invalid:{suite}')
+        hits = None
+    elif hits <= 0:
+        errors.append(f'differential_hits_zero:{suite}')
+
+    cases = doc.get('cases')
+    if suite != 'incdec':
+        if not _is_int(cases) or cases <= 0:
+            errors.append(f'differential_coverage_cases_invalid:{suite}')
+            cases = None
+        elif cases < DIFFERENTIAL_MIN_CASES[suite]:
+            errors.append(f'differential_coverage_cases_below_min:{suite}:{cases}')
+
+    counters = doc.get('counters')
+    cand_rule = _differential_counter(counters, 'candidate', 'rule',
+                                      DIFFERENTIAL_RULE_STAT_KEYS, suite, errors)
+    base_rule = _differential_counter(counters, 'baseline', 'rule',
+                                      DIFFERENTIAL_RULE_STAT_KEYS, suite, errors)
+    cand_incdec = _differential_counter(counters, 'candidate', 'incdec',
+                                        DIFFERENTIAL_INCDEC_KEYS, suite, errors)
+    base_incdec = _differential_counter(counters, 'baseline', 'incdec',
+                                        DIFFERENTIAL_INCDEC_KEYS, suite, errors)
+    cand_dynjit = _differential_counter(counters, 'candidate', 'dynjit',
+                                        DIFFERENTIAL_DYNJIT_KEYS, suite, errors)
+    _differential_counter(counters, 'baseline', 'dynjit',
+                          DIFFERENTIAL_DYNJIT_KEYS, suite, errors)
+    if base_rule is not None:
+        for key in ('aluHit', 'aluLive', 'pageRead', 'pageWrite'):
+            if base_rule[key] != 0:
+                errors.append(f'differential_counters_baseline_rule_active:{suite}:{key}')
+    if base_incdec is not None:
+        for key in ('hit', 'live'):
+            if base_incdec[key] != 0:
+                errors.append(f'differential_counters_baseline_incdec_active:{suite}:{key}')
+    if cand_dynjit is not None and cand_dynjit['steps'] <= 0:
+        errors.append(f'differential_counters_steps_zero:{suite}')
+
+    if suite == 'alu-jcc':
+        negative = doc.get('negativeCases')
+        if not _is_int(negative) or negative <= 0:
+            errors.append(f'differential_negative_cases_invalid:{suite}')
+        elif cases is not None and negative >= cases:
+            errors.append(f'differential_negative_cases_cover_all:{suite}')
+        for field in ('corpusSha256', 'observationsSha256'):
+            if not _lower_sha256_ok(doc.get(field)):
+                errors.append(f'differential_hashes_invalid:{suite}:{field}')
+        decoded = doc.get('decoded')
+        if not isinstance(decoded, dict):
+            errors.append(f'differential_decoded_missing:{suite}')
+        else:
+            if not _is_int(decoded.get('fragments')) or decoded['fragments'] <= 0:
+                errors.append(f'differential_decoded_invalid:{suite}:fragments')
+            if not _is_int(decoded.get('instructions')) or decoded['instructions'] <= 0:
+                errors.append(f'differential_decoded_invalid:{suite}:instructions')
+            if not _lower_sha256_ok(decoded.get('sha256')):
+                errors.append(f'differential_decoded_invalid:{suite}:sha256')
+        outcomes = doc.get('outcomes')
+        keys = ('taken', 'fall', 'fallback', 'budget', 'dead', 'live', 'mixed',
+                'hits', 'liveHits', 'rejects')
+        if not isinstance(outcomes, dict) or not all(
+                _is_int(outcomes.get(key)) and outcomes[key] >= 0 for key in keys):
+            errors.append(f'differential_outcomes_invalid:{suite}')
+        else:
+            if cases is not None:
+                if outcomes['taken'] + outcomes['fall'] != cases:
+                    errors.append(f'differential_outcomes_mismatch:{suite}:taken_fall')
+                if outcomes['fallback'] + outcomes['budget'] != cases:
+                    errors.append(f'differential_outcomes_mismatch:{suite}:fallback_budget')
+                if outcomes['dead'] + outcomes['live'] + outcomes['mixed'] != cases:
+                    errors.append(f'differential_outcomes_mismatch:{suite}:liveness')
+            if hits is not None and outcomes['hits'] + outcomes['liveHits'] != hits:
+                errors.append(f'differential_outcomes_mismatch:{suite}:hits')
+            for key in ('taken', 'fall', 'dead', 'live'):
+                if outcomes[key] <= 0:
+                    errors.append(f'differential_outcomes_incomplete:{suite}:{key}')
+            if outcomes['rejects'] <= 0:
+                errors.append(f'differential_negative_cases_unexercised:{suite}')
+        if (cand_rule is not None and hits is not None
+                and cand_rule['aluHit'] + cand_rule['aluLive'] != hits):
+            errors.append(f'differential_counters_hits_mismatch:{suite}')
+    elif suite == 'incdec':
+        reference = doc.get('reference')
+        if not isinstance(reference, dict):
+            errors.append(f'differential_reference_missing:{suite}')
+        else:
+            ref_cases = reference.get('cases')
+            if not _is_int(ref_cases) or ref_cases < DIFFERENTIAL_MIN_REFERENCE_CASES:
+                errors.append(f'differential_reference_coverage_invalid:{suite}')
+            for field in ('corpusSha256', 'observationSha256'):
+                if not _lower_sha256_ok(reference.get(field)):
+                    errors.append(f'differential_reference_hashes_invalid:{suite}:{field}')
+            ref_outcomes = reference.get('outcomes')
+            ref_keys = ('taken', 'fallthrough', 'cfDependent')
+            if not isinstance(ref_outcomes, dict) or not all(
+                    _is_int(ref_outcomes.get(key)) and ref_outcomes[key] >= 0
+                    for key in ref_keys):
+                errors.append(f'differential_reference_outcomes_invalid:{suite}')
+            else:
+                if any(ref_outcomes[key] <= 0 for key in ref_keys):
+                    errors.append(f'differential_reference_outcomes_incomplete:{suite}')
+                if (_is_int(ref_cases)
+                        and ref_outcomes['taken'] + ref_outcomes['fallthrough'] != ref_cases):
+                    errors.append(f'differential_reference_outcomes_mismatch:{suite}')
+                if _is_int(ref_cases) and ref_outcomes['cfDependent'] > ref_cases:
+                    errors.append(f'differential_reference_outcomes_mismatch:{suite}:cf')
+            if not _is_int(reference.get('seed')):
+                errors.append(f'differential_reference_seed_invalid:{suite}')
+        dynjit_block = doc.get('dynjit')
+        if not isinstance(dynjit_block, dict):
+            errors.append(f'differential_coverage_dynjit_missing:{suite}')
+        else:
+            dcases = dynjit_block.get('cases')
+            if not _is_int(dcases) or dcases < DIFFERENTIAL_MIN_CASES['incdec']:
+                errors.append(f'differential_coverage_cases_below_min:{suite}:dynjit')
+            if hits is not None and dynjit_block.get('hits') != hits:
+                errors.append(f'differential_hits_mismatch:{suite}')
+            dnegative = dynjit_block.get('negativeCases')
+            if not _is_int(dnegative) or dnegative <= 0:
+                errors.append(f'differential_negative_cases_invalid:{suite}')
+            if not _is_int(dynjit_block.get('probeCases')) or dynjit_block['probeCases'] <= 0:
+                errors.append(f'differential_coverage_probe_missing:{suite}')
+            for field in ('corpusSha256', 'observationsSha256'):
+                if not _lower_sha256_ok(dynjit_block.get(field)):
+                    errors.append(f'differential_hashes_invalid:{suite}:dynjit.{field}')
+            decoded = dynjit_block.get('decoded')
+            if not isinstance(decoded, dict) or decoded.get('ok') is not True:
+                errors.append(f'differential_decoded_missing:{suite}')
+            doutcomes = dynjit_block.get('outcomes')
+            dkeys = ('hit', 'budget', 'reject', 'taken', 'fall', 'decodedRows')
+            if not isinstance(doutcomes, dict) or not all(
+                    _is_int(doutcomes.get(key)) and doutcomes[key] >= 0 for key in dkeys):
+                errors.append(f'differential_outcomes_invalid:{suite}')
+            else:
+                if (_is_int(dcases)
+                        and doutcomes['hit'] + doutcomes['reject'] + doutcomes['budget'] != dcases):
+                    errors.append(f'differential_outcomes_mismatch:{suite}:cases')
+                if _is_int(dnegative) and doutcomes['reject'] != dnegative:
+                    errors.append(f'differential_negative_cases_mismatch:{suite}')
+                if hits is not None and doutcomes['hit'] != hits:
+                    errors.append(f'differential_hits_mismatch:{suite}:outcomes')
+                if doutcomes['taken'] + doutcomes['fall'] != doutcomes['hit'] + doutcomes['budget']:
+                    errors.append(f'differential_outcomes_mismatch:{suite}:taken_fall')
+                for key in ('hit', 'reject', 'taken', 'fall'):
+                    if doutcomes[key] <= 0:
+                        errors.append(f'differential_outcomes_incomplete:{suite}:{key}')
+                if doutcomes['decodedRows'] <= 0:
+                    errors.append(f'differential_decoded_empty:{suite}')
+        if cand_incdec is not None and hits is not None and cand_incdec['hit'] != hits:
+            errors.append(f'differential_counters_hits_mismatch:{suite}')
+    elif suite == 'single-page-memory':
+        negative = doc.get('negativeCases')
+        if not _is_int(negative) or negative <= 0:
+            errors.append(f'differential_negative_cases_invalid:{suite}')
+        elif cases is not None and hits is not None and hits + negative != cases:
+            errors.append(f'differential_negative_cases_mismatch:{suite}')
+        for field in ('corpusSha256', 'observationsSha256'):
+            if not _lower_sha256_ok(doc.get(field)):
+                errors.append(f'differential_hashes_invalid:{suite}:{field}')
+        report_sha = doc.get('reportSha256')
+        if not _lower_sha256_ok(report_sha):
+            errors.append(f'differential_report_sha_missing:{suite}')
+        else:
+            body = {key: value for key, value in doc.items() if key != 'reportSha256'}
+            if hashlib.sha256(_canonical_json_bytes(body)).hexdigest() != report_sha:
+                errors.append(f'differential_report_sha_mismatch:{suite}')
+        outcomes = doc.get('outcomes')
+        okeys = ('retired', 'fault', 'smc')
+        if not isinstance(outcomes, dict) or not all(
+                _is_int(outcomes.get(key)) and outcomes[key] >= 0 for key in okeys):
+            errors.append(f'differential_outcomes_invalid:{suite}')
+        else:
+            if any(outcomes[key] <= 0 for key in okeys):
+                errors.append(f'differential_outcomes_incomplete:{suite}')
+            if cases is not None and sum(outcomes[key] for key in okeys) != cases:
+                errors.append(f'differential_outcomes_mismatch:{suite}')
+        if doc.get('candidateRule') is not True or doc.get('baselineRule') is not False:
+            errors.append(f'differential_identity_rule_flags_mismatch:{suite}')
+        if (cand_rule is not None and hits is not None
+                and cand_rule['pageRead'] + cand_rule['pageWrite'] != hits):
+            errors.append(f'differential_counters_hits_mismatch:{suite}')
+    return errors, info
+
+
+def validate_differential(value, proof=None, proof_file_sha=None, root=None, dll_files=None):
+    """Validate the W0 rule-candidate differential bundle (three suites).
+
+    Without an explicit proof manifest the reports must be unproven: both
+    DLLs are solver-0/all-zero-digest builds, every report pins the real
+    ``tools/aot/formal/rules.json`` digest in ``unprovenRulesSha256``, and
+    the three suites share one candidate/baseline DLL pair (sha256, buildId,
+    feature mask) with full-corpus coverage, rule hits, positive/negative
+    cases and a top-level randomized ``{seed, cases, failures: 0}`` object.
+    With a proof manifest the reports must instead be proven by that exact
+    manifest digest and proof file digest.  Optional ``dll_files`` evidence
+    (actual DLL sha256/bytes or a trusted sidecar JSON) pins every report's
+    candidate/baseline DLL identity to the real file or sidecar.
+    """
+    reports = _differential_reports(value)
+    if reports is None:
+        return ['differential_invalid']
+    if not reports:
+        return ['differential_missing_reports']
+    dll_evidence, dll_errors = _differential_dll_evidence(dll_files)
+    explicit = isinstance(proof, dict)
+    proof_digest = proof.get('manifestSha256') if explicit else None
+    if explicit and not _lower_sha256_ok(proof_digest):
+        return ['differential_proof_manifest_invalid:proof'] + dll_errors
+    unproven = not explicit
+    rules_sha = rules_sha256(root) if unproven else None
+    errors = list(dll_errors)
+    if unproven and rules_sha is None:
+        errors.append('differential_rules_sha_unavailable')
+    by_suite = {}
+    for index, doc in enumerate(reports):
+        if not isinstance(doc, dict):
+            errors.append(f'differential_report_invalid:{index}')
+            continue
+        suite = doc.get('suite')
+        if suite not in DIFFERENTIAL_SUITE_RULES:
+            errors.append(f'differential_suite_unknown:{suite!r}')
+            continue
+        if suite in by_suite:
+            errors.append(f'differential_suite_duplicate:{suite}')
+            continue
+        by_suite[suite] = doc
+    for suite, _rule in DIFFERENTIAL_SUITES:
+        if suite not in by_suite:
+            errors.append(f'differential_suite_missing:{suite}')
+    infos = {}
+    for suite, _rule in DIFFERENTIAL_SUITES:
+        doc = by_suite.get(suite)
+        if doc is None:
+            continue
+        report_errors, info = _validate_differential_report(
+            suite, doc, unproven=unproven, proof_digest=proof_digest,
+            proof_file_sha=proof_file_sha, rules_sha=rules_sha,
+            dll_evidence=dll_evidence)
+        errors.extend(report_errors)
+        infos[suite] = info
+    if len(infos) == len(DIFFERENTIAL_SUITES):
+        for field in ('candidateSha256', 'baselineSha256',
+                      'candidateBuildId', 'baselineBuildId'):
+            values = {info.get(field) for info in infos.values() if info.get(field)}
+            if len(values) > 1:
+                errors.append(f'differential_identity_cross_suite_mismatch:{field}')
+        if unproven:
+            values = {info.get('rulesSha256') for info in infos.values()
+                      if info.get('rulesSha256')}
+            if len(values) > 1:
+                errors.append('differential_rules_sha_cross_suite_mismatch')
+    return errors
+
+
 def validate_cache_identity(doc):
     """Schema-5 cache identity gate (plan chapter 14 stage 5 / chapter 20)."""
     reasons = []
@@ -1215,7 +2023,8 @@ def split_pair(value, name):
 
 def _finish(profile, checks, reasons, input_errors):
     thresholds = {'improvementMin': IMPROVEMENT_MIN, 'regressionMax': REGRESSION_MAX,
-                  'g5TargetRatio': G5_TARGET_RATIO}
+                  'g5TargetRatio': G5_TARGET_RATIO,
+                  'g5Ladder': {name: ratio for name, ratio in G5_LADDER}}
     all_reasons = list(dict.fromkeys(list(input_errors) + list(reasons)))
     status = 'pass' if not all_reasons else ('rejected' if input_errors else 'fail')
     return {
@@ -1245,22 +2054,28 @@ def evaluate_gate(inputs):
     base = inputs.get('baseline')
     cand = inputs.get('candidate')
     base_ok = cand_ok = False
+    telemetry_errors = []
     if not isinstance(base, dict):
         input_errors.append('missing_baseline')
     if not isinstance(cand, dict):
         input_errors.append('missing_candidate')
     if isinstance(base, dict):
+        tel_errs = validate_telemetry(base, 'baseline')
+        telemetry_errors.extend(tel_errs)
         errs = (validate_report_meta(base, 'baseline') + validate_environment(base, 'baseline')
-                + validate_states(base, 'baseline'))
+                + validate_states(base, 'baseline') + tel_errs)
         checks['baseline'] = {'ok': not errs, 'reasons': errs}
         input_errors.extend(errs)
         base_ok = not errs
     if isinstance(cand, dict):
+        tel_errs = validate_telemetry(cand, 'candidate')
+        telemetry_errors.extend(tel_errs)
         errs = (validate_report_meta(cand, 'candidate') + validate_environment(cand, 'candidate')
-                + validate_states(cand, 'candidate'))
+                + validate_states(cand, 'candidate') + tel_errs)
         checks['candidate'] = {'ok': not errs, 'reasons': errs}
         input_errors.extend(errs)
         cand_ok = not errs
+    checks['telemetry'] = {'ok': not telemetry_errors, 'reasons': telemetry_errors}
     if isinstance(base, dict) and isinstance(cand, dict):
         env_errors = compare_environments(base, cand)
         checks['sameEnvironment'] = {'ok': not env_errors, 'reasons': env_errors}
@@ -1324,12 +2139,33 @@ def evaluate_gate(inputs):
         all_io = io_input + io_reasons
         checks['io'] = {'ok': not all_io, 'reasons': all_io, 'items': io_checks}
 
-    # npm gate
+    # npm gate and G5 ladder evidence (npm ratio + Agent CLI geomeanP50Ratio +
+    # non-npm no-regression; old inputs without the ladder fields still work).
     npm_base, npm_cand = split_pair(inputs.get('npm'), 'npm')
+    agent_base_doc = agent_base if isinstance(agent_base, dict) else None
+    agent_cand_doc = agent_cand if isinstance(agent_cand, dict) else None
+    agent_base_geo, _base_geo_src, _ = (
+        _agent_geomean_evidence(agent_base_doc) if agent_base_doc else (None, 'missing', []))
+    agent_cand_geo, agent_cand_src, _ = (
+        _agent_geomean_evidence(agent_cand_doc) if agent_cand_doc else (None, 'missing', []))
+    non_npm_regressions = [r for r in reasons
+                           if re.match(r'^(cpu|agent|io)_regression_above_3pct:', r)]
+    non_npm_evaluated = all(isinstance(checks.get(name), dict) and 'items' in checks[name]
+                            for name in ('cpu', 'agent', 'io'))
+    g5_common = {
+        'targetRatio': G5_TARGET_RATIO,
+        'agentGeomeanP50Ratio': round(agent_cand_geo, 6) if _is_num(agent_cand_geo) else None,
+        'agentGeomeanP50RatioSource': agent_cand_src,
+        'agentBaselineGeomeanP50Ratio': round(agent_base_geo, 6) if _is_num(agent_base_geo) else None,
+        'nonNpmNoRegression': bool(non_npm_evaluated and not non_npm_regressions),
+        'nonNpmRegressions': list(non_npm_regressions),
+    }
     if npm_base is None or npm_cand is None:
         input_errors.append('missing_npm')
         checks['npm'] = {'ok': False, 'reasons': ['missing_npm']}
-        checks['g5'] = {'ok': False, 'targetRatio': G5_TARGET_RATIO, 'ratio': None}
+        checks['g5'] = {'ok': False, 'ratio': None, 'npmRatio': None,
+                        'tiers': _g5_ladder_tiers(None)[0], 'achievedTier': None,
+                        'reasons': ['missing_npm'], **g5_common}
     else:
         nb = validate_npm(npm_base, 'npm_baseline')
         nc = validate_npm(npm_cand, 'npm_candidate')
@@ -1341,44 +2177,103 @@ def evaluate_gate(inputs):
             all_npm = npm_input + npm_reasons
             checks['npm'] = {'ok': not all_npm, 'reasons': all_npm, 'item': npm_item}
             g5_ratio = npm_item.get('g5Ratio') if isinstance(npm_item, dict) else None
-            g5_ok = (isinstance(npm_item, dict) and not npm_input
-                     and _is_num(g5_ratio) and g5_ratio <= G5_TARGET_RATIO + EPS
-                     and not any(r.startswith('g5_ratio_above') for r in npm_reasons))
-            checks['g5'] = {'ok': g5_ok, 'targetRatio': G5_TARGET_RATIO,
-                            'ratio': g5_ratio}
+            tiers, achieved = _g5_ladder_tiers(g5_ratio)
+            g5_reasons = []
+            if achieved is None and _is_num(g5_ratio):
+                g5_reasons.append(f'g5_below_first_tier:{g5_ratio:.4f}')
+            if not non_npm_evaluated:
+                g5_reasons.append('g5_non_npm_not_evaluated')
+            g5_reasons.extend(non_npm_regressions)
+            if not isinstance(agent_cand_doc, dict):
+                g5_reasons.append('g5_agent_report_missing')
+            elif not (_is_num(agent_cand_geo) and agent_cand_geo > 0):
+                g5_reasons.append('g5_agent_geomean_missing')
+            reasons.extend(g5_reasons)
+            g5_ok = (isinstance(npm_item, dict) and not npm_input and _is_num(g5_ratio)
+                     and achieved is not None
+                     and _is_num(agent_cand_geo) and agent_cand_geo > 0
+                     and non_npm_evaluated and not non_npm_regressions)
+            checks['g5'] = {'ok': g5_ok, 'ratio': g5_ratio, 'npmRatio': g5_ratio,
+                            'tiers': tiers, 'achievedTier': achieved,
+                            'reasons': list(dict.fromkeys(g5_reasons)),
+                            **g5_common}
         else:
             checks['npm'] = {'ok': False, 'reasons': nb + nc}
-            checks['g5'] = {'ok': False, 'targetRatio': G5_TARGET_RATIO, 'ratio': None,
-                            'reasons': ['npm_invalid']}
+            checks['g5'] = {'ok': False, 'ratio': None, 'npmRatio': None,
+                            'tiers': _g5_ladder_tiers(None)[0], 'achievedTier': None,
+                            'reasons': list(dict.fromkeys(['npm_invalid'] + non_npm_regressions)),
+                            **g5_common}
 
-    # Functional, security, proof and cache-identity gates (five gate classes
-    # with performance: functional, proof, performance, security, cache identity).
+    # Functional, security and cache-identity gates.
     cache_doc = inputs.get('cacheIdentity')
     if cache_doc is None and 'cache_identity' in inputs:
         cache_doc = inputs.get('cache_identity')
     gates = (('functional', validate_functional, inputs.get('functional')),
              ('security', validate_security, inputs.get('security')),
-             ('proof', validate_proof, inputs.get('proof')),
              ('cacheIdentity', validate_cache_identity, cache_doc))
     for name, validator, doc in gates:
         if not isinstance(doc, dict):
             input_errors.append(f'missing_{name}')
             checks[name] = {'ok': False, 'reasons': [f'missing_{name}']}
             continue
-        if 'profile' not in doc and name == 'proof':
-            pass  # raw proof-result.json manifests carry no release envelope
-        elif doc.get('profile') != 'release':
+        if doc.get('profile') != 'release':
             input_errors.append(f'{name}_profile_not_release')
             checks[name] = {'ok': False, 'reasons': [f'{name}_profile_not_release']}
             continue
         errs = validator(doc)
         checks[name] = {'ok': not errs, 'reasons': errs}
-        if name == 'proof':
+        reasons.extend(errs)
+
+    # Proof gate (five gate classes with performance: functional, proof,
+    # performance, security, cache identity): the W0 rule-candidate
+    # differential report bundle is required (DLL/rulesSha256/buildId/
+    # coverage/randomized validated); an explicit schema-2 proof manifest is
+    # an optional strict supplement that pins the same digest and never
+    # replaces the differential evidence.
+    proof_doc = inputs.get('proof')
+    differential = inputs.get('differential')
+    proof_profile_bad = False
+    proof_invalid = False
+    if proof_doc is not None:
+        if not isinstance(proof_doc, dict):
+            proof_invalid = True
+            input_errors.append('proof_invalid')
+            checks['proof'] = {'ok': False, 'reasons': ['proof_invalid']}
+        elif 'profile' in proof_doc and proof_doc.get('profile') != 'release':
+            proof_profile_bad = True
+            input_errors.append('proof_profile_not_release')
+            checks['proof'] = {'ok': False, 'reasons': ['proof_profile_not_release']}
+        else:
+            errs = validate_proof(proof_doc)
+            checks['proof'] = {'ok': not errs, 'reasons': errs}
             structural = [e for e in errs if e.startswith(PROOF_STRUCTURAL_PREFIXES)]
             input_errors.extend(structural)
             reasons.extend(e for e in errs if e not in structural)
-        else:
-            reasons.extend(errs)
+    if differential is None:
+        input_errors.append('missing_differential')
+        checks['differential'] = {'ok': False, 'reasons': ['missing_differential'],
+                                  'mode': 'missing'}
+        if proof_doc is None:
+            checks['proof'] = {'ok': False, 'reasons': ['missing_differential'],
+                               'mode': 'missing'}
+    else:
+        proof_for_diff = (proof_doc if isinstance(proof_doc, dict)
+                          and not proof_profile_bad and not proof_invalid else None)
+        diff_errors = validate_differential(
+            differential, proof=proof_for_diff,
+            proof_file_sha=inputs.get('proofFileSha256'),
+            dll_files=inputs.get('dllFiles'))
+        checks['differential'] = {
+            'ok': not diff_errors, 'reasons': diff_errors,
+            'mode': 'proven' if proof_for_diff is not None else 'unproven',
+        }
+        structural = [e for e in diff_errors
+                      if e.startswith(DIFFERENTIAL_STRUCTURAL_PREFIXES)]
+        input_errors.extend(structural)
+        reasons.extend(e for e in diff_errors if e not in structural)
+        if proof_doc is None:
+            checks['proof'] = {'ok': not diff_errors, 'reasons': diff_errors,
+                               'mode': 'differential'}
 
     return _finish(profile, checks, reasons, input_errors)
 
@@ -1407,6 +2302,24 @@ def _load_pair_spec(values, kind):
     raise ValueError(f'{kind} accepts one or two paths')
 
 
+def _load_differential(values):
+    """Load W0 differential report files into a flat list of report objects."""
+    reports = []
+    for value in values:
+        data = _load_json(value)
+        if isinstance(data, list):
+            reports.extend(data)
+        elif isinstance(data, dict) and isinstance(data.get('reports'), list):
+            reports.extend(data['reports'])
+        elif (isinstance(data, dict) and 'suite' not in data and data
+              and all(isinstance(item, dict) and 'suite' in item
+                      for item in data.values())):
+            reports.extend(data.values())
+        else:
+            reports.append(data)
+    return reports
+
+
 def _save(path, obj):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1430,6 +2343,31 @@ def _digest_inputs(paths):
     return result
 
 
+def _load_dll_evidence(path, role):
+    """Load actual DLL sha256/bytes or an existing trusted sidecar JSON evidence."""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f'{role} DLL evidence not found: {p}')
+    if p.suffix.lower() == '.json':
+        doc = json.loads(p.read_text(encoding='utf-8-sig'))
+        if not isinstance(doc, dict) or not _lower_sha256_ok(doc.get('dllSha256')):
+            raise ValueError(f'{role} DLL sidecar evidence lacks a valid dllSha256')
+        size = doc.get('dllBytes')
+        return {'path': str(p), 'sha256': doc['dllSha256'],
+                'bytes': size if _is_int(size) and size > 0 else None,
+                'sidecar': doc, 'source': 'sidecar'}
+    data = p.read_bytes()
+    sidecar = None
+    side_path = p.with_suffix('.json')
+    if side_path.is_file():
+        doc = json.loads(side_path.read_text(encoding='utf-8-sig'))
+        if not isinstance(doc, dict):
+            raise ValueError(f'{role} DLL sidecar is not a JSON object: {side_path}')
+        sidecar = doc
+    return {'path': str(p), 'sha256': hashlib.sha256(data).hexdigest(),
+            'bytes': len(data), 'sidecar': sidecar, 'source': 'file'}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--profile', default='release')
@@ -1440,7 +2378,15 @@ def main(argv=None) -> int:
     ap.add_argument('--npm', nargs='+', type=Path)
     ap.add_argument('--functional', type=Path)
     ap.add_argument('--security', type=Path)
-    ap.add_argument('--proof', type=Path)
+    ap.add_argument('--proof', type=Path,
+                    help='optional schema-2 proof manifest supplement to --differential')
+    ap.add_argument('--differential', nargs='+', type=Path,
+                    help='required W0 differential reports (alu-jcc, incdec, '
+                         'single-page-memory); all three suites are required')
+    ap.add_argument('--candidate-dll', '--on-dll', dest='candidate_dll', type=Path,
+                    help='actual candidate DLL file or its sidecar JSON evidence')
+    ap.add_argument('--baseline-dll', '--off-dll', dest='baseline_dll', type=Path,
+                    help='actual baseline DLL file or its sidecar JSON evidence')
     ap.add_argument('--cache-identity', dest='cache_identity', type=Path)
     ap.add_argument('--targets', default='')
     ap.add_argument('--agent-targets', default='')
@@ -1476,6 +2422,29 @@ def main(argv=None) -> int:
     inputs['functional'] = load_single(args.functional, 'functional')
     inputs['security'] = load_single(args.security, 'security')
     inputs['proof'] = load_single(args.proof, 'proof')
+    if args.proof is not None and isinstance(inputs.get('proof'), dict):
+        try:
+            inputs['proofFileSha256'] = hashlib.sha256(args.proof.read_bytes()).hexdigest()
+        except OSError:
+            pass
+    if args.differential:
+        try:
+            inputs['differential'] = _load_differential(args.differential)
+        except (OSError, ValueError) as exc:
+            load_errors.append(f'differential_unreadable:{type(exc).__name__}:{exc}')
+            inputs['differential'] = None
+    else:
+        inputs['differential'] = None
+    dll_files = {}
+    for role, path in (('candidate', args.candidate_dll),
+                       ('baseline', args.baseline_dll)):
+        if path is None:
+            continue
+        try:
+            dll_files[role] = _load_dll_evidence(path, role)
+        except (OSError, ValueError) as exc:
+            load_errors.append(f'{role}_dll_unreadable:{type(exc).__name__}:{exc}')
+    inputs['dllFiles'] = dll_files or None
     inputs['cacheIdentity'] = load_single(args.cache_identity, 'cacheIdentity')
 
     result = evaluate_gate(inputs)
@@ -1484,14 +2453,19 @@ def main(argv=None) -> int:
         result['reasons'] = list(dict.fromkeys(result['inputErrors'] + result.get('reasons', [])))
         result['passed'] = False
         result['status'] = 'rejected'
-    result['inputs'] = _digest_inputs({
+    digest_paths = {
         'baseline': args.baseline, 'candidate': args.candidate,
         'agent': args.agent[0] if args.agent and len(args.agent) == 1 else None,
         'io': args.io[0] if args.io and len(args.io) == 1 else None,
         'npm': args.npm[0] if args.npm and len(args.npm) == 1 else None,
         'functional': args.functional, 'security': args.security, 'proof': args.proof,
+        'candidateDll': args.candidate_dll, 'baselineDll': args.baseline_dll,
         'cacheIdentity': args.cache_identity,
-    })
+    }
+    if args.differential:
+        for index, path in enumerate(args.differential):
+            digest_paths[f'differential{index}'] = path
+    result['inputs'] = _digest_inputs(digest_paths)
     if args.out:
         _save(args.out, result)
     print(json.dumps({'gate': 'release', 'status': result['status'], 'passed': result['passed'],

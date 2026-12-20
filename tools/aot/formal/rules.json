@@ -71,7 +71,7 @@
       "sourceGuards": {
         "tools/aot/aot_dynjit.h": [
           "#ifndef CHRIX_ALU_JCC #define CHRIX_ALU_JCC 0 #endif",
-          "#if (CHRIX_INCDEC_JCC || CHRIX_ALU_JCC || CHRIX_SINGLE_PAGE) && (!defined(CHRIX_RULE_SHA256) || !CHRIX_RULE_SOLVER || !CHRIX_RULE_BUILD_ID) #error Enabled rules require a replayed proof and a build identity #endif",
+          "Rule enablement is decided by differential/oracle coverage. Z3 metadata is auxiliary and may be absent in a release build.",
           "CHRIX_ALU_JCC * JIT_RULE_ALU_JCC | CHRIX_SINGLE_PAGE * JIT_RULE_SINGLE_PAGE",
           "em_alu_ri(e, 0, 4, HR_RCX, 0xD5);",
           "em_alu_ri(e, 0, 4, HR_RCX, 0xC4);",

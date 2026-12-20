@@ -36,7 +36,7 @@ enum JitcReason : uint32_t {
     JITC_R_DISCARD_SIZE,        /* header/file size invariant broken */
     JITC_R_DISCARD_VERSION,     /* header cache version mismatch */
     JITC_R_DISCARD_BUILD_TAG,   /* header build_tag != expected tag (forged/misplaced) */
-    JITC_R_DISCARD_IDENTITY,    /* rule identity invalid or foreign */
+    JITC_R_DISCARD_IDENTITY,    /* identity illegal (abi/build_id/feature bits, proof pair) or foreign */
     JITC_R_DISCARD_LAYOUT,      /* header layout invariant broken */
     JITC_R_DISCARD_SLOT,        /* slot out of range or unknown flag bits */
     JITC_R_DISCARD_ENTRY,       /* miss entry out of range */
@@ -552,7 +552,9 @@ static inline void commit(PreparedCache &jc) {
         auto pCompile = reinterpret_cast<pfn_compile_tpl>(reinterpret_cast<void *>(GetProcAddress(hAot, "chrix_aot_jitcache_compile_trace")));
         auto pRuleId = reinterpret_cast<pfn_rule_identity>(reinterpret_cast<void *>(GetProcAddress(hAot, "chrix_aot_rule_identity")));
         /* A DLL without the rule-identity export is a pre-v2 DLL: refuse to compile or merge anything
-         * with it instead of treating it as the new DLL. */
+         * with it instead of treating it as the new DLL. A rules-enabled DLL built without a replayed
+         * proof exports solver_version=0 with an all-zero digest; that identity is legal, and it still
+         * differs from every proof-bearing identity, so the two caches can never mix. */
         JitRuleIdentity curIdentity{};
         bool idOk = false;
         if (!tagOk) {

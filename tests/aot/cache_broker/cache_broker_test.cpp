@@ -17,6 +17,10 @@
  *   S6 bad records       : bad checksum, page_sha / start_off / key_flags / identity mismatches,
  *                          misaligned or out-of-range slot rec_off, and forged header counts are
  *                          never reused.
+ *   S10 optional proof    : a rules-enabled build without a replayed proof keeps a legal cache
+ *                          identity (solver_version 0 with an all-zero digest), while a solver
+ *                          version and a manifest digest stay a strict pair and an unproven
+ *                          header can never adopt a proof-bearing record.
  *
  * The test only reads the shared broker header and the two prebuilt DLLs; all outputs go to
  * <exeDir>/<scenario> which is .work/p60/broker when launched through run.ps1.
@@ -1504,6 +1508,168 @@ static void scenario9_reasons(Ctx &c) {
     }
 }
 
+// ---------------------------------------------------------------- S10 optional proof identity
+
+// Header-only blob carrying the exact layout invariants the broker writes, so the shared
+// validators can be driven with a synthetic JitRuleIdentity without compiling a record.
+static std::vector<uint8_t> build_header_blob(uint64_t tag, const JitRuleIdentity &id, uint32_t nRecords) {
+    const uint32_t nSlots = 256u;
+    uint64_t recsOff = (sizeof(JitCacheHdr) + static_cast<uint64_t>(nSlots) * sizeof(JitCacheSlot) + 7ULL) & ~7ULL;
+    uint64_t total = recsOff + static_cast<uint64_t>(nRecords) * sizeof(JitTplHdr);
+    std::vector<uint8_t> blob(static_cast<size_t>(total), 0);
+    auto *hdr = reinterpret_cast<JitCacheHdr *>(blob.data());
+    hdr->magic = CHRIX_JITCACHE_MAGIC;
+    hdr->version = CHRIX_JITCACHE_VER;
+    hdr->build_tag = tag;
+    hdr->total_bytes = static_cast<uint32_t>(total);
+    hdr->n_slots = nSlots;
+    hdr->n_records = nRecords;
+    hdr->recs_off = static_cast<uint32_t>(recsOff);
+    hdr->identity = id;
+    return blob;
+}
+
+// Minimal template record that satisfies jitcache_validate_tpl on its own: one entry at
+// `off` whose 4-byte body starts with the ENDBR64 prologue the validator requires.
+static std::vector<uint8_t> build_synthetic_record(const JitRuleIdentity &id, const uint64_t h[4],
+                                                   uint16_t off, uint16_t flags) {
+    const uint32_t codeLen = 4u;
+    uint64_t need = sizeof(JitTplHdr) + sizeof(JitTplEntry) + codeLen;
+    uint32_t recBytes = static_cast<uint32_t>((need + 7u) & ~7ULL);
+    std::vector<uint8_t> rec(recBytes, 0);
+    auto *th = reinterpret_cast<JitTplHdr *>(rec.data());
+    th->rec_bytes = recBytes;
+    th->code_len = codeLen;
+    th->main_len = codeLen;
+    th->n_entries = 1u;
+    th->n_relocs = 0u;
+    th->n_links = 0u;
+    th->key_flags = flags;
+    th->page_next_off = 0u;
+    th->identity = id;
+    std::memcpy(th->page_sha, h, 32u);
+    auto *ents = reinterpret_cast<JitTplEntry *>(th + 1);
+    ents[0].start_off = off;
+    ents[0].pad16 = 0u;
+    ents[0].code_off = 0u;
+    uint8_t *code = reinterpret_cast<uint8_t *>(ents + 1);
+    code[0] = 0xF3u; code[1] = 0x0Fu; code[2] = 0x1Eu; code[3] = 0xFAu;
+    th->checksum = jitc_checksum(th);
+    return rec;
+}
+
+// The identity matrix needs no DLL: the same header the Broker and the Worker share is
+// driven directly, so optional-proof behaviour is checked on every test run.
+static void scenario10_proof_identity() {
+    section("S10 optional proof: cache identity legality matrix");
+    const uint64_t tag = 0x0A0B0C0D0E0F1011ULL;
+    uint8_t sha[32];
+    uint64_t h[4];
+    for (unsigned i = 0; i < 32u; ++i) sha[i] = static_cast<uint8_t>(i * 7u + 1u);
+    std::memcpy(h, sha, 32u);
+    const uint32_t solver550 = (5u << 16) | (5u << 8); // packed 5.5.0, same layout as CHRIX_RULE_SOLVER
+    const uint16_t allRuleBits = static_cast<uint16_t>(JIT_RULE_INCDEC_JCC | JIT_RULE_ALU_JCC | JIT_RULE_SINGLE_PAGE);
+    auto ident = [](uint16_t features, uint32_t solverVersion, bool digest) {
+        JitRuleIdentity id{};
+        id.rule_abi = static_cast<uint16_t>(CHRIX_RULE_ABI);
+        id.features = features;
+        id.solver_version = solverVersion;
+        id.build_id = 0x0123456789ABCDEFULL;
+        if (digest) for (unsigned i = 0; i < 32u; ++i) id.manifest[i] = static_cast<uint8_t>(0xA5u + i);
+        return id;
+    };
+
+    // Unproven builds: solver=0 with an all-zero digest stays a legal identity for every
+    // rule feature set, because rule enablement is gated by differential/oracle coverage.
+    JitRuleIdentity unprovenIdle = ident(0u, 0u, false);
+    JitRuleIdentity unprovenStats = ident(static_cast<uint16_t>(JIT_RULE_STATS), 0u, false);
+    JitRuleIdentity unprovenIncDec = ident(static_cast<uint16_t>(JIT_RULE_INCDEC_JCC), 0u, false);
+    JitRuleIdentity unprovenAlu = ident(static_cast<uint16_t>(JIT_RULE_ALU_JCC), 0u, false);
+    JitRuleIdentity unprovenSingle = ident(static_cast<uint16_t>(JIT_RULE_SINGLE_PAGE), 0u, false);
+    JitRuleIdentity unprovenAll = ident(static_cast<uint16_t>(allRuleBits | JIT_RULE_STATS), 0u, false);
+    check(jitc_identity_valid(&unprovenIdle), "10a unproven identity without rule bits is valid");
+    check(jitc_identity_valid(&unprovenStats), "10a unproven identity with ruleStats only is valid");
+    check(jitc_identity_valid(&unprovenIncDec), "10a unproven identity with incdec_jcc is valid");
+    check(jitc_identity_valid(&unprovenAlu), "10a unproven identity with alu_jcc is valid");
+    check(jitc_identity_valid(&unprovenSingle), "10a unproven identity with single_page is valid");
+    check(jitc_identity_valid(&unprovenAll), "10a unproven identity with every rule bit is valid");
+
+    // Explicit proof: solver version and manifest digest are one claim and stay a strict pair.
+    JitRuleIdentity provenAll = ident(static_cast<uint16_t>(allRuleBits | JIT_RULE_STATS), solver550, true);
+    JitRuleIdentity provenNoRule = ident(0u, solver550, true);
+    JitRuleIdentity solverOnly = ident(static_cast<uint16_t>(JIT_RULE_INCDEC_JCC), solver550, false);
+    JitRuleIdentity digestOnly = ident(static_cast<uint16_t>(JIT_RULE_INCDEC_JCC), 0u, true);
+    check(jitc_identity_valid(&provenAll), "10b proof identity with solver version and digest is valid");
+    check(jitc_identity_valid(&provenNoRule), "10b proof identity without rule bits is valid");
+    check(!jitc_identity_valid(&solverOnly), "10b solver version without a proof digest is rejected");
+    check(!jitc_identity_valid(&digestOnly), "10b proof digest without a solver version is rejected");
+
+    // Structural invariants are unchanged by the optional proof.
+    JitRuleIdentity wrongAbi = ident(0u, 0u, false);
+    wrongAbi.rule_abi = static_cast<uint16_t>(CHRIX_RULE_ABI + 1u);
+    JitRuleIdentity zeroAbi = ident(0u, 0u, false);
+    zeroAbi.rule_abi = 0u;
+    JitRuleIdentity zeroBuild = ident(0u, 0u, false);
+    zeroBuild.build_id = 0;
+    JitRuleIdentity unknownLow = ident(0x10u, 0u, false);
+    JitRuleIdentity unknownHigh = ident(static_cast<uint16_t>(JIT_RULE_INCDEC_JCC | 0x8000u), 0u, false);
+    check(!jitc_identity_valid(&wrongAbi), "10c rule_abi mismatch is rejected");
+    check(!jitc_identity_valid(&zeroAbi), "10c zero rule_abi is rejected");
+    check(!jitc_identity_valid(&zeroBuild), "10c zero build_id is rejected");
+    check(!jitc_identity_valid(&unknownLow), "10c unknown feature bit 0x10 is rejected");
+    check(!jitc_identity_valid(&unknownHigh), "10c unknown feature bit 0x8000 is rejected");
+    check(!jitc_identity_valid(nullptr), "10c null identity is rejected");
+
+    // Proof state is part of identity equality, so proven and unproven caches never alias.
+    check(jitc_identity_equal(&unprovenAll, &unprovenAll) && jitc_identity_equal(&provenAll, &provenAll),
+          "10d identical identities compare equal");
+    check(!jitc_identity_equal(&unprovenAll, &provenAll),
+          "10d unproven and proof-bearing identities with the same features never compare equal");
+    check(!jitc_identity_equal(&unprovenAll, &unprovenIdle),
+          "10d differing rule feature bits never compare equal");
+
+    // The shared header validator accepts a rules-enabled unproven identity and still reports
+    // the strict proof-pair and unknown-feature violations as JITC_IDENTITY.
+    {
+        std::vector<uint8_t> ok = build_header_blob(tag, unprovenAll, 1u);
+        check(jitc_check_header(reinterpret_cast<const JitCacheHdr *>(ok.data()), ok.size(), tag) == JITC_OK,
+              "10e header with a rules-enabled unproven identity passes jitc_check_header");
+        unsigned st = 99;
+        jitcache_lookup_checked(ok.data(), static_cast<uint32_t>(ok.size()), tag, sha, 0, 0, &st);
+        check(st == JITC_KEY_MISS, "10e unproven-identity blob with no matching slot reports JITC_KEY_MISS");
+    }
+    for (const auto &bad : {std::pair<const JitRuleIdentity *, const char *>{&solverOnly, "solver version without a digest"},
+                            std::pair<const JitRuleIdentity *, const char *>{&digestOnly, "digest without a solver version"},
+                            std::pair<const JitRuleIdentity *, const char *>{&wrongAbi, "rule_abi mismatch"},
+                            std::pair<const JitRuleIdentity *, const char *>{&unknownLow, "unknown feature bit"}}) {
+        std::vector<uint8_t> v = build_header_blob(tag, *bad.first, 1u);
+        check(jitc_check_header(reinterpret_cast<const JitCacheHdr *>(v.data()), v.size(), tag) == JITC_IDENTITY,
+              std::string("10e header with ") + bad.second + " reports JITC_IDENTITY");
+    }
+
+    // A blob claiming a legal unproven identity cannot adopt a proof-bearing record: the
+    // header/record identity binding is enforced independently of the proof state.
+    {
+        RecSpec rs{};
+        std::memcpy(rs.h, h, 32);
+        rs.off = 0;
+        rs.flags = 0;
+        rs.rec = build_synthetic_record(provenAll, h, 0u, 0u);
+        check(jitcache_validate_tpl(rs.rec.data(), 0u, static_cast<uint32_t>(rs.rec.size()), 0u) != nullptr,
+              "10f synthetic proof-bearing record validates on its own");
+        std::vector<uint8_t> own = build_blob(tag, provenAll, std::vector<RecSpec>{rs}, CHRIX_JITCACHE_VER);
+        unsigned st = 99;
+        check(jitcache_lookup_checked(own.data(), static_cast<uint32_t>(own.size()), tag, sha, 0, 0, &st) != nullptr &&
+                  st == JITC_OK,
+              "10f proven header resolves the proven record");
+        std::vector<uint8_t> forged = build_blob(tag, unprovenAll, std::vector<RecSpec>{rs}, CHRIX_JITCACHE_VER);
+        jitcache_lookup_checked(forged.data(), static_cast<uint32_t>(forged.size()), tag, sha, 0, 0, &st);
+        check(st == JITC_RECORD, "10f proof-bearing record under an unproven header identity reports JITC_RECORD");
+        check(jitcache_lookup(forged.data(), static_cast<uint32_t>(forged.size()), tag, sha, 0, 0) == nullptr,
+              "10f proof-bearing record under an unproven header identity is never returned");
+    }
+}
+
 // ---------------------------------------------------------------- entry point
 
 int wmain(int argc, wchar_t **argv) {
@@ -1559,6 +1725,7 @@ int wmain(int argc, wchar_t **argv) {
         scenario7_vcpu(c);
         scenario8_flags(c);
         scenario9_reasons(c);
+        scenario10_proof_identity();
     } catch (const std::exception &e) {
         std::printf("FATAL: unhandled exception: %s\n", e.what());
         return 2;

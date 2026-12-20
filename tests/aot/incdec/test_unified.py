@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Hermetic contract tests for the unified schema-2 proof chain in tests/aot/incdec.
+"""Hermetic contract tests for the unified evidence chain in tests/aot/incdec.
 
 Covers, without any DLL, WSL call or solver run:
 
 * dynjit.load_proof: accepts a well-formed schema-2 manifest and rejects
   schema/ruleId/ruleIds/manifestSha256/sourceSha256/check-inventory violations;
+* dynjit.load_evidence / unproven_proof / rules_sha256 / check_sidecar / check_identity:
+  ``--proof`` is optional, an explicit manifest stays strict, and an unproven run
+  requires a null arithmeticProof, solver 0 with an all-zero digest and a sidecar
+  top-level ``rulesSha256`` equal to the real tools/aot/formal/rules.json digest;
+* the three runners keep ``--proof`` optional and refuse ``--replay-proof`` without it;
 * incdec_rule: corpus determinism, coverage, replay round-trip and the
   C#-probe/spec agreement of every RAX-destination positive case;
 * dynjit.changed_ranges / minimize / json_safe / report helpers;
-* the three runner entry points build their argparse interfaces.
+* the three runner entry points build their argparse interfaces;
+* the replayable randomized phase: deterministic generators for all three
+  suites, real-count accounting of the top-level ``randomized`` object, CLI
+  seed/case validation and the memory report self-hash covering ``randomized``.
 
 Run: python -B tests/aot/incdec/test_unified.py
 """
@@ -55,6 +63,37 @@ def make_proof(checks=None, sources=None, **overrides):
     body.pop('manifestSha256', None)
     payload['manifestSha256'] = dynjit.sha(dynjit.canonical(body))
     return payload
+
+
+RULES_SHA = dynjit.rules_sha256()
+BUILD_ID = 0x0123456789ABCDEF
+SOLVER_550 = (5 << 16) | (5 << 8)
+
+
+def expected_features(incdec=False, alu=False, single=False, stats=True):
+    return ((dynjit.FEATURE_RULE_STATS if stats else 0)
+            | (dynjit.FEATURE_INCDEC_JCC if incdec else 0)
+            | (dynjit.FEATURE_ALU_JCC if alu else 0)
+            | (dynjit.FEATURE_SINGLE_PAGE if single else 0))
+
+
+def make_sidecar(**overrides):
+    """A structurally complete chrix-aot.json sidecar; overrides drive the negative cases."""
+    info = {
+        'dllSha256': 'a' * 64, 'dllBytes': 4096, 'buildId': '0123456789abcdef',
+        'compilerVersion': 9, 'ruleAbi': 1, 'abiVersion': 1,
+        'incdecJcc': False, 'aluJcc': False, 'singlePage': False, 'ruleStats': True,
+        'rulesSha256': RULES_SHA, 'arithmeticProof': None,
+    }
+    info.update(overrides)
+    return info
+
+
+def make_identity(features, solver, digest, build=BUILD_ID, rule_abi=1):
+    """48-byte little-endian JitRuleIdentity image as the DLL export would write it."""
+    if isinstance(digest, str):
+        digest = bytes.fromhex(digest)
+    return struct.pack('<HHIQ32s', rule_abi, features, solver, build, digest)
 
 
 class ProofLoaderTests(unittest.TestCase):
@@ -129,6 +168,219 @@ class ProofLoaderTests(unittest.TestCase):
                 dynjit.load_proof(path)
             with self.assertRaises(ValueError):
                 dynjit.load_proof(Path(tmp) / 'missing.json')
+
+
+class UnprovenEvidenceTests(unittest.TestCase):
+    """``--proof`` is optional: the unproven mode is explicit and the rule file binds it."""
+
+    def test_rules_sha256_pins_the_reviewed_rule_file(self):
+        self.assertEqual(dynjit.rules_sha256(),
+                         dynjit.sha((ROOT / dynjit.RULES_SHA256_PATH).read_bytes()))
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                dynjit.rules_sha256(tmp)
+
+    def test_unproven_proof_shape(self):
+        evidence = dynjit.unproven_proof()
+        json.dumps(evidence)
+        self.assertTrue(dynjit.is_unproven(evidence))
+        self.assertEqual(evidence['ruleId'], dynjit.RULE_ID)
+        self.assertEqual(evidence['ruleIds'], list(dynjit.RULE_IDS))
+        self.assertIsNone(evidence['manifestSha256'])
+        self.assertIsNone(evidence['fileSha256'])
+        self.assertIsNone(evidence['solver'])
+        self.assertEqual(evidence['rulesSha256'], dynjit.rules_sha256())
+        self.assertEqual(dynjit.proof_summary(evidence),
+                         {'ruleId': dynjit.RULE_ID, 'ruleIds': list(dynjit.RULE_IDS),
+                          'manifestSha256': None})
+
+    def test_is_unproven_rejects_other_evidence_shapes(self):
+        for value in (None, 'a' * 64, {'manifestSha256': 'a' * 64},
+                      dict(dynjit.unproven_proof(), unproven=False),
+                      make_proof()):
+            with self.subTest(type(value).__name__):
+                self.assertFalse(dynjit.is_unproven(value))
+
+    def test_load_evidence_selects_the_mode(self):
+        self.assertTrue(dynjit.is_unproven(dynjit.load_evidence(None)))
+        self.assertEqual(dynjit.load_evidence(None), dynjit.unproven_proof())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'proof.json'
+            path.write_text(json.dumps(make_proof()), encoding='utf-8')
+            self.assertEqual(dynjit.load_evidence(path), dynjit.load_proof(path))
+            self.assertFalse(dynjit.is_unproven(dynjit.load_evidence(path)))
+            with self.assertRaises(ValueError):
+                dynjit.load_evidence(None, replay=True)
+            self.assertFalse(dynjit.load_evidence(path, replay=False)['replayed'])
+
+
+class UnprovenContractTests(unittest.TestCase):
+    """Sidecar + identity contract of both modes, exercised without any DLL."""
+
+    def test_unproven_sidecar_needs_the_real_rules_digest(self):
+        off = make_sidecar()
+        contract = dynjit.check_sidecar(off, off['dllSha256'], expect='off',
+                                        proof=dynjit.unproven_proof())
+        self.assertTrue(contract['unproven'])
+        self.assertEqual(contract['digest'], dynjit.UNPROVEN_DIGEST)
+        self.assertEqual(contract['rulesSha256'], RULES_SHA)
+        self.assertEqual(contract['expected_features'], dynjit.FEATURE_RULE_STATS)
+        on = make_sidecar(incdecJcc=True, aluJcc=True, singlePage=True)
+        on_contract = dynjit.check_sidecar(on, on['dllSha256'], expect='on', proof=None)
+        self.assertEqual(on_contract['expected_features'],
+                         expected_features(incdec=True, alu=True, single=True))
+        self.assertEqual(on_contract['flags'],
+                         {'incdecJcc': True, 'aluJcc': True, 'singlePage': True})
+
+    def test_unproven_sidecar_rejections(self):
+        for label, overrides in {
+                'rules-digest-wrong': {'rulesSha256': '0' * 64},
+                'rules-digest-malformed': {'rulesSha256': 'zz'},
+                'rules-digest-uppercase': {'rulesSha256': RULES_SHA.upper()},
+                'rules-digest-missing': {'rulesSha256': None},
+                'proof-declared': {'arithmeticProof': {
+                    'ruleId': dynjit.RULE_ID, 'ruleIds': list(dynjit.RULE_IDS),
+                    'manifestSha256': 'b' * 64}},
+                'stats-off': {'ruleStats': False},
+                'flag-not-boolean': {'incdecJcc': 1},
+        }.items():
+            with self.subTest(label):
+                info = make_sidecar(**overrides)
+                with self.assertRaises(ValueError):
+                    dynjit.check_sidecar(info, info['dllSha256'], proof=dynjit.unproven_proof())
+        info = make_sidecar()
+        with self.subTest('dll-digest-mismatch'), self.assertRaises(ValueError):
+            dynjit.check_sidecar(info, 'b' * 64, proof=dynjit.unproven_proof())
+        with self.subTest('expect-mismatch'), self.assertRaises(ValueError):
+            dynjit.check_sidecar(make_sidecar(incdecJcc=True), 'a' * 64, expect='off',
+                                 proof=dynjit.unproven_proof())
+
+    def test_unproven_identity_must_stay_unproven(self):
+        info = make_sidecar(incdecJcc=True, aluJcc=True, singlePage=True)
+        features = expected_features(incdec=True, alu=True, single=True)
+        plain = make_identity(features, 0, '0' * 64)
+        dynjit.check_identity(plain, info, features, dynjit.UNPROVEN_DIGEST, unproven=True)
+        for label, identity in {
+                'solver-without-digest': make_identity(features, SOLVER_550, '0' * 64),
+                'digest-without-solver': make_identity(features, 0, 'c' * 64),
+                'features-mismatch': make_identity(dynjit.FEATURE_RULE_STATS, 0, '0' * 64),
+                'build-mismatch': make_identity(features, 0, '0' * 64, build=BUILD_ID + 1),
+                'rule-abi-mismatch': make_identity(features, 0, '0' * 64, rule_abi=2),
+                'short-identity': bytes(47),
+        }.items():
+            with self.subTest(label), self.assertRaises(ValueError):
+                dynjit.check_identity(identity, info, features, dynjit.UNPROVEN_DIGEST,
+                                      unproven=True)
+        for label, sidecar in (('sidecar-rule-abi', make_sidecar(ruleAbi=2)),
+                               ('sidecar-abi-version', make_sidecar(abiVersion=2)),
+                               ('sidecar-build-id', make_sidecar(buildId='0000000000000001'))):
+            with self.subTest(label), self.assertRaises(ValueError):
+                dynjit.check_identity(plain, sidecar, features, dynjit.UNPROVEN_DIGEST,
+                                      unproven=True)
+
+    def test_explicit_proof_stays_strict(self):
+        digest = 'b' * 64
+        sidecar = make_sidecar(arithmeticProof={
+            'ruleId': dynjit.RULE_ID, 'ruleIds': list(dynjit.RULE_IDS),
+            'manifestSha256': digest}, rulesSha256='0' * 64)
+        contract = dynjit.check_sidecar(sidecar, sidecar['dllSha256'],
+                                        proof={'manifestSha256': digest,
+                                               'ruleIds': list(dynjit.RULE_IDS)})
+        self.assertFalse(contract['unproven'])
+        self.assertEqual(contract['digest'], digest)
+        self.assertIsNone(contract['rulesSha256'])  # stale rules digest stays compatible
+        self.assertEqual(dynjit.check_sidecar(sidecar, None, proof=digest)['digest'], digest)
+        for label, proof, info in (
+                ('proof-digest-mismatch', {'manifestSha256': 'c' * 64}, sidecar),
+                ('proof-rule-ids-mismatch', {'manifestSha256': digest,
+                                             'ruleIds': [dynjit.RULE_IDS[0]]}, sidecar),
+                ('sidecar-without-arithmetic-proof', {'manifestSha256': digest},
+                 make_sidecar()),
+                ('sidecar-rule-id-mismatch', {'manifestSha256': digest},
+                 make_sidecar(arithmeticProof={'ruleId': 'other',
+                                               'ruleIds': list(dynjit.RULE_IDS),
+                                               'manifestSha256': digest}))):
+            with self.subTest(label), self.assertRaises(ValueError):
+                dynjit.check_sidecar(info, None, proof=proof)
+        features = expected_features(incdec=True, alu=True, single=True)
+        dynjit.check_identity(make_identity(features, SOLVER_550, digest), sidecar, features,
+                              digest, unproven=False)
+        with self.subTest('proof-mode-solver-zero'), self.assertRaises(ValueError):
+            dynjit.check_identity(make_identity(features, 0, digest), sidecar, features,
+                                  digest, unproven=False)
+        self.assertEqual(dynjit.parse_identity(make_identity(features, SOLVER_550, digest))[2],
+                         SOLVER_550)
+
+    def test_unproven_report_binding(self):
+        class Stub:
+            unproven = True
+            rules_sha256 = RULES_SHA
+
+            def __init__(self, sha):
+                self.sha256 = sha
+
+            def record(self):
+                return {'dllSha256': self.sha256}
+
+        evidence = dynjit.unproven_proof()
+        report = dynjit.report_header('alu-jcc', dynjit.ALU_RULE, evidence,
+                                     Stub('c' * 64), Stub('d' * 64))
+        self.assertIsNone(report['manifestSha256'])
+        self.assertIsNone(report['proofFileSha256'])
+        self.assertIsNone(report['proof']['manifestSha256'])
+        self.assertEqual(report['unprovenRulesSha256'], RULES_SHA)
+        self.assertEqual(report['proof']['ruleIds'], list(dynjit.RULE_IDS))
+        self.assertEqual(report['dlls']['candidate'], {'dllSha256': 'c' * 64})
+        bare = dynjit.report_header('alu-jcc', dynjit.ALU_RULE, evidence)
+        self.assertEqual(bare['unprovenRulesSha256'], RULES_SHA)
+        proven = {'ruleId': dynjit.RULE_ID, 'ruleIds': list(dynjit.RULE_IDS),
+                  'manifestSha256': 'a' * 64, 'fileSha256': 'b' * 64}
+        self.assertNotIn('unprovenRulesSha256',
+                         dynjit.report_header('alu-jcc', dynjit.ALU_RULE, proven))
+        stray = Stub('d' * 64)
+        stray.rules_sha256 = '0' * 64
+        with self.assertRaises(ValueError):
+            dynjit.attach_dlls(bare, Stub('c' * 64), stray)
+        mixed = Stub('c' * 64)
+        mixed.unproven = False
+        with self.assertRaises(ValueError):
+            dynjit.attach_dlls(bare, mixed, stray)
+
+
+class ProofOptionalRunnerTests(unittest.TestCase):
+    """All three runners keep ``--proof`` optional and gate ``--replay-proof`` on it."""
+
+    def runners(self):
+        import alu_diff
+        import memory_diff
+        return (run_diff, alu_diff, memory_diff)
+
+    def test_proof_is_optional(self):
+        for module in self.runners():
+            with self.subTest(module.__name__):
+                parser = module.build_parser()
+                argv = ['--on', 'on.dll', '--off', 'off.dll', '--out', 'report.json']
+                args = parser.parse_args(argv)
+                self.assertIsNone(args.proof)
+                self.assertFalse(args.replay_proof)
+                self.assertEqual(args.out, Path('report.json'))
+                with_proof = parser.parse_args(argv + ['--proof', 'manifest.json'])
+                self.assertEqual(with_proof.proof, Path('manifest.json'))
+
+    def test_replay_proof_requires_an_explicit_manifest(self):
+        import alu_diff
+        import memory_diff
+        for module, argv in ((run_diff, ['--replay-proof']),
+                             (alu_diff, ['--on', 'on.dll', '--off', 'off.dll',
+                                         '--out', 'report.json', '--replay-proof']),
+                             (memory_diff, ['--on', 'on.dll', '--off', 'off.dll',
+                                            '--out', 'report.json', '--replay-proof'])):
+            with self.subTest(module.__name__), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as caught:
+                    module.main(argv)
+                self.assertEqual(caught.exception.code, 2)
+        with self.assertRaises(ValueError):
+            dynjit.load_evidence(None, replay=True)
 
 
 class CorpusTests(unittest.TestCase):
@@ -426,6 +678,173 @@ class RunnerInterfaceTests(unittest.TestCase):
                     with self.assertRaises(SystemExit) as caught:
                         module.main(['--help'])
                 self.assertEqual(caught.exception.code, 0)
+
+
+class RandomizedContractTests(unittest.TestCase):
+    """The randomized phase reports real counts in {seed, cases, failures}."""
+
+    def test_randomized_summary_and_real_counts(self):
+        self.assertEqual(dynjit.randomized_summary(7, 3, 0),
+                         {'seed': 7, 'cases': 3, 'failures': 0})
+        for bad in ((-1, 3, 0), (1, 0, 0), (1, 3, -1), (True, 3, 0), (1, True, 0)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                dynjit.randomized_summary(*bad)
+        report = {}
+        seen = []
+        result = dynjit.execute_randomized(11, [1, 2, 3], seen.append, report)
+        self.assertEqual(seen, [1, 2, 3])
+        self.assertEqual(result, {'seed': 11, 'cases': 3, 'failures': 0})
+        self.assertEqual(report['randomized'], result)
+
+        def boom(case):
+            if case == 2:
+                raise dynjit.Failure('boom')
+
+        failed = {}
+        with self.assertRaises(dynjit.Failure):
+            dynjit.execute_randomized(11, [1, 2, 3], boom, failed)
+        self.assertEqual(failed['randomized'], {'seed': 11, 'cases': 2, 'failures': 1})
+        with self.assertRaises(ValueError):
+            dynjit.execute_randomized(11, [], lambda case: None, {})
+
+    def test_random_cli_defaults_and_validation(self):
+        import alu_diff
+        import memory_diff
+        for module in (run_diff, alu_diff, memory_diff):
+            parser = module.build_parser()
+            argv = ['--on', 'on.dll', '--off', 'off.dll', '--out', 'report.json']
+            args = parser.parse_args(argv)
+            self.assertEqual(args.random_seed, dynjit.DEFAULT_RANDOM_SEED)
+            self.assertEqual(args.random_cases, dynjit.DEFAULT_RANDOM_CASES)
+            self.assertGreaterEqual(args.random_seed, 0)
+            self.assertGreater(args.random_cases, 0)
+            custom = parser.parse_args(argv + ['--random-seed', '123',
+                                               '--random-cases', '7'])
+            self.assertEqual((custom.random_seed, custom.random_cases), (123, 7))
+            for bad in (['--random-seed', '-1'], ['--random-cases', '0']):
+                with self.subTest(module=module.__name__, bad=bad), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as caught:
+                        module.main(argv + bad)
+                    self.assertEqual(caught.exception.code, 2)
+
+    def test_memory_report_hash_covers_randomized(self):
+        import memory_diff
+        report = {'suite': 'single-page-memory',
+                  'randomized': {'seed': 5, 'cases': 2, 'failures': 0}}
+        memory_diff.seal_report(report)
+        first = report['reportSha256']
+        self.assertEqual(first, dynjit.sha(dynjit.canonical({
+            'suite': 'single-page-memory',
+            'randomized': {'seed': 5, 'cases': 2, 'failures': 0}})))
+        report['randomized']['cases'] = 3
+        memory_diff.seal_report(report)
+        self.assertNotEqual(first, report['reportSha256'])
+        self.assertEqual(report['reportSha256'], dynjit.sha(dynjit.canonical({
+            'suite': 'single-page-memory',
+            'randomized': {'seed': 5, 'cases': 3, 'failures': 0}})))
+
+
+class RandomizedGenerationTests(unittest.TestCase):
+    """Each suite generates deterministic, replayable random cases."""
+
+    @staticmethod
+    def stub():
+        class Stub:
+            def record(self):
+                return {'dllSha256': 'a' * 64}
+        return Stub()
+
+    def test_incdec_random_cases(self):
+        cases = run_diff.randomized_cases(0x1234, 48)
+        again = run_diff.randomized_cases(0x1234, 48)
+        other = run_diff.randomized_cases(0x1235, 48)
+        self.assertEqual([rule.case_record(c) for c in cases],
+                         [rule.case_record(c) for c in again])
+        self.assertNotEqual([rule.case_record(c) for c in cases],
+                            [rule.case_record(c) for c in other])
+        self.assertEqual(len(cases), 48)
+        self.assertEqual(len({c['id'] for c in cases}), 48)
+        self.assertTrue(any(c['spec'] is not None for c in cases))
+        probe = [c for c in cases if c['probe']]
+        self.assertTrue(probe)
+        for case in probe:
+            spec = case['spec']
+            info = run_diff.reference_expected(case['probe'])
+            self.assertEqual(info['rax'], spec['states'][1]['regs'][0], case['id'])
+            self.assertEqual(info['flags'], spec['states'][1]['rflags'] & rule.FLAG_MASK,
+                             case['id'])
+            self.assertEqual(info['taken'], int(spec['taken']), case['id'])
+            self.assertEqual(info['rip'], case['va'] + case['jcc_off'] +
+                             (4 if spec['taken'] else 2), case['id'])
+        for case in cases:
+            record = rule.case_record(case)
+            json.dumps(record)
+            rebuilt = rule.case_from_record(record)
+            self.assertEqual(rebuilt['fragment'], case['fragment'])
+            if case['spec'] is None:
+                self.assertIsNone(rebuilt['spec'])
+            else:
+                self.assertEqual(rebuilt['spec']['states'], case['spec']['states'])
+        record = run_diff.dynjit_replay(cases[0], dynjit.Failure('boom'),
+                                        self.stub(), self.stub())
+        self.assertEqual(record['suite'], 'incdec')
+        rebuilt = rule.case_from_record(record['caseRecord'])
+        self.assertEqual(rebuilt['fragment'], cases[0]['fragment'])
+
+    def test_alu_random_cases(self):
+        import alu_diff
+        cases = alu_diff.randomized_corpus(0x2345, 48)
+        again = alu_diff.randomized_corpus(0x2345, 48)
+        other = alu_diff.randomized_corpus(0x2346, 48)
+        self.assertEqual([alu_diff.corpus_record(c) for c in cases],
+                         [alu_diff.corpus_record(c) for c in again])
+        self.assertNotEqual([alu_diff.corpus_record(c) for c in cases],
+                            [alu_diff.corpus_record(c) for c in other])
+        self.assertEqual(len(cases), 48)
+        self.assertEqual(len({c['id'] for c in cases}), 48)
+        self.assertTrue(all(c['spec'] is not None for c in cases))
+        self.assertTrue(any(c['expect'] == 'reject' for c in cases))
+        self.assertTrue(any(c['spec']['taken'] for c in cases))
+        self.assertTrue(any(not c['spec']['taken'] for c in cases))
+        for case in cases[:8] + cases[-8:]:
+            record = alu_diff.corpus_record(case)
+            json.dumps(record)
+            rebuilt = alu_diff.case_from_record(record)
+            self.assertEqual(rebuilt['fragment'], case['fragment'])
+            self.assertEqual(rebuilt['spec']['states'], case['spec']['states'])
+            self.assertEqual(rebuilt['spec']['total_steps'], case['spec']['total_steps'])
+        record = alu_diff.replay_record(cases[0], dynjit.Failure('boom'),
+                                        self.stub(), self.stub())
+        rebuilt = alu_diff.case_from_record(record['caseRecord'])
+        self.assertEqual(rebuilt['fragment'], cases[0]['fragment'])
+
+    def test_memory_random_cases(self):
+        import memory_diff
+        cases = memory_diff.randomized_corpus(0x3456, 32)
+        again = memory_diff.randomized_corpus(0x3456, 32)
+        other = memory_diff.randomized_corpus(0x3457, 32)
+        self.assertEqual(cases, again)
+        self.assertNotEqual(cases, other)
+        self.assertEqual(len({c['id'] for c in cases}), 32)
+        for case in cases:
+            self.assertEqual(set(case), {'id', 'kind', 'width', 'ea', 'rights',
+                                         'next', 'alias', 'fix'})
+            model = memory_diff.Model()
+            memory_diff.setup(model, case)
+            phases = ['warm', 'measure'] + (['restart'] if case['fix'] is not None else [])
+            for phase in phases:
+                if phase == 'restart':
+                    model.map(8, 8, case['fix'])
+                spec = memory_diff.spec_observe(model, case, phase)
+                self.assertEqual(set(spec), set(memory_diff.OBSERVED) |
+                                 {'pageRead', 'pageWrite'})
+                self.assertIn(spec['rc'], (memory_diff.FALLBACK, memory_diff.FAULT,
+                                           memory_diff.SMC))
+        record = memory_diff.replay_record(cases[0], dynjit.Failure('boom'),
+                                           self.stub(), self.stub())
+        self.assertEqual(record['suite'], 'single-page-memory')
+        self.assertEqual(record['caseRecord'], cases[0])
 
 
 if __name__ == '__main__':

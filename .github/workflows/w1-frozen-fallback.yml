@@ -1,0 +1,47 @@
+name: w1-frozen-fallback
+
+# W1 step 5 "执行层冻结": the IL block tier and the checked HostMath leaf helper stay as the
+# frozen legacy-CPU fallback. This job retires one fixed guest scenario once per forced tier
+# (interpreter / IL blocks / legacy CPU / HostMath) and fails unless every tier really ran and
+# matched the software reference bit for bit. Runner: tests/x64/w1_fallback_test.py.
+on:
+  push:
+    paths:
+      - '.github/workflows/w1-frozen-fallback.yml'
+      - 'native/x64/**'
+      - 'native/g2/**'
+      - 'native/g3/**'
+      - 'native/g2/managed/**'
+      - 'tests/x64/**'
+  pull_request:
+    paths:
+      - '.github/workflows/w1-frozen-fallback.yml'
+      - 'native/x64/**'
+      - 'native/g2/**'
+      - 'native/g3/**'
+      - 'native/g2/managed/**'
+      - 'tests/x64/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  frozen-fallback:
+    name: Frozen fallback (IL blocks / interpreter / HostMath)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      # HostMath needs the paired checked leaf helper; native/g3/build.ps1 is the canonical
+      # recipe for chrix-device-shim.dll (MSVC + ml64 + the generated math catalog).
+      - name: Build the paired HostMath shim
+        shell: pwsh
+        run: ./native/g3/build.ps1 -Out .work/w1-fallback/worker
+      - name: W1 frozen-fallback gate
+        shell: pwsh
+        run: python -B tests/x64/w1_fallback_test.py --shim .work/w1-fallback/worker/chrix-device-shim.dll --require-host-math

@@ -72,6 +72,11 @@ is the geometric mean of the measured ratios. These are end-to-end host→guest
 numbers on one uncontrolled development machine: they show direction and cost
 breakdown, not a qualification threshold. GPU/driver state, Windows power policy,
 Defender activity and the WSL2 VM's own resource allocation are not controlled here.
+`g5` declares the same ladder as the perf-matrix (`tier1 <= 29x`, `tier2 <= 10x`,
+`tier3 <= 5x`, `target <= 2.0x`) and stores the measured `agentGeomeanP50Ratio`;
+both remain `unverified` evidence fields, never a G5 certificate. The release
+gate recomputes the geomean from the retained rows/paired statistics and rejects
+a contradicting self-report.
 
 ## Current limits
 

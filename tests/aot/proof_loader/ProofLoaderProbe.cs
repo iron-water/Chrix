@@ -152,6 +152,7 @@ internal static class ProofLoaderProbe
 
             byte[] devId = Identity(1, 0, 0, Build, "");
             byte[] devStatsId = Identity(1, FeatStats, 0, Build, "");
+            byte[] devFeaturesId = Identity(1, FeatIncDec | FeatStats, 0, Build, "");
             byte[] proofId = Identity(1, FeatIncDec | FeatStats, Solver, Build, ProofSha);
             byte[] proofAluId = Identity(1, FeatAlu | FeatSingle, Solver, Build, ProofSha);
             byte[] proofAllId = Identity(1, FeatIncDec | FeatStats | FeatAlu | FeatSingle, Solver, Build, ProofSha);
@@ -197,13 +198,15 @@ internal static class ProofLoaderProbe
             Run("legacy/malformed-manifest", dll, "{", Cpu.AotRuleIdentityProbe.ExportMissing, null, 0, 0, null, false, Cpu.AotProofState.Rejected);
             Run("legacy/export-invalid", dll, null, Cpu.AotRuleIdentityProbe.ExportInvalid, null, 0, 0, null, false, Cpu.AotProofState.Rejected);
 
-            // Unproven developer builds (solver=0, zero digest, no proof-gated feature bits,
-            // arithmeticProof null) stay accepted with a compilerVersion 9 sidecar.
+            // Unproven builds (solver=0, zero digest) stay accepted with a
+            // compilerVersion 9 sidecar. Rule enablement is gated by differential
+            // and oracle coverage, while Z3 metadata remains auxiliary.
             Run("dev/no-manifest", dll, null, Cpu.AotRuleIdentityProbe.ExportValid, devId, 0, 0, null, true, Cpu.AotProofState.DevUnproven);
             Run("dev/manifest", dll, devManifest, Cpu.AotRuleIdentityProbe.ExportValid, devId, 0, 0, null, true, Cpu.AotProofState.DevUnproven);
             Run("dev/stats-manifest", dll, devStatsManifest, Cpu.AotRuleIdentityProbe.ExportValid, devStatsId, 0, 0, null, true, Cpu.AotProofState.DevUnproven);
             Run("dev/missing-dll-sha", dll, Manifest(Build, 1, false, false, false, false, null, null, 0, 0, null), Cpu.AotRuleIdentityProbe.ExportValid, devId, 0, 0, null, true, Cpu.AotProofState.DevUnproven);
             Run("dev/required-proof", dll, devManifest, Cpu.AotRuleIdentityProbe.ExportValid, devId, 0, 0, ProofSha, false, Cpu.AotProofState.Rejected);
+            Run("dev/unproven-features", dll, devNoProofWithFeatures, Cpu.AotRuleIdentityProbe.ExportValid, devFeaturesId, 0, 0, null, true, Cpu.AotProofState.DevUnproven);
             Run("dev/manifest-claims-proof", dll, proofManifest, Cpu.AotRuleIdentityProbe.ExportValid, devId, 0, 0, null, false, Cpu.AotProofState.Rejected);
             Run("dev/old-compiler-version", dll, Manifest(Build, 1, false, false, false, false, dllSha, len, 0, 0, null)
                 .Replace("\"compilerVersion\":9", "\"compilerVersion\":8"), Cpu.AotRuleIdentityProbe.ExportValid, devId, 0, 0, null, false, Cpu.AotProofState.Rejected);
@@ -293,9 +296,9 @@ internal static class ProofLoaderProbe
 
             // Identity structural invariants (mirror jitc_identity_valid + new feature bits).
             Run("identity/unknown-feature-bit", dll, null, Cpu.AotRuleIdentityProbe.ExportValid, Identity(1, 0x10, 0, Build, ""), 0, 0, null, false, Cpu.AotProofState.Rejected);
-            Run("identity/incdec-without-proof", dll, null, Cpu.AotRuleIdentityProbe.ExportValid, Identity(1, FeatIncDec, 0, Build, ""), 0, 0, null, false, Cpu.AotProofState.Rejected);
-            Run("identity/alu-without-proof", dll, null, Cpu.AotRuleIdentityProbe.ExportValid, Identity(1, FeatAlu, 0, Build, ""), 0, 0, null, false, Cpu.AotProofState.Rejected);
-            Run("identity/single-without-proof", dll, null, Cpu.AotRuleIdentityProbe.ExportValid, Identity(1, FeatSingle, 0, Build, ""), 0, 0, null, false, Cpu.AotProofState.Rejected);
+            Run("identity/incdec-without-proof", dll, null, Cpu.AotRuleIdentityProbe.ExportValid, Identity(1, FeatIncDec, 0, Build, ""), 0, 0, null, true, Cpu.AotProofState.DevUnproven);
+            Run("identity/alu-without-proof", dll, null, Cpu.AotRuleIdentityProbe.ExportValid, Identity(1, FeatAlu, 0, Build, ""), 0, 0, null, true, Cpu.AotProofState.DevUnproven);
+            Run("identity/single-without-proof", dll, null, Cpu.AotRuleIdentityProbe.ExportValid, Identity(1, FeatSingle, 0, Build, ""), 0, 0, null, true, Cpu.AotProofState.DevUnproven);
             Run("identity/solver-without-digest", dll, null, Cpu.AotRuleIdentityProbe.ExportValid, Identity(1, FeatStats, Solver, Build, ""), 0, 0, null, false, Cpu.AotProofState.Rejected);
             Run("identity/digest-without-solver", dll, null, Cpu.AotRuleIdentityProbe.ExportValid, Identity(1, 0, 0, Build, ProofSha), 0, 0, null, false, Cpu.AotProofState.Rejected);
             Run("identity/abi-mismatch", dll, null, Cpu.AotRuleIdentityProbe.ExportValid, Identity(2, 0, 0, Build, ""), 0, 0, null, false, Cpu.AotProofState.Rejected);

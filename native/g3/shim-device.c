@@ -945,6 +945,43 @@ static void g3_copy_tlb_log(struct kw_public *cpu) {
  *   (AOT_EXIT_FAULT with fault_access != 2), and clean cross-task/PGD switches without crossing back to C#.
  * - Returns either a normal AOT_EXIT_* (0..8) for Case A, or 9 (AOT_EXIT_KERNEL_RC) with out6[4] = 256/257/0..255
  *   when SwitchToFiber already ran and returned a non-fast state (MMIO, signal, IRQ, timer expiry, halt). */
+static uint64_t g3_next_poll(uint64_t left, uint64_t minimum, uint64_t deadline, uint32_t flags) {
+    const uint64_t stride = (flags & 8u) ? 65536ULL : 524288ULL;
+    if ((deadline == UINT64_MAX && !(flags & 8u)) || left <= stride) return minimum;
+    return left - stride > minimum ? left - stride : minimum;
+}
+
+/* The call's budget is one kernel slice. Poll boundaries only check the timer
+ * and pending IRQ. No kernel entry, epoch change or managed return is needed
+ * to issue the next block when both are clear. */
+static int g3_run_to_boundary(g3_aot_ctx *c, g3_aot_state *st, uint32_t flags,
+                              uint64_t deadline, uint64_t *interrupted) {
+    const uint64_t entry_budget = st->budget, minimum = c->pages ? 512ULL : 128ULL;
+    uint64_t previous = entry_budget;
+    for (;;) {
+        int rc = c->run(st);
+        if (st->budget > previous || st->steps_done != previous - st->budget) {
+            st->steps_done = UINT64_MAX; /* managed overrun check rejects the result */
+            return 1;
+        }
+        st->steps_done = entry_budget - st->budget;
+        if (!(flags & 16u) || (rc != 4 && rc != 1) || st->budget == previous) return rc;
+        if (kcpu && kcpu->irq && *kcpu->irq) { *interrupted = 1; return 1; }
+        if (rc == 1 || st->budget <= st->poll_at) {
+            if (!(flags & 32u) || st->budget <= minimum || st->budget > st->poll_at) return rc;
+            if (deadline != UINT64_MAX) {
+                LARGE_INTEGER now;
+                QueryPerformanceCounter(&now);
+                if ((uint64_t)now.QuadPart >= deadline) { *interrupted = 1; return 1; }
+            }
+            st->poll_at = g3_next_poll(st->budget, minimum, deadline, flags);
+        }
+        previous = st->budget;
+        st->steps_done = 0;
+        st->new_code_frame = 1u;
+    }
+}
+
 __declspec(dllexport) int g3_aot_run_loop(void *ctx, void *state, uint64_t initCount, uint32_t loopFlags, uint64_t *out6) {
     g3_aot_ctx *c = (g3_aot_ctx *)ctx;
     g3_aot_state *st = (g3_aot_state *)state;
@@ -962,14 +999,13 @@ __declspec(dllexport) int g3_aot_run_loop(void *ctx, void *state, uint64_t initC
                   tid == GetCurrentThreadId() && GetCurrentFiber() == caller &&
                   kcpu != NULL && kregs != NULL;
     if (!fast_ok) {
-        return c->run(st);
+        return g3_run_to_boundary(c, st, loopFlags, box.deadline_qpc, &out6[4]);
     }
 
     uint64_t fast_steps = 0, fast_handoffs = 0, fast_syscalls = 0;
     uint64_t cur_left  = st->budget;
     uint64_t cur_count = initCount;
     uint64_t min_bud = (c->pages == 0u) ? 128ULL : 512ULL;
-    uint64_t poll_step = (loopFlags & 8u) ? 65536ULL : 524288ULL;
     void *saved_task = vcpu_tls.current_task;
     uint8_t *saved_kregs = kregs;
     uint64_t *saved_ymmh = vcpu_tls.ymmh_ptr;
@@ -978,19 +1014,19 @@ __declspec(dllexport) int g3_aot_run_loop(void *ctx, void *state, uint64_t initC
     uint64_t saved_base = box.base;
     uint32_t saved_trap_abi = st->trap_abi;
     uint32_t cur_kregs_mxcsr = *(const uint32_t *)(kregs + 268);
-    uint32_t saved_serial32 = (uint32_t)st->serial;
+    uint64_t saved_serial = st->serial;
     uint64_t saved_pgd = st->pgd;
     LONG64 saved_dma_epoch = g_dma_write_epoch;
     int64_t last_timer_ns = -2;
-    uint64_t cached_deadline_qpc = UINT64_MAX;
+    uint64_t cached_deadline_qpc = box.deadline_qpc;
 
     for (;;) {
-        int rc = c->run(st);
+        int rc = g3_run_to_boundary(c, st, loopFlags, cached_deadline_qpc, &out6[4]);
         int is_fast_sys = (rc == 5 /* AOT_EXIT_SYSCALL */) && g3_fast_syscall_ok(c, st);
         int is_fast_flt = (rc == 3 /* AOT_EXIT_FAULT */) && (st->fault_access < 2u);
         if (!is_fast_sys && !is_fast_flt) {
             if (fast_handoffs != 0) {
-                if (rc == 1 /* AOT_EXIT_BUDGET */) {
+                if (rc == 1 /* AOT_EXIT_BUDGET */ && !(loopFlags & 16u)) {
                     uint64_t done_b = st->steps_done;
                     if (done_b <= cur_left) {
                         uint64_t rem_b = cur_left - done_b;
@@ -1006,10 +1042,7 @@ __declspec(dllexport) int g3_aot_run_loop(void *ctx, void *state, uint64_t initC
                             fast_steps += done_b;
                             st->steps_done = 0;
                             st->budget = cur_left;
-                            uint64_t np = (cached_deadline_qpc == UINT64_MAX && !(loopFlags & 8u))
-                                ? min_bud : (cur_left > poll_step ? cur_left - poll_step : min_bud);
-                            if (np < min_bud) np = min_bud;
-                            st->poll_at = np;
+                            st->poll_at = g3_next_poll(cur_left, min_bud, cached_deadline_qpc, loopFlags);
                             st->new_code_frame = 1u;
                             continue;
                         }
@@ -1171,13 +1204,12 @@ __declspec(dllexport) int g3_aot_run_loop(void *ctx, void *state, uint64_t initC
             return 9;
         }
 
-        uint32_t new_serial32 = (uint32_t)fast_serial;
-        if (!same_task || kcpu->pgd != saved_pgd || new_serial32 != saved_serial32) {
+        if (!same_task || kcpu->pgd != saved_pgd || fast_serial != saved_serial) {
             g3_copy_tlb_log(kcpu);
             saved_pgd = kcpu->pgd;
-            saved_serial32 = new_serial32;
+            saved_serial = fast_serial;
             st->pgd = saved_pgd;
-            st->serial = saved_serial32;
+            st->serial = saved_serial;
         }
         if (!same_task) {
             saved_task = vcpu_tls.current_task;
@@ -1213,10 +1245,7 @@ __declspec(dllexport) int g3_aot_run_loop(void *ctx, void *state, uint64_t initC
         cur_kregs_mxcsr = *(const uint32_t *)(new_kr + 268);
         st->mxcsr = cur_kregs_mxcsr;
         st->budget = cur_left;
-        uint64_t next_poll = (cached_deadline_qpc == UINT64_MAX && !(loopFlags & 8u))
-            ? min_bud : (cur_left > poll_step ? cur_left - poll_step : min_bud);
-        if (next_poll < min_bud) next_poll = min_bud;
-        st->poll_at = next_poll;
+        st->poll_at = g3_next_poll(cur_left, min_bud, cached_deadline_qpc, loopFlags);
         st->steps_done = 0;
         st->new_code_frame = 1u;
         st->xmm_dirty = 0u;

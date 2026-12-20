@@ -1,20 +1,27 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Windows x64 test machine, unified proof loader and shared observation helpers.
+"""Windows x64 test machine, unified evidence loader and shared observation helpers.
 
 Every differential runner in this directory (run_diff.py, alu_diff.py and
 memory_diff.py) consumes the same evidence chain (plan chapters 8 and 15):
 
-  * one unified schema-2 proof manifest produced by tools/aot/formal/run.py:
-    ruleId ``chrix.dynjit.v2`` with the four ruleIds
+  * one ON DLL built with incdecJcc + aluJcc + singlePage + ruleStats enabled;
+  * one OFF DLL, same build, with the three rules disabled and ruleStats on;
+  * either one unified schema-2 proof manifest produced by
+    tools/aot/formal/run.py -- ruleId ``chrix.dynjit.v2`` with the four ruleIds
     ``x64.incdec-reg.jcc.dead.v1``, ``x64.alu-reg.jcc.v1``,
     ``x64.memory.single-page.v1`` and ``runtime.lifecycle.v1``, a canonical
-    ``manifestSha256`` and the reviewed ``sourceSha256`` pins;
-  * one ON DLL built with incdecJcc + aluJcc + singlePage + ruleStats enabled;
-  * one OFF DLL with the three rules disabled and ruleStats enabled.
+    ``manifestSha256`` and the reviewed ``sourceSha256`` pins -- or, when
+    ``--proof`` is not given, the unproven contract of :func:`load_evidence`.
 
-The adjacent ``<dll>.json`` sidecar must carry ``arithmeticProof`` with the
-same ``ruleId``, ``ruleIds`` and ``manifestSha256`` as the proof manifest, plus
-the boolean ``incdecJcc``, ``aluJcc``, ``singlePage`` and ``ruleStats`` flags.
+With an explicit ``--proof`` the adjacent ``<dll>.json`` sidecar must carry
+``arithmeticProof`` with the same ``ruleId``, ``ruleIds`` and
+``manifestSha256`` as the proof manifest, and the DLL rule identity must
+declare that digest through a nonzero solver version.  Without one the sidecar
+must instead carry ``arithmeticProof: null`` and a top-level ``rulesSha256``
+equal to the real SHA-256 of ``tools/aot/formal/rules.json``, while the DLL
+rule identity stays unproven (``solver_version == 0`` and an all-zero manifest
+digest).  Both modes require the boolean ``incdecJcc``, ``aluJcc``,
+``singlePage`` and ``ruleStats`` flags to agree with the exported feature mask.
 Only ``chrix_aot_run`` executes translated guest code; nothing here emits
 machine code.
 """
@@ -42,6 +49,14 @@ RULE_IDS = ('x64.incdec-reg.jcc.dead.v1', 'x64.alu-reg.jcc.v1',
             'x64.memory.single-page.v1', 'runtime.lifecycle.v1')
 INCDEC_RULE, ALU_RULE, MEMORY_RULE, LIFECYCLE_RULE = RULE_IDS
 PROOF_SCHEMA = 2
+
+# Unproven builds have no manifest digest to pin: the reviewed rule file is the binding.
+RULES_SHA256_PATH = 'tools/aot/formal/rules.json'
+UNPROVEN_DIGEST = '0' * 64
+
+# Replayable randomized differential phase shared by the three runners.
+DEFAULT_RANDOM_SEED = 0x5EED
+DEFAULT_RANDOM_CASES = 128
 
 # JitRuleIdentity feature bits (tools/aot/aot_jitcache.h).
 FEATURE_INCDEC_JCC = 1
@@ -163,6 +178,13 @@ def write_json(path, value):
 
 def _repo_root():
     return Path(__file__).resolve().parents[3]
+
+
+def rules_sha256(root=None):
+    """SHA-256 of the reviewed rule file an unproven sidecar must pin."""
+    path = (Path(root) if root is not None else _repo_root()) / RULES_SHA256_PATH
+    require(path.is_file(), f'reviewed rule file missing: {RULES_SHA256_PATH}', path=str(path))
+    return sha(path.read_bytes())
 
 
 def load_proof(path, *, replay=False, backend='auto'):
@@ -295,6 +317,44 @@ def proof_summary(proof):
             'manifestSha256': proof['manifestSha256']}
 
 
+def is_unproven(proof):
+    """True when the evidence record came from :func:`unproven_proof`."""
+    return isinstance(proof, dict) and proof.get('unproven') is True
+
+
+def unproven_proof(root=None):
+    """Report evidence for a differential run without a replayed proof manifest.
+
+    Rule enablement is gated by differential/oracle coverage, so a build may run
+    the rules without a solver digest.  There is then no manifest digest to pin,
+    so the reviewed rule file becomes the binding: every DLL sidecar must carry
+    its real SHA-256 and both rule identities must stay unproven.
+    """
+    return {
+        'path': None, 'fileSha256': None, 'schema': PROOF_SCHEMA,
+        'ruleId': RULE_ID, 'ruleIds': list(RULE_IDS), 'manifestSha256': None,
+        'scope': None, 'solver': None, 'rulesSha256': rules_sha256(root),
+        'sourceSha256': {}, 'rules': {}, 'proofs': 0, 'negativeCases': 0,
+        'replayed': False, 'unproven': True,
+    }
+
+
+def load_evidence(path=None, *, replay=False, backend='auto'):
+    """Evidence of one differential run: ``--proof`` is optional.
+
+    An explicit manifest stays strict (see :func:`load_proof`).  Without one the
+    unproven contract applies: the sidecar must carry ``arithmeticProof: null``
+    and a top-level ``rulesSha256`` equal to the real SHA-256 of
+    ``tools/aot/formal/rules.json``, and the DLL rule identity must stay unproven
+    (solver version 0, all-zero digest).  Replaying obligations needs an explicit
+    manifest, so ``replay`` without one is refused.
+    """
+    require(not (replay and path is None), 'proof replay needs an explicit proof manifest')
+    if path is None:
+        return unproven_proof()
+    return load_proof(path, replay=replay, backend=backend)
+
+
 # ---------------------------------------------------------------------------
 # Machine: one DLL, one physical address space
 # ---------------------------------------------------------------------------
@@ -314,26 +374,62 @@ def _normalize_expect(expect):
     raise ValueError(f'unsupported expect specification {expect!r}')
 
 
-class Machine:
-    """One DLL has one physical address space. Keep RAM and the DLL alive together."""
-    def __init__(self, path, proof=None, *, expect=None):
-        self.path = Path(path).resolve()
-        require(self.path.is_file(), f'DLL not found: {self.path}')
-        sidecar = self.path.with_suffix('.json')
-        require(sidecar.is_file(), f'DLL sidecar missing: {sidecar}')
-        try:
-            info = strict_json(sidecar.read_text(encoding='utf-8'))
-        except (OSError, ValueError) as exc:
-            raise ValueError(f'cannot read DLL sidecar {sidecar}: {exc}')
-        require(isinstance(info, dict), 'DLL sidecar must be a JSON object')
-        actual_sha = sha(self.path.read_bytes())
-        require(actual_sha == info.get('dllSha256'), 'DLL digest mismatch',
-                expected=info.get('dllSha256'), actual=actual_sha)
-        require(info.get('ruleStats') is True, 'incorrect diagnostic build: ruleStats must be true')
+def parse_identity(identity):
+    """Decode the 48-byte little-endian JitRuleIdentity of one build."""
+    require(isinstance(identity, (bytes, bytearray)) and len(identity) == 48,
+            'rule identity must be 48 bytes')
+    return struct.unpack('<HHIQ32s', bytes(identity))
+
+
+def check_sidecar(info, dll_sha=None, *, expect=None, proof=None, root=None, label=None):
+    """Validate a DLL sidecar and return the contract it establishes.
+
+    The returned object carries the mode (``unproven``), the digest the exported
+    JitRuleIdentity must show (``digest``), the expected feature mask, the sidecar
+    flags and, for an unproven build, the ``rulesSha256`` binding.
+
+    An explicit ``--proof`` (``proof`` is a loaded manifest or its digest) stays
+    strict: ``arithmeticProof`` must declare the probe's digest and the identity
+    must show a nonzero solver version.  Without one the unproven contract
+    applies instead of a digest: ``arithmeticProof`` must be null and the
+    top-level ``rulesSha256`` must be the real SHA-256 of
+    ``tools/aot/formal/rules.json``.
+    """
+    require(isinstance(info, dict), 'DLL sidecar must be a JSON object')
+    if dll_sha is not None:
+        require(dll_sha == info.get('dllSha256'), 'DLL digest mismatch',
+                expected=info.get('dllSha256'), actual=dll_sha)
+    require(info.get('ruleStats') is True, 'incorrect diagnostic build: ruleStats must be true')
+    for flag in RULE_FLAGS:
+        require(isinstance(info.get(flag), bool),
+                f'incorrect sidecar: {flag} must be a boolean')
+    expected_features = (FEATURE_RULE_STATS
+                         | (FEATURE_INCDEC_JCC if info['incdecJcc'] else 0)
+                         | (FEATURE_ALU_JCC if info['aluJcc'] else 0)
+                         | (FEATURE_SINGLE_PAGE if info['singlePage'] else 0))
+    normalized = _normalize_expect(expect)
+    if normalized is not None:
         for flag in RULE_FLAGS:
-            require(isinstance(info.get(flag), bool),
-                    f'incorrect sidecar: {flag} must be a boolean', sidecar=str(sidecar))
-        proof_info = info.get('arithmeticProof')
+            require(info[flag] is normalized[flag],
+                    f'{label}: {flag} must be {normalized[flag]}' if label
+                    else f'{flag} must be {normalized[flag]}',
+                    actual=info[flag])
+    proof_info = info.get('arithmeticProof')
+    unproven = proof is None or is_unproven(proof)
+    rules_sha = None
+    if unproven:
+        require(proof_info is None,
+                'sidecar arithmeticProof must be null for an unproven build',
+                arithmeticProof=proof_info)
+        rules_sha = info.get('rulesSha256')
+        require(isinstance(rules_sha, str) and _SHA_RE.fullmatch(rules_sha),
+                'unproven sidecar rulesSha256 missing or malformed', rulesSha256=rules_sha)
+        expected_rules = rules_sha256(root)
+        require(rules_sha == expected_rules,
+                f'unproven sidecar rulesSha256 is not {RULES_SHA256_PATH}',
+                expected=expected_rules, actual=rules_sha)
+        digest = UNPROVEN_DIGEST
+    else:
         require(isinstance(proof_info, dict), 'DLL sidecar lacks arithmeticProof')
         require(proof_info.get('ruleId') == RULE_ID,
                 f'sidecar arithmeticProof.ruleId must be {RULE_ID}',
@@ -353,18 +449,55 @@ class Machine:
                     expected=proof_digest, actual=digest)
         if proof_rules is not None:
             require(list(proof_rules) == list(RULE_IDS), 'proof ruleIds mismatch')
-        expect = _normalize_expect(expect)
-        if expect is not None:
-            for flag in RULE_FLAGS:
-                require(info[flag] is expect[flag],
-                        f'{self.path.name}: {flag} must be {expect[flag]}', actual=info[flag])
+    return {'unproven': unproven, 'digest': digest, 'rulesSha256': rules_sha,
+            'expected_features': expected_features,
+            'flags': {flag: info[flag] for flag in RULE_FLAGS}}
+
+
+def check_identity(identity, info, expected_features, digest, *, unproven):
+    """Validate an exported JitRuleIdentity against its sidecar contract."""
+    rule_abi, features, solver, build, manifest = parse_identity(identity)
+    require(rule_abi == info.get('ruleAbi') == 1, 'DLL rule ABI mismatch')
+    require(features == expected_features, 'DLL feature mask does not match the sidecar flags',
+            expected=expected_features, actual=features)
+    require(_HEX16_RE.fullmatch(str(info.get('buildId', ''))) is not None
+            and build == int(info['buildId'], 16), 'DLL build identity mismatch')
+    require(info.get('abiVersion') == 1, 'DLL abiVersion must be 1')
+    if unproven:
+        require(solver == 0, 'unproven DLL rule solver identity must be zero', solver=solver)
+        require(manifest == bytes(32), 'unproven DLL rule identity digest must be all zero',
+                digest=manifest.hex())
+    else:
+        require(solver != 0, 'DLL rule solver identity is zero')
+    require(manifest.hex() == digest, 'DLL rule identity manifest does not match the sidecar')
+    return {'ruleAbi': rule_abi, 'features': features, 'solver': solver, 'buildId': build}
+
+
+class Machine:
+    """One DLL has one physical address space. Keep RAM and the DLL alive together.
+
+    ``proof`` is the evidence record: a loaded manifest (or its digest) keeps the
+    strict proof contract, while ``None`` -- or :func:`unproven_proof`, which is
+    what ``--proof``-less runs pass -- applies the unproven contract instead.
+    """
+    def __init__(self, path, proof=None, *, expect=None):
+        self.path = Path(path).resolve()
+        require(self.path.is_file(), f'DLL not found: {self.path}')
+        sidecar = self.path.with_suffix('.json')
+        require(sidecar.is_file(), f'DLL sidecar missing: {sidecar}')
+        try:
+            info = strict_json(sidecar.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f'cannot read DLL sidecar {sidecar}: {exc}')
+        actual_sha = sha(self.path.read_bytes())
+        contract = check_sidecar(info, actual_sha, expect=expect, proof=proof,
+                                 label=self.path.name)
         self.info = info
         self.sha256 = actual_sha
-        self.flags = {flag: info[flag] for flag in RULE_FLAGS}
-        self.expected_features = (FEATURE_RULE_STATS
-                                  | (FEATURE_INCDEC_JCC if info['incdecJcc'] else 0)
-                                  | (FEATURE_ALU_JCC if info['aluJcc'] else 0)
-                                  | (FEATURE_SINGLE_PAGE if info['singlePage'] else 0))
+        self.flags = contract['flags']
+        self.expected_features = contract['expected_features']
+        self.unproven = contract['unproven']
+        self.rules_sha256 = contract['rulesSha256']
         self.lib = C.CDLL(str(self.path))
         try:
             self.call = self.bind('run', C.c_int, C.POINTER(State))
@@ -386,20 +519,13 @@ class Machine:
         identity = (U8 * 48)()
         require(identity_fn(identity) == 1, 'invalid DLL rule identity')
         self.identity = bytes(identity)
-        rule_abi, features, solver, build, manifest = struct.unpack('<HHIQ32s', self.identity)
-        require(rule_abi == info.get('ruleAbi') == 1, 'DLL rule ABI mismatch')
-        require(features == self.expected_features, 'DLL feature mask does not match the sidecar flags',
-                expected=self.expected_features, actual=features, flags=self.flags)
-        require(solver != 0, 'DLL rule solver identity is zero')
-        require(_HEX16_RE.fullmatch(str(info.get('buildId', ''))) is not None
-                and build == int(info['buildId'], 16), 'DLL build identity mismatch')
-        require(info.get('abiVersion') == 1, 'DLL abiVersion must be 1')
-        require(manifest.hex() == digest, 'DLL rule identity manifest does not match the sidecar')
-        self.features = features
-        self.solver = solver
-        self.rule_abi = rule_abi
-        self.build_id = build
-        self.manifest_sha256 = digest
+        parsed = check_identity(self.identity, info, self.expected_features, contract['digest'],
+                                unproven=self.unproven)
+        self.features = parsed['features']
+        self.solver = parsed['solver']
+        self.rule_abi = parsed['ruleAbi']
+        self.build_id = parsed['buildId']
+        self.manifest_sha256 = contract['digest']
         k32 = C.WinDLL('kernel32', use_last_error=True)
         require(enable(k32.VirtualAlloc, k32.VirtualProtect, k32.VirtualFree, 64,
                        k32.FlushInstructionCache) == 1, 'DynJIT disabled')
@@ -587,6 +713,10 @@ def report_header(suite, rule_id, proof, on=None, off=None):
         'hits': 0, 'counters': None,
         'error': None, 'failure': None, 'replay': None,
     }
+    if is_unproven(proof):
+        # Marks unproven mode: the reviewed rule digest replaces the proof digest and is
+        # re-established per DLL by attach_dlls once both sidecars are validated.
+        report['unprovenRulesSha256'] = proof.get('rulesSha256')
     if on is not None or off is not None:
         attach_dlls(report, on, off)
     return report
@@ -601,6 +731,18 @@ def attach_dlls(report, on, off):
     }
     require(report['candidateSha256'] != report['baselineSha256'],
             'candidate and baseline must be two different DLL builds')
+    modes = [getattr(machine, 'unproven', False)
+             for machine in (on, off) if machine is not None]
+    if any(modes):
+        # An unproven run has no manifest digest; both DLLs must pin the same reviewed
+        # rule file digest, which each machine already checked against the real file.
+        require(on is not None and off is not None and all(modes),
+                'candidate and baseline must both be unproven builds')
+        bindings = [getattr(on, 'rules_sha256', None), getattr(off, 'rules_sha256', None)]
+        require(isinstance(bindings[0], str) and bindings[0] == bindings[1],
+                'candidate and baseline must pin the same rules file digest',
+                candidate=bindings[0], baseline=bindings[1])
+        report['unprovenRulesSha256'] = bindings[0]
 
 
 def minimize(record, suggest, fails, max_trials=48):
@@ -619,6 +761,61 @@ def minimize(record, suggest, fails, max_trials=48):
                 improved = True
                 break
     return current, attempts
+
+
+def add_random_arguments(parser):
+    """Add the replayable randomized differential options to a runner parser."""
+    parser.add_argument('--random-seed', type=int, default=DEFAULT_RANDOM_SEED,
+                        help='non-negative seed of the replayable randomized differential '
+                             f'(default: {DEFAULT_RANDOM_SEED})')
+    parser.add_argument('--random-cases', type=int, default=DEFAULT_RANDOM_CASES,
+                        help='number of randomized differential cases '
+                             f'(default: {DEFAULT_RANDOM_CASES})')
+
+
+def random_parameters(args):
+    """Validate and return the (seed, cases) randomized differential options."""
+    seed = getattr(args, 'random_seed', None)
+    cases = getattr(args, 'random_cases', None)
+    require(type(seed) is int and seed >= 0,
+            '--random-seed must be a non-negative integer', seed=seed)
+    require(type(cases) is int and cases > 0,
+            '--random-cases must be a positive integer', cases=cases)
+    return seed, cases
+
+
+def randomized_summary(seed, cases, failures):
+    """The top-level ``randomized`` report object: real counts only."""
+    require(type(seed) is int and seed >= 0,
+            'randomized seed must be a non-negative integer', seed=seed)
+    require(type(cases) is int and cases > 0,
+            'randomized cases must be a positive integer', cases=cases)
+    require(type(failures) is int and failures >= 0,
+            'randomized failures must be a non-negative integer', failures=failures)
+    return {'seed': seed, 'cases': cases, 'failures': failures}
+
+
+def execute_randomized(seed, cases, evaluate, report):
+    """Run every generated case through ``evaluate`` and count what really ran.
+
+    ``report['randomized']`` only ever holds actual counts: ``cases`` grows once
+    per attempted case and ``failures`` once when an evaluator raises.  A clean
+    pass records the exact ``{seed, cases, failures: 0}`` object.
+    """
+    require(type(seed) is int and seed >= 0,
+            'randomized seed must be a non-negative integer', seed=seed)
+    cases = list(cases)
+    require(cases, 'randomized differential produced no cases')
+    report['randomized'] = {'seed': seed, 'cases': 0, 'failures': 0}
+    try:
+        for case in cases:
+            report['randomized']['cases'] += 1
+            evaluate(case)
+    except Exception:
+        report['randomized']['failures'] += 1
+        raise
+    report['randomized'] = randomized_summary(seed, report['randomized']['cases'], 0)
+    return report['randomized']
 
 
 def load_replay(path):

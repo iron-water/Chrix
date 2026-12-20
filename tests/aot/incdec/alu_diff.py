@@ -37,6 +37,16 @@ in the JSON written to --out, 1 means status=fail with failure details.
 Usage:
     python -B tests/aot/incdec/alu_diff.py --on ON.dll --off OFF.dll \
         --proof .work/formal/proof-result.json --out .work/formal/alu-diff.json
+    python -B tests/aot/incdec/alu_diff.py --on ON.dll --off OFF.dll \
+        --out .work/formal/alu-diff.json
+
+``--proof`` is optional.  With it the run is strict: both sidecars must declare
+that manifest digest and the rule identities must carry its solver version.
+Without it the unproven contract applies: both sidecars must carry
+``arithmeticProof: null``, a top-level ``rulesSha256`` equal to the real SHA-256
+of ``tools/aot/formal/rules.json``, and rule identities with solver 0 and an
+all-zero digest.  The report keeps its schema in both modes; an unproven run
+adds ``unprovenRulesSha256``.
 """
 from __future__ import annotations
 
@@ -119,9 +129,9 @@ def write_json(path, value):
 # Proof manifest and DLL loading (unified schema-2 contract in dynjit.py)
 # ---------------------------------------------------------------------------
 
-def load_proof(path, replay=False):
+def load_evidence(path=None, replay=False):
     try:
-        return dynjit.load_proof(path, replay=replay)
+        return dynjit.load_evidence(path, replay=replay)
     except ValueError as exc:
         raise Failure(str(exc))
 
@@ -719,6 +729,135 @@ def check_coverage(cases):
 
 
 # ---------------------------------------------------------------------------
+# Replayable randomized differential phase
+# ---------------------------------------------------------------------------
+
+def _random_alu_operands(rng, op, width, cc, form, want_taken):
+    """Pick random operands, honouring the branch outcome for mixed liveness."""
+    for _ in range(128):
+        if form == 'reg':
+            x = rng.getrandbits(width * 8)
+            y = rng.getrandbits(width * 8)
+            imm = None
+        else:
+            imm = rng.choice(_IMM_CANDIDATES)
+            x = rng.getrandbits(width * 8)
+            y = imm_value(op, width, imm)
+        if want_taken is None:
+            return x, y, imm
+        _, flags = alu_semantics(op, width, x, y, 0)
+        if condition(cc, flags) == want_taken:
+            return x, y, imm
+    return None
+
+
+def randomized_corpus(seed, count):
+    """Deterministic random ALU/Jcc cases for the three-way differential."""
+    rng = random.Random(seed)
+    cases = []
+    for index in range(count):
+        name = f'rand-{seed:x}-{index:04d}'
+        roll = rng.random()
+        if roll < 0.10:
+            op = rng.choice(OPS)
+            width = rng.choice(WIDTHS)
+            cc = rng.randrange(16)
+            liveness = rng.choice(('dead', 'live'))
+            src = rng.choice([r for r in range(16) if r != 6])
+            x = rng.getrandbits(width * 8)
+            y = rng.getrandbits(width * 8)
+            case = make_case(f'{name}-{op}{width * 8}-mem', op, width, cc, liveness,
+                             None, src, None, False, False, x, y, 8, 'reject',
+                             'memory', mem_base=6)
+        elif roll < 0.16:
+            op = rng.choice(OPS)
+            cc = rng.randrange(16)
+            liveness = rng.choice(('dead', 'live'))
+            dst = rng.randrange(8)
+            src = rng.randrange(8)
+            if dst < 4 and src < 4:
+                if rng.random() < 0.5:
+                    dst += 4
+                else:
+                    src += 4
+            high_dst, high_src = dst >= 4, src >= 4
+            same = dst == src
+            x = rng.randrange(256)
+            y = x if same else rng.randrange(256)
+            case = make_case(f'{name}-{op}8-high8', op, 1, cc, liveness, dst, src,
+                             None, high_dst, high_src, x, y, 8, 'reject', 'high8',
+                             same_operand=same)
+        elif roll < 0.22:
+            op = rng.choice(('adc', 'sbb'))
+            width = rng.choice(WIDTHS)
+            cc = rng.randrange(16)
+            liveness = rng.choice(('dead', 'live'))
+            form = 'reg' if rng.random() < 0.5 else 'imm'
+            dst = rng.randrange(16)
+            cf = rng.randrange(2)
+            if form == 'reg':
+                src = (dst + 1 + rng.randrange(15)) % 16
+                imm = None
+                x = rng.getrandbits(width * 8)
+                y = rng.getrandbits(width * 8)
+            else:
+                src = None
+                imm = rng.choice(_IMM_CANDIDATES)
+                x = rng.getrandbits(width * 8)
+                y = imm_value(op, width, imm)
+            case = make_case(f'{name}-{op}{width * 8}-cc{cc}-{form}', op, width, cc,
+                             liveness, dst, src, imm, False, False, x, y, 8, 'reject',
+                             'adc/sbb', initial_cf=cf)
+        elif roll < 0.24:
+            op = rng.choice(('add', 'sub', 'and', 'or', 'xor'))
+            width = rng.choice(WIDTHS)
+            cc = rng.randrange(16)
+            liveness = rng.choice(('dead', 'live'))
+            src = rng.choice([r for r in range(16) if r != 6])
+            x = rng.getrandbits(width * 8)
+            y = rng.getrandbits(width * 8)
+            case = make_case(f'{name}-{op}{width * 8}-lock', op, width, cc, liveness,
+                             None, src, None, False, False, x, y, 8, 'reject',
+                             'lock', mem_base=6, lock=True)
+        else:
+            for _ in range(32):
+                op = rng.choice(OPS)
+                width = rng.choice(WIDTHS)
+                cc = rng.randrange(16)
+                liveness = rng.choice(('dead', 'live', 'mixed_taken', 'mixed_fall'))
+                form = 'reg' if rng.random() < 0.65 else 'imm'
+                want = None
+                if liveness == 'mixed_taken':
+                    want = True
+                elif liveness == 'mixed_fall':
+                    want = False
+                operands = _random_alu_operands(rng, op, width, cc, form, want)
+                if operands is not None:
+                    break
+            else:
+                raise ValueError('cannot generate a random ALU case')
+            x, y, imm = operands
+            dst = rng.randrange(16)
+            if form == 'reg':
+                src = (dst + 1 + rng.randrange(15)) % 16
+            else:
+                src = None
+            if liveness in ('dead', 'live') and rng.random() < 0.15:
+                limit = rng.choice((1, 2, 3))
+                kind = 'budget'
+            else:
+                limit = rng.choice((8, 16))
+                kind = 'core' if liveness in ('dead', 'live') else 'mixed'
+            expect = 'hit' if liveness == 'dead' else 'live'
+            case = make_case(f'{name}-{op}{width * 8}-cc{cc}-{liveness}-{form}',
+                             op, width, cc, liveness, dst, src, imm, False, False,
+                             x, y, limit, expect, kind)
+        case['id'] = f'rand-{index:04d}'
+        cases.append(case)
+    return cases
+
+
+# ---------------------------------------------------------------------------
 # Independent guest-fragment decoding with GNU objdump (WSL)
 # ---------------------------------------------------------------------------
 
@@ -1247,39 +1386,76 @@ def minimize_case(on_machine, off_machine, case):
     return best, attempts, True
 
 
+def run_randomized(on_machine, off_machine, report, args, seed, count):
+    """Run the replayable randomized ALU/Jcc differential on both DLLs."""
+    cases = randomized_corpus(seed, count)
+
+    def evaluate(case):
+        try:
+            evaluate_case(on_machine, off_machine, case)
+        except Failure as exc:
+            exc.detail.setdefault('case', case['id'])
+            exc.detail['caseRecord'] = corpus_record(case)
+            exc.detail['randomized'] = {'seed': seed,
+                                        'index': report['randomized']['cases'] - 1}
+            if not args.no_minimize:
+                best, attempts, reproduced = minimize_case(on_machine, off_machine, case)
+                exc.detail['minimized'] = best
+                exc.detail['minimizationAttempts'] = attempts
+                exc.detail['minimizationReproduced'] = reproduced
+            exc.detail['replay'] = replay_record(case, exc, on_machine, off_machine)
+            raise
+
+    dynjit.execute_randomized(seed, cases, evaluate, report)
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
-def main(argv=None):
+def build_parser():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--on', type=Path, required=True,
                     help='candidate DLL with incdecJcc+aluJcc+singlePage+ruleStats enabled')
     ap.add_argument('--off', type=Path, required=True,
                     help='baseline DLL with the three rules disabled and ruleStats enabled')
-    ap.add_argument('--proof', type=Path, required=True,
-                    help='unified schema-2 proof manifest (ruleId chrix.dynjit.v2)')
+    ap.add_argument('--proof', type=Path, default=None,
+                    help='optional unified schema-2 proof manifest (ruleId chrix.dynjit.v2); '
+                         'without it the run uses the unproven contract')
     ap.add_argument('--out', type=Path, required=True, help='output report JSON')
     ap.add_argument('--distro', default='Ubuntu-26.04',
                     help='WSL distribution used for the independent objdump decode')
     ap.add_argument('--case', help='run a single corpus case by id (or name)')
     ap.add_argument('--replay', type=Path, help='replay record written by a failed report')
     ap.add_argument('--replay-proof', action='store_true',
-                    help='recompute every SMT obligation while loading the proof')
+                    help='recompute every SMT obligation while loading the proof (needs --proof)')
     ap.add_argument('--no-minimize', action='store_true', help='skip failure minimisation')
+    dynjit.add_random_arguments(ap)
+    return ap
+
+
+def main(argv=None):
+    ap = build_parser()
     args = ap.parse_args(argv)
+    if args.replay_proof and args.proof is None:
+        ap.error('--replay-proof requires --proof')
     for other in (args.on, args.off, args.proof):
-        if args.out.resolve() == other.resolve():
+        if other is not None and args.out.resolve() == other.resolve():
             ap.error('--out must differ from --on/--off/--proof')
+    try:
+        random_seed, random_cases = dynjit.random_parameters(args)
+    except ValueError as exc:
+        ap.error(str(exc))
     report = None
     observations = []
     try:
-        proof = load_proof(args.proof, replay=args.replay_proof)
+        proof = load_evidence(args.proof, replay=args.replay_proof)
         report = dynjit.report_header('alu-jcc', RULE_ID, proof)
         report.update({
             'cases': 0, 'negativeCases': 0, 'corpusSha256': None,
             'observationsSha256': None, 'decoded': None, 'counters': None,
             'outcomes': None,
+            'randomized': {'seed': random_seed, 'cases': 0, 'failures': 0},
         })
         on_machine, on_info, on_id = load_machine(args.on, 'on', proof)
         off_machine, off_info, off_id = load_machine(args.off, 'off', proof)
@@ -1353,6 +1529,9 @@ def main(argv=None):
         report['counters'] = totals
         report['outcomes'] = outcomes
         report['observationsSha256'] = sha(canonical(observations))
+        if args.case is None:
+            run_randomized(on_machine, off_machine, report, args,
+                           random_seed, random_cases)
         report['status'] = 'pass'
     except Failure as exc:
         if report is None:
@@ -1374,6 +1553,7 @@ def main(argv=None):
         report['failure'] = {'exception': type(exc).__name__, 'message': str(exc)}
         if observations:
             report['observationsSha256'] = sha(canonical(observations))
+    report.setdefault('randomized', {'seed': random_seed, 'cases': 0, 'failures': 0})
     write_json(args.out, report)
     print(f"{report['status'].upper()} {RULE_ID} cases={report.get('cases', 0)}"
           f" hits={report.get('hits', 0)}"

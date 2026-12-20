@@ -74,14 +74,18 @@ MAX_PAIRS=50
 MEASUREMENT_KIND='booted-guest-command'
 SESSION_MEASUREMENT='persistent-session'
 G5_TARGET='T_chrix / T_wsl2 <= 2.0'
+G5_LADDER={'tier1':29.0,'tier2':10.0,'tier3':5.0,'target':2.0}
 PAIR_STATS=ROOT/'tests/perf-matrix/pair_stats.py'
+TELEMETRY_MODULE=ROOT/'tests/perf-matrix/telemetry.py'
+X64_STATS_FLAG='chrix.x64-stats=1'
+TELEMETRY_SCHEMA=1
 SCENARIOS={
     'typescript':{'arg':'typescript_root','flag':'--typescript-root','script':'scenario_typescript.sh',
-                  'marker':'agent-ops scenario typescript ok\n','timeout':180},
+                  'marker':'agent-ops scenario typescript ok\n','timeout':120},
     'npm':{'arg':'npm_root','flag':'--npm-root','script':'scenario_npm.sh',
-           'marker':'agent-ops scenario npm ok\n','timeout':180},
+           'marker':'agent-ops scenario npm ok\n','timeout':120},
     'fui':{'arg':'fui_root','flag':'--fui-root','script':'scenario_fui.sh',
-           'marker':'agent-ops scenario fui ok\n','timeout':180},
+           'marker':'agent-ops scenario fui ok\n','timeout':120},
 }
 
 
@@ -93,7 +97,18 @@ def load_pair_stats(path):
     return module
 
 
+def load_execution_telemetry(path):
+    """Load the perf-matrix W0 execution telemetry parser by file (single source)."""
+    spec=importlib.util.spec_from_file_location('agent_ops_telemetry',path)
+    module=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 pair_stats=load_pair_stats(PAIR_STATS)
+telemetry=load_execution_telemetry(TELEMETRY_MODULE)
+parse_chrix_telemetry=telemetry.parse_chrix_telemetry
+validate_execution_telemetry=telemetry.validate_telemetry
 
 
 def resolve_pairs(profile,pairs):
@@ -194,7 +209,13 @@ def scenario_ops(scenarios):
 
 def create_scenario_archive(source,target):
     target=Path(target);target.parent.mkdir(parents=True,exist_ok=True)
-    with tarfile.open(target,'w:gz') as tf:tf.add(source,arcname='.',recursive=True)
+    def archive_mode(info):
+        # Windows staging loses Unix execute bits on extensionless binaries.
+        name=info.name.removeprefix('./')
+        if info.isfile() and name in ('node','npm','node_modules/@typescript/typescript-linux-x64/lib/tsc'):
+            info.mode=0o755
+        return info
+    with tarfile.open(target,'w:gz') as tf:tf.add(source,arcname='.',recursive=True,filter=archive_mode)
     return target
 
 
@@ -403,6 +424,14 @@ def result_summary(summary):
     return {'measuredOps':len(oks),'geomeanP50Ratio':math.exp(sum(map(math.log,oks))/len(oks)) if oks else None}
 
 
+def g5_evidence(geomean_p50_ratio=None):
+    """G5 stays explicitly unverified; ladder + Agent geomean are evidence fields."""
+    return {'verified':False,'status':'unverified','target':G5_TARGET,
+            'ladder':dict(G5_LADDER),
+            'agentGeomeanP50Ratio':geomean_p50_ratio,
+            'note':'not verified by this development diagnostic; requires measurement on the complete fixed project'}
+
+
 def pair_side(row):
     """One side of a pair_stats round record; a row that never ran stays missing."""
     if not isinstance(row,dict):return None
@@ -446,6 +475,113 @@ def paired_statistics(rows,ops,rounds):
     alternating, one digest). An ineligible workload gets None, never a number.
     """
     return {op['name']:pair_stats.paired_summary(pair_rounds(rows,op['name'],rounds)) for op in ops}
+
+
+EXECUTION_KEYS=('instructionCounts','exitReasonCounts','aotSyncContext','smcByPage')
+
+
+def guest_env(base=None,home=None,stats_flag=X64_STATS_FLAG):
+    """Environment for every Chrix process in the exam.
+
+    Inherited CHRIX_* variables are dropped for determinism, then execution
+    statistics are actively requested through CHRIX_DEV_CMDLINE (Workspace's
+    DevCmdline forwards only allow-listed chrix.x64-* tokens to the boot cmdline).
+    """
+    source=os.environ if base is None else base
+    env={k:v for k,v in source.items() if not k.upper().startswith(('CHRIX_','KW_','UNKERNEL_','DOTNET_'))}
+    if home is not None:env['CHRIX_HOME']=str(home)
+    if stats_flag:env['CHRIX_DEV_CMDLINE']=stats_flag
+    return env
+
+
+def execution_sample(log_text,source='1-start.log'):
+    """Parse one guest log into a validated W0 execution telemetry sample.
+
+    ``[x64-execution] {json}`` is the primary evidence. A legacy log carrying
+    only ``[x64-stats]`` still derives the instruction-layer counts through
+    tests/perf-matrix/telemetry.py and stays accepted. A log with neither is
+    ``kind=missing`` and ``ok=False`` with an explicit reason -- absent
+    evidence never becomes zero counts.
+    """
+    text=log_text or ''
+    parsed=parse_chrix_telemetry(text)
+    if not isinstance(parsed,dict):parsed={}
+    errors=list(validate_execution_telemetry(parsed))
+    execution=parsed.get('execution')
+    structured=[key for key in EXECUTION_KEYS if isinstance(execution,dict) and key in execution]
+    stats=parsed.get('x64Stats')
+    has_stats=isinstance(stats,dict) and bool(stats)
+    raw_lines=[match.group(1).strip() for match in re.finditer(r'\[x64-execution\][ \t]*([^\n]*)',text)]
+    raw_errors=[]
+    for raw in raw_lines:
+        try:
+            value=json.loads(raw)
+        except json.JSONDecodeError:
+            raw_errors.append('execution_line_bad_json')
+            continue
+        if not isinstance(value,dict):raw_errors.append('execution_line_not_object')
+    if raw_errors:errors=list(dict.fromkeys(errors+raw_errors))
+    sample={'source':source,'telemetry':parsed,'validation':errors}
+    if raw_lines:sample['executionLines']=raw_lines
+    if structured:
+        sample['kind']='x64-execution' if raw_lines else 'x64-stats-derived'
+    elif raw_lines:
+        sample['kind']='x64-execution'
+    elif has_stats:
+        sample['kind']='x64-stats'
+    else:
+        sample['kind']='missing'
+    if sample['kind']=='missing':
+        sample['ok']=False
+        sample['reason']='no [x64-execution] or [x64-stats] telemetry in log'
+    elif errors:
+        sample['ok']=False
+        sample['reason']='execution telemetry invalid: '+','.join(errors[:4])
+    elif not structured:
+        sample['ok']=False
+        sample['reason']=('x64-stats telemetry lacks derivable instruction layer counts'
+                          if sample['kind']=='x64-stats' else 'telemetry has no recognized execution structures')
+    else:
+        sample['ok']=True
+    return sample
+
+
+def store_telemetry_sample(evidence_dir,name,sample):
+    """Save one telemetry sample as its own JSON file and return its report entry."""
+    if not re.fullmatch(r'[A-Za-z0-9._-]+',name):raise ValueError('invalid telemetry sample name: '+name)
+    folder=Path(evidence_dir)/'telemetry';folder.mkdir(parents=True,exist_ok=True)
+    record={'schema':TELEMETRY_SCHEMA,'name':name,**sample}
+    payload=json.dumps(record,indent=2)+'\n'
+    path=folder/f'{name}.json'
+    path.write_bytes(payload.encode('utf-8'))
+    entry=dict(record)
+    entry['file']=f'telemetry/{name}.json'
+    entry['sha256']=sha(payload.encode('utf-8'))
+    return entry
+
+
+def telemetry_report(samples,requested=True,flag=X64_STATS_FLAG):
+    """Summarize saved telemetry samples without inventing missing evidence."""
+    samples=list(samples or [])
+    if not requested:status='not-requested'
+    elif not samples:status='missing'
+    elif all(sample.get('ok') is True for sample in samples):status='valid'
+    elif all(sample.get('kind')=='missing' for sample in samples):status='missing'
+    else:status='invalid'
+    report={'requested':bool(requested),'flag':flag,'status':status,'ok':status=='valid','samples':samples}
+    reasons=[]
+    for sample in samples:
+        if sample.get('ok') is True:continue
+        label=sample.get('name') or sample.get('source') or 'sample'
+        reason=sample.get('reason')
+        if not reason and sample.get('validation'):
+            reason='validation failed: '+','.join(str(item) for item in sample['validation'][:4])
+        if reason:reasons.append(f'{label}: {reason}')
+    if requested and not samples:reasons.append('no telemetry samples collected')
+    if reasons:
+        report['reasons']=reasons
+        report['reason']=reasons[0]
+    return report
 
 
 class SessionError(RuntimeError):pass
@@ -568,7 +704,7 @@ class WslShellSession:
         end_marker=f'__AGENT_OPS_E_{nonce}__:'.encode()
         script=(f"printf '%s\\n' '{start_marker.decode()}'\n"
                 f"{command}\n"
-                f"__agent_ops_rc=$?; printf '%s:%d\\n' '{end_marker.decode()}' \"$__agent_ops_rc\"\n")
+                f"__agent_ops_rc=$?; printf '%s%d\\n' '{end_marker.decode()}' \"$__agent_ops_rc\"\n")
         started=time.perf_counter_ns()
         try:
             self.proc.stdin.write(script.encode('utf-8'));self.proc.stdin.flush()
@@ -695,6 +831,9 @@ def run_persistent_suite(report,exe,name,ops,measured,pairs,d,env,reference_dir,
         ids=[0]
         def run_one(n,index,op,backend,position,order):
             command=shell_command_for_op(op)
+            if op.get('requires')=='/usr/bin/git':
+                # A PTY enables ANSI escapes. Ask Git for the same plain output as the CLI pipe.
+                command='GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=color.ui GIT_CONFIG_VALUE_0=false '+command
             if backend=='chrix':
                 started=time.perf_counter_ns()
                 try:
@@ -753,18 +892,18 @@ def collect(a):
     gs.need(not output.is_relative_to(bundle),'output must stay outside the package')
     output.mkdir(parents=True,exist_ok=True)
     d=Path(tempfile.mkdtemp(prefix='ops-',dir=output));print('Evidence:',d,flush=True)
-    env={k:v for k,v in os.environ.items() if not k.upper().startswith(('CHRIX_','KW_','UNKERNEL_','DOTNET_'))}
-    env['CHRIX_HOME']=str(d/'home')
+    env=guest_env(os.environ,d/'home')
     exe=bundle/'chrix.exe'
     report={'schema':SCHEMA,'classification':inputs['classification'],'bundleSha256':pin,'inputSha256':a.input_pin,
             'profile':a.profile,'pairs':a.pairs,'g5Verified':False,
-            'g5':{'verified':False,'status':'unverified','target':G5_TARGET,
-                  'note':'not verified by this development diagnostic; requires measurement on the complete fixed project'},
+            'g5':g5_evidence(),
             'scenarios':scenario_state,
             'blocked':{name:entry.get('reason','blocked') for name,entry in scenario_state.items() if entry['status']=='blocked'},
             'persistent':{'measurement':SESSION_MEASUREMENT,'persistent':True,'mode':'shell','status':'not-run',
                           'rows':[],'summary':{},'paired':{},'result':{},'create':{}},
-            'guest':{},'rows':[],'summary':{},'paired':{},'skipped':{},'tools':[{'name':t['name'],'sha256':t['sha256']} for t in installs],
+            'telemetry':{'requested':True,'flag':X64_STATS_FLAG,'status':'pending','ok':False,'samples':[]},
+            'guest':{'x64StatsRequested':True,'x64StatsFlag':X64_STATS_FLAG},
+            'rows':[],'summary':{},'paired':{},'skipped':{},'tools':[{'name':t['name'],'sha256':t['sha256']} for t in installs],
             'host':{'windowsBuild':sys.getwindowsversion().build,'logicalProcessors':os.cpu_count(),'exclusive':False}}
     def cli(*args,check=True,timeout=200):
         p=subprocess.run([str(exe),*args],cwd=d,env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=timeout,
@@ -772,8 +911,12 @@ def collect(a):
         if check:gs.need(p.returncode==0,f'{args[0]}: exit {p.returncode}: {p.stderr[-400:]!r}')
         return p
     script=(HERE/'prepare.sh').resolve(strict=True)
-    name='ops';guest_scenario_dir='/tmp/agent-ops-scenarios'
-    ref_scenario_dir=f'/tmp/{FIXTURE}-scenarios-{a.input_pin[:8]}-{os.getpid()}'
+    name='ops';guest_scenario_dir='/var/tmp/agent-ops-scenarios'
+    # WSL can recycle /tmp between commands. Keep both directories private for the entire pair series.
+    ref_root=wsl('--exec','mktemp','-d','/var/tmp/chrix-agent-XXXXXXXXXXXX').stdout.decode().strip()
+    gs.need(re.fullmatch(r'/var/tmp/chrix-agent-[A-Za-z0-9]{12}',ref_root),'cannot allocate reference workspace')
+    reference_dir=f'{ref_root}/fixture'
+    ref_scenario_dir=f'{ref_root}/scenarios'
     log=(d/'1-start.log').open('xb');proc=None;t0=time.monotonic()
     try:
         cli('create',name,'restricted','--arch','amd64','--offline')
@@ -787,19 +930,18 @@ def collect(a):
         gs.need(ready,'the amd64 guest did not become reachable')
         report['guest']['bootSeconds']=round(time.monotonic()-t0,2)
         gs.need(cli('run',name,'--','/usr/bin/uname','-m').stdout==b'x86_64\n','expected x86_64')
+        for t in installs:
+            gs.need(cli('pkg',name,'install-local',str(t['path']),timeout=300).returncode==0,f'installing pinned {t["name"]} failed')
         cli('upload',name,str(script),f'/{FIXTURE}-prepare.sh')
         prep=cli('run',name,'--timeout','120','--','/bin/sh',f'/{FIXTURE}-prepare.sh',f'/{FIXTURE}')
         report['guest']['prepare']=prepare_summary(prep.stdout)
         gs.need(any(x.startswith('files=') for x in report['guest']['prepare']),'guest fixture preparation failed')
         guest_git=[x for x in report['guest']['prepare'] if x.startswith('git=')]
         report['guest']['git']=guest_git[0][4:] if guest_git else 'absent'
-        for t in installs:
-            gs.need(cli('pkg',name,'install-local',str(t['path']),timeout=300).returncode==0,f'installing pinned {t["name"]} failed')
         report['probes']={}
         for probe in inputs['probes']:
             r=cli('run',name,'--timeout','60','--',*probe['argv'],check=False)
             report['probes'][' '.join(probe['argv'])]=r.stdout.decode(errors='replace').strip().splitlines()[:1]
-        reference_dir=f'/tmp/{FIXTURE}-{a.input_pin[:8]}-{os.getpid()}'
         out=prepare_in_reference(script,reference_dir)
         gs.need(out.returncode==0,'prepare.sh failed in the reference: '+out.stderr.decode(errors='replace')[-400:])
         report['reference']={'distro':DISTRO,'prepare':prepare_summary(out.stdout),
@@ -870,7 +1012,12 @@ def collect(a):
         report['paired']=paired_statistics(report['rows'],live,a.pairs)
         report['summary']=classify(report['rows'],live,measured) if report['completeRounds']==a.pairs+1 else {}
         report['result']=result_summary(report['summary'])
+        report['g5']=g5_evidence(report['result'].get('geomeanP50Ratio'))
         if getattr(a,'persistent',False):
+            # The pinned guest starts CLI commands as root and its persistent shell as uid 1000.
+            # Transfer just the fresh fixture after all CLI measurements, keeping Git ownership checks.
+            if any(op.get('requires')=='/usr/bin/git' for op in base_live):
+                cli('run',name,'--','/usr/bin/chown','-R','1000',f'/{FIXTURE}')
             run_persistent_suite(report,exe,name,base_live,measured,a.pairs,d,env,reference_dir,lambda rep:save(d/'report.json',rep))
         gs.verify_package(bundle,a.bundle_pin)
         requested_unpassed=any(entry.get('requested') and entry.get('status')!='passed' for entry in scenario_state.values())
@@ -893,14 +1040,23 @@ def collect(a):
             raw=(d/'1-start.log').read_bytes() if (d/'1-start.log').is_file() else b''
             report['guest']['logSha256']=sha(raw);report['guest']['workerExit']=None if proc is None else proc.returncode
             report['guest']['unhandledTrap']=b'unhandled trap' in raw
+            try:
+                sample=execution_sample(raw.decode('utf-8',errors='replace'),'1-start.log')
+                sample['logSha256']=report['guest']['logSha256']
+                entry=store_telemetry_sample(d,'guest-worker',sample)
+                report['telemetry']=telemetry_report([entry])
+            except Exception as e:
+                report['telemetry']={'requested':True,'flag':X64_STATS_FLAG,'status':'error','ok':False,
+                                     'samples':[],'reason':f'{type(e).__name__}: {e}'}
             if not report['guest']['unhandledTrap'] and report['guest']['workerExit'] is not None and report['guest']['workerExit']!=0:
                 report.update(passed=False,status='fail',error=report.get('error') or 'guest worker did not exit cleanly')
-            wsl('--exec','rm','-rf',f'/tmp/{FIXTURE}-{a.input_pin[:8]}-{os.getpid()}',ref_scenario_dir)
+            wsl('--exec','rm','-rf','--',ref_root)
             save(d/'report.json',report)
     print(json.dumps({'status':report.get('status'),'passed':report.get('passed'),'complete':report.get('complete'),
                       'profile':report.get('profile'),'pairs':report.get('pairs'),'g5Verified':report.get('g5Verified',False),
                       'persistent':report.get('persistent',{}).get('status'),
                       'scenarios':{k:v.get('status') for k,v in report.get('scenarios',{}).items()},
+                      'telemetry':{k:v for k,v in report.get('telemetry',{}).items() if k in ('status','ok','reason')},
                       'result':report.get('result'),'skipped':report.get('skipped'),'blocked':report.get('blocked'),
                       'error':report.get('error')},indent=2),flush=True)
     # 0 = a complete exam, 77 = everything measured passed but a workload stayed unsupported, 1 = failure.

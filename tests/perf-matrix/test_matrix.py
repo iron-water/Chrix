@@ -25,6 +25,20 @@ def pm_line(spec, ms=2.5, digest='abcd'):
     return f"PM_RESULT bench={spec['bench']} ms={ms} rate=1 unit=ops digest={digest}"
 
 
+def x64_telemetry(steps=123):
+    return {
+        'x64Stats': {'steps': steps, 'aot': 100, 'block': 20, 'il': 5, 'dynSteps': 50},
+        'execution': {
+            'instructionCounts': {'total': steps, 'aot': 100, 'dynjit': 50,
+                                  'block': 20, 'il': 5, 'one': steps - 120},
+            'exitReasonCounts': {'smc': 0, 'markcode': 0, 'fallback': 1,
+                                 'fault': 0, 'syscall': 2, 'budget': 3},
+            'aotSyncContext': 4,
+            'smcByPage': {'total': 1, 'pageCount': 1, 'pages': {'0x1000': 1}},
+        },
+    }
+
+
 class FakeWslLive:
     instances = []
 
@@ -87,6 +101,31 @@ class Matrix(unittest.TestCase):
         FakeWslLive.instances = []
         FakeChrixLive.instances = []
         FakeChrixLive.fail_at = None
+
+    def test_parse_chrix_telemetry_exposes_execution_layers(self):
+        log = "[x64-stats] steps=10 block=4 il=2 aot=4 dynJit=1 dynSteps=3"
+        tel = matrix.parse_chrix_telemetry(log)
+        self.assertEqual(tel['execution']['instructionCounts'], {
+            'total': 10, 'aot': 4, 'dynjit': 3, 'block': 4, 'il': 2, 'one': 2})
+        self.assertEqual(matrix.validate_execution_telemetry(tel), [])
+        self.assertIn('execution_not_object',
+                      matrix.validate_execution_telemetry({'execution': []}))
+
+    def test_telemetry_problem_accepts_new_evidence_and_rejects_bad(self):
+        self.assertIsNone(matrix.telemetry_problem(
+            {'ok': True, 'telemetry': x64_telemetry()}))
+        self.assertIn('x64 stats missing', matrix.telemetry_problem(
+            {'ok': True, 'telemetry': {}}))
+        self.assertIn('telemetry boot failed', matrix.telemetry_problem(
+            {'ok': False, 'telemetry': x64_telemetry()}))
+        bad = x64_telemetry()
+        bad['execution']['smcByPage']['total'] = 9
+        self.assertIn('smc_by_page_total_mismatch',
+                      matrix.telemetry_problem({'ok': True, 'telemetry': bad}))
+        bad = x64_telemetry()
+        bad['execution']['exitReasonCounts'].pop('budget')
+        self.assertIn('exit_reason_counts_missing',
+                      matrix.telemetry_problem({'ok': True, 'telemetry': bad}))
 
     def test_parse(self):
         line = 'PM_RESULT bench=a ms=2.0 unit=ops rate=1 digest=abcd'
@@ -164,7 +203,7 @@ class Matrix(unittest.TestCase):
                 if cache:
                     cache.mkdir(exist_ok=True)
                     (cache / 'one.bin').write_bytes(b'cache')
-                return dict(result(4.0 if mode == 'cold' else 3.0), telemetry={'x64Stats': {'steps': 123}})
+                return dict(result(4.0 if mode == 'cold' else 3.0), telemetry=x64_telemetry())
             with patch.object(matrix, 'build_artifacts', return_value=artifacts), \
                     patch.object(matrix, 'run_wsl', return_value=subprocess.CompletedProcess([], 0, 'fixture')), \
                     patch.object(matrix, 'wsl_sample', side_effect=lambda *args: result()), \
@@ -175,6 +214,7 @@ class Matrix(unittest.TestCase):
                 report = json.loads(output.read_bytes())
                 states = report['benchmarks'][0]['states']
                 self.assertEqual(report['g5']['status'], 'unverified')
+                self.assertEqual(report['g5']['ladder'], matrix.G5_LADDER)
                 self.assertTrue(report['allPassed'])
                 self.assertEqual(len(calls), 24)
                 for mode, ratio in [('cold', 2), ('warm', 1.5)]:
@@ -223,7 +263,7 @@ class Matrix(unittest.TestCase):
                 if cache:
                     cache.mkdir(exist_ok=True)
                     (cache / 'one.bin').write_bytes(b'cache')
-                return dict(result(4.0 if mode == 'cold' else 3.0), telemetry={'x64Stats': {'steps': 123}})
+                return dict(result(4.0 if mode == 'cold' else 3.0), telemetry=x64_telemetry())
 
             with patch.object(matrix, 'build_artifacts', return_value=artifacts), \
                     patch.object(matrix, 'run_wsl', return_value=subprocess.CompletedProcess([], 0, 'fixture')), \

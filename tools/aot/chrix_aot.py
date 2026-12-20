@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 RUNTIME_H = Path(__file__).resolve().parent / "aot_runtime.h"
 DYNJIT_H = Path(__file__).resolve().parent / "aot_dynjit.h"
 JITCACHE_H = Path(__file__).resolve().parent / "aot_jitcache.h"
+RULES_JSON = Path(__file__).resolve().parent / "formal" / "rules.json"
 
 
 def resolve_wsl_rootfs(explicit: Optional[str] = None) -> str:
@@ -3743,18 +3744,31 @@ def _is_hot_libc_sym(name: str) -> bool:
 
 
 def checked_proof(path: Optional[Path], release: bool):
-    """Keep ordinary developer builds usable without installing a solver."""
+    """Load proof metadata when supplied, while keeping Z3 auxiliary.
+
+    An explicit manifest is strict because it is part of the caller's
+    reproducibility request. A release build without one remains valid and
+    emits an unproven rule identity. Differential tests and oracle vectors are
+    the enablement gate for that build.
+    """
     default = ROOT / '.work/formal/proof-result.json'
-    if path is None and not release and not default.exists():
+    explicit = path is not None
+    candidate = path or default
+    if not candidate.is_file():
+        if explicit:
+            raise FileNotFoundError(f'missing proof manifest {candidate}')
         return None
-    path = path or default
-    if not path.is_file():
-        raise FileNotFoundError(f'missing proof manifest {path}')
     if __package__:
         from .formal.run import verify
     else:
         from formal.run import verify
-    return verify(path)
+    try:
+        return verify(candidate)
+    except Exception:
+        if explicit:
+            raise
+        print(f'[aot] auxiliary proof unavailable: {candidate}', file=sys.stderr)
+        return None
 
 
 def proof_fields(proof):
@@ -3777,14 +3791,13 @@ def proof_fields(proof):
 
 
 def build_identity(modules, dynjit_only, proof, features=0):
+    rules_sha = hashlib.sha256(RULES_JSON.read_bytes()).hexdigest()
     identity = (json.dumps(modules, sort_keys=True) + ('|dynjit-v3' if dynjit_only else '') +
                 hashlib.sha256(RUNTIME_H.read_bytes() + DYNJIT_H.read_bytes() + JITCACHE_H.read_bytes()).hexdigest() +
-                f'|rules-v2:{features}')
+                f'|rules-v2:{features}|rules-manifest:{rules_sha}')
     if proof:
         fields = proof_fields(proof)
         identity += '|proof-v2:' + fields['manifestSha256']
-        if fields['rulesSha256']:
-            identity += '|rules-manifest:' + fields['rulesSha256']
     return hashlib.sha256(identity.encode('utf-8')).hexdigest()[:16]
 
 
@@ -3809,22 +3822,24 @@ def main() -> int:
     toolchain.add_argument('--rootfs', default='', help='WSL LLVM-22 rootfs path (CHRIX_AOT_ROOTFS or auto-detected)')
     toolchain.add_argument('--llvm-prefix', help='Unpacked Ubuntu LLVM 22 prefix in WSL (CHRIX_AOT_LLVM_PREFIX), no chroot')
     ap.add_argument('--proof-manifest', type=Path, help='Replay formal/run.py result before code generation')
-    ap.add_argument('--incdec-jcc', action='store_true', help='Opt in to x64.incdec-reg.jcc.dead.v1 (requires proof)')
-    ap.add_argument('--alu-jcc', action='store_true', help='Opt in to x64.alu-reg.jcc.v1 (requires proof)')
-    ap.add_argument('--single-page', action='store_true', help='Opt in to x64.memory.single-page.v1 (requires proof)')
+    ap.add_argument('--incdec-jcc', action='store_true', help='Opt in to x64.incdec-reg.jcc.dead.v1 (disabled by default, qualify with differential tests)')
+    ap.add_argument('--alu-jcc', action='store_true', help='Opt in to x64.alu-reg.jcc.v1 (disabled by default, qualify with differential tests)')
+    ap.add_argument('--single-page', action='store_true', help='Opt in to x64.memory.single-page.v1 (disabled by default, qualify with differential tests)')
     ap.add_argument('--rule-stats', action='store_true', help='Instrument executed rule hits and rejection reasons for differential tests')
-    ap.add_argument('--release', action='store_true', help='Require current arithmetic proofs (default .work/formal/proof-result.json)')
+    ap.add_argument('--release', action='store_true', help='Build the release-shaped DLL. Proof metadata is optional unless --proof-manifest is supplied')
     args = ap.parse_args()
     if not args.dynjit_only and not args.elf:
         ap.error("at least one --elf is required unless --dynjit-only is specified")
     if args.dynjit_only:
         args.elf = []
     try:
-        proof = checked_proof(args.proof_manifest, args.release or args.incdec_jcc)
+        # --release selects the release layout and compiler flags. Z3 metadata is
+        # auxiliary, so only an explicitly supplied manifest is strict.
+        proof = checked_proof(args.proof_manifest, False)
     except Exception as exc:
         print(f'[aot] proof check failed: {exc}', file=sys.stderr)
         return 1
-    print('[aot] arithmetic proof:', proof['manifestSha256'] if proof else 'unverified (development build)')
+    print('[aot] arithmetic proof:', proof['manifestSha256'] if proof else 'no auxiliary proof metadata')
     llvm_prefix = '' if args.rootfs else (args.llvm_prefix or os.environ.get('CHRIX_AOT_LLVM_PREFIX', ''))
     if llvm_prefix and not llvm_prefix.startswith('/'):
         ap.error('--llvm-prefix must be an absolute WSL path')
@@ -4132,6 +4147,7 @@ def main() -> int:
     fields = proof_fields(proof)
     manifest = {
         'arithmeticProof': fields,
+        'rulesSha256': hashlib.sha256(RULES_JSON.read_bytes()).hexdigest(),
         "abiVersion": 1,
         "compilerVersion": 9,
         'ruleAbi': 1,

@@ -24,8 +24,17 @@ record.  Exit status 0 means status=pass in the report written to --out.
 Usage:
     python -B tests/aot/incdec/run_diff.py --proof .work/formal/proof-result.json \
         --on ON.dll --off OFF.dll --out .work/formal/reference-diff.json
+    python -B tests/aot/incdec/run_diff.py --on ON.dll --off OFF.dll --out unproven.json
     python -B tests/aot/incdec/run_diff.py --proof ... --case "1 inc 4 ff 1"
     python -B tests/aot/incdec/run_diff.py --proof ... --replay replay.json
+
+``--proof`` is optional.  With it the run is strict: both DLL sidecars must
+declare that manifest digest and the rule identities must carry its solver
+version.  Without it the unproven contract applies: both sidecars must carry
+``arithmeticProof: null``, a top-level ``rulesSha256`` equal to the real SHA-256
+of ``tools/aot/formal/rules.json``, and rule identities with solver 0 and an
+all-zero digest.  The report always keeps the same schema; an unproven run adds
+``unprovenRulesSha256``.
 """
 import argparse
 import hashlib
@@ -101,6 +110,88 @@ def reference_expected(case):
 def reference_spec_line(case):
     info = reference_expected(case)
     return f"{info['rax']:x} {info['flags']:x} {info['taken']}"
+
+
+# ---------------------------------------------------------------------------
+# Replayable randomized differential phase
+# ---------------------------------------------------------------------------
+
+def _random_value(rng, width):
+    bits = width * 8
+    if rng.random() < 0.35:
+        return rng.choice(rule._base_values(width))
+    return rng.getrandbits(bits)
+
+
+def randomized_cases(seed, count):
+    """Deterministic random INC/DEC cases for the three-way differential."""
+    rng = random.Random(seed)
+    cases = []
+    for index in range(count):
+        width = rng.choice((1, 2, 4, 8))
+        op = rng.choice(('inc', 'dec'))
+        roll = rng.random()
+        name = f'rand-{seed:x}-{index:04d}'
+        if roll < 0.08:
+            # CF-conditioned Jcc: host INC/DEC preserves CF, so it must reject.
+            cc = rng.choice(rule.CF_CCS)
+            reg = rng.randrange(16)
+            x = _random_value(rng, width)
+            cf = rng.randrange(2)
+            case = rule._case(f'{name}-{op}{width * 8}-cc{cc}-carry', 'carry', width,
+                              op, cc, reg=reg, limit=8, x=x, cf=cf, spec_kind=None,
+                              reason='carry', expect='reject')
+        elif roll < 0.12:
+            width = 1
+            cc = rng.choice(rule.NON_CF_CCS)
+            reg = rng.randrange(4)
+            x = rng.randrange(256)
+            cf = rng.randrange(2)
+            case = rule._case(f'{name}-{op}8-cc{cc}-r{reg}-high8', 'high8', 1, op,
+                              cc, reg=reg, high=True, limit=8, x=x, cf=cf,
+                              spec_kind=None, reason='high8', expect='reject')
+        elif roll < 0.16:
+            cc = rng.choice(rule.NON_CF_CCS)
+            reg = rng.randrange(16)
+            x = _random_value(rng, width)
+            cf = rng.randrange(2)
+            case = rule._case(f'{name}-{op}{width * 8}-cc{cc}-r{reg}-live', 'live',
+                              width, op, cc, reg=reg, live=True, limit=8, x=x, cf=cf,
+                              spec_kind=None, reason='live', expect='reject')
+        elif roll < 0.19:
+            cc = rng.choice(rule.NON_CF_CCS)
+            mem_bytes = bytes(rng.randrange(256) for _ in range(64))
+            case = rule._case(f'{name}-{op}{width * 8}-cc{cc}-mem', 'memory', width,
+                              op, cc, limit=8, mem=True, mem_bytes=mem_bytes,
+                              spec_kind=None, reason='memory', expect='reject')
+        elif roll < 0.20:
+            cc = rng.choice(rule.NON_CF_CCS)
+            mem_bytes = bytes(rng.randrange(256) for _ in range(64))
+            case = rule._case(f'{name}-{op}{width * 8}-cc{cc}-lock', 'lock', width,
+                              op, cc, limit=8, lock=True, mem_bytes=mem_bytes,
+                              spec_kind=None, reason='memory', expect='reject')
+        else:
+            probe_case = index % 4 == 0
+            reg = 0 if probe_case else rng.randrange(16)
+            cc = rng.choice(rule.NON_CF_CCS)
+            x = _random_value(rng, width)
+            cf = rng.randrange(2)
+            rflags_extra = 0 if probe_case else (0x400 if rng.random() < 0.15 else 0)
+            if rng.random() < 0.15:
+                limit = rng.choice((0, 1, 2, 3))
+                kind = 'budget'
+                reason = 'hit' if limit >= 3 else 'budget'
+            else:
+                limit = rng.choice((3, 4, 8, 16))
+                kind = 'hit'
+                reason = 'hit'
+            case = rule._case(f'{name}-{op}{width * 8}-cc{cc}-r{reg}-x{x:x}-l{limit}',
+                              kind, width, op, cc, reg=reg, limit=limit, x=x, cf=cf,
+                              rflags_extra=rflags_extra, spec_kind='dead',
+                              reason=reason, expect='hit')
+        case['id'] = f'rand-{index:04d}'
+        cases.append(case)
+    return cases
 
 
 def run_tool(command, stdin=None):
@@ -389,6 +480,65 @@ def check_reference_probe(probe_lines, probe_outputs, cases_by_line):
                                  csharp=cs)
 
 
+def check_random_probe(probe_lines, cases, cs_lines, hw_lines):
+    """C# probe, native hardware oracle and Python spec on randomized cases."""
+    if len(cs_lines) != len(cases) or len(hw_lines) != len(cases):
+        raise dynjit.Failure('incomplete randomized probe output', cases=len(cases),
+                             csharp=len(cs_lines), hardware=len(hw_lines))
+    for line, case, cs_line, hw_line in zip(probe_lines, cases, cs_lines, hw_lines):
+        spec = case['spec']
+        state = spec['states'][1]
+        taken = spec['taken']
+        expected = reference_expected(line)
+        cs = parse_probe_line(cs_line, 5, 'C# probe')
+        native = parse_probe_line(hw_line, 3, 'native oracle')
+        want_rip = case['va'] + case['jcc_off'] + (4 if taken else 2)
+        if (expected['rax'] != state['regs'][0]
+                or expected['flags'] != (state['rflags'] & rule.FLAG_MASK)
+                or expected['taken'] != int(taken)
+                or expected['rip'] != want_rip):
+            raise dynjit.Failure('randomized probe disagrees with the independent spec',
+                                 case=case['id'], line=line, expected=expected,
+                                 state=state, taken=taken)
+        if (cs['rax'] != state['regs'][0] or native['rax'] != state['regs'][0]
+                or cs['flags'] != state['rflags'] or native['flags'] != expected['flags']
+                or (cs['flags'] & PROBE_FLAG_MASK) != expected['flags']
+                or cs['rsp'] != PROBE_RSP or cs['rip'] != want_rip
+                or cs['taken'] != int(taken) or native['taken'] != int(taken)):
+            raise dynjit.Failure('randomized reference divergence', case=case['id'],
+                                 line=line, expected={'rax': state['regs'][0],
+                                                      'flags': expected['flags'],
+                                                      'rip': want_rip, 'taken': int(taken)},
+                                 csharp=cs, hardware=native)
+
+
+def run_randomized(on_machine, off_machine, tools, report, args, seed, count):
+    """Run the replayable randomized INC/DEC differential on both DLLs."""
+    cases = randomized_cases(seed, count)
+
+    def evaluate(case):
+        try:
+            evaluate_dynjit_case(on_machine, off_machine, case)
+        except dynjit.Failure as exc:
+            exc.detail.setdefault('case', case['id'])
+            exc.detail['caseRecord'] = rule.case_record(case)
+            exc.detail['randomized'] = {'seed': seed,
+                                        'index': report['randomized']['cases'] - 1}
+            exc.detail['replay'] = dynjit_replay(case, exc, on_machine, off_machine)
+            raise
+
+    dynjit.execute_randomized(seed, cases, evaluate, report)
+    probe_cases = [case for case in cases if case['probe']]
+    if probe_cases:
+        lines = [case['probe'] for case in probe_cases]
+        cs_lines, hw_lines = tools.outputs(lines)
+        try:
+            check_random_probe(lines, probe_cases, cs_lines, hw_lines)
+        except dynjit.Failure:
+            report['randomized']['failures'] += 1
+            raise
+
+
 def corpus_sha(cases):
     return dynjit.sha(dynjit.canonical([rule.case_record(c) for c in cases]))
 
@@ -606,11 +756,11 @@ def minimize_dynjit(on_machine, off_machine, case):
 # Entry point
 # ---------------------------------------------------------------------------
 
-def main(argv=None):
+def build_parser():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--proof', '--proof-manifest', dest='proof', type=Path,
-                    default=ROOT / '.work/formal/proof-result.json',
-                    help='unified schema-2 proof manifest (ruleId chrix.dynjit.v2)')
+    ap.add_argument('--proof', '--proof-manifest', dest='proof', type=Path, default=None,
+                    help='optional unified schema-2 proof manifest (ruleId chrix.dynjit.v2); '
+                         'without it the run uses the unproven contract')
     ap.add_argument('--on', type=Path, help='candidate DLL with all three rules enabled')
     ap.add_argument('--off', type=Path, help='baseline DLL with all three rules disabled')
     ap.add_argument('--out', type=Path, default=ROOT / '.work/formal/reference-diff.json')
@@ -618,18 +768,30 @@ def main(argv=None):
     ap.add_argument('--case', help='single reference input line from a mismatch record')
     ap.add_argument('--replay', type=Path, help='replay record written by a failed report')
     ap.add_argument('--replay-proof', action='store_true',
-                    help='recompute every SMT obligation while loading the proof')
+                    help='recompute every SMT obligation while loading the proof (needs --proof)')
     ap.add_argument('--no-minimize', action='store_true', help='skip failure minimisation')
+    dynjit.add_random_arguments(ap)
+    return ap
+
+
+def main(argv=None):
+    ap = build_parser()
     args = ap.parse_args(argv)
     if (args.on is None) != (args.off is None):
         ap.error('--on and --off must be given together')
-    if args.out.resolve() in (args.proof.resolve(),) or (
-            args.on and args.out.resolve() in (args.on.resolve(), args.off.resolve())):
-        ap.error('output must differ from every input')
+    if args.replay_proof and args.proof is None:
+        ap.error('--replay-proof requires --proof')
+    for other in (args.proof, args.on, args.off):
+        if other is not None and args.out.resolve() == other.resolve():
+            ap.error('output must differ from every input')
+    try:
+        random_seed, random_cases = dynjit.random_parameters(args)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     report = None
     try:
-        proof = dynjit.load_proof(args.proof, replay=args.replay_proof)
+        proof = dynjit.load_evidence(args.proof, replay=args.replay_proof)
         report = dynjit.report_header('incdec', rule.INCDEC_RULE, proof)
         report.update({
             'proof': dynjit.proof_summary(proof),
@@ -639,6 +801,7 @@ def main(argv=None):
             'dynjit': {'cases': 0, 'hits': 0, 'negativeCases': 0, 'probeCases': 0,
                        'corpusSha256': None, 'observationsSha256': None,
                        'decoded': None, 'outcomes': None},
+            'randomized': {'seed': random_seed, 'cases': 0, 'failures': 0},
         })
         on_machine = off_machine = None
         if args.on is not None:
@@ -715,6 +878,8 @@ def main(argv=None):
                     if on_machine is None:
                         raise ValueError('--on/--off are required for the unified differential run')
                     evaluate_dynjit(on_machine, off_machine, tools, report, args)
+                    run_randomized(on_machine, off_machine, tools, report, args,
+                                   random_seed, random_cases)
                     report['status'] = 'pass'
     except dynjit.Failure as exc:
         if report is None:
@@ -732,6 +897,7 @@ def main(argv=None):
         report['status'] = 'fail'
         report['error'] = f'{type(exc).__name__}: {exc}'
         report['failure'] = {'exception': type(exc).__name__, 'message': str(exc)}
+    report.setdefault('randomized', {'seed': random_seed, 'cases': 0, 'failures': 0})
     dynjit.write_json(args.out, report)
     print(f"{report['status'].upper()} incdec cases={report.get('reference', {}).get('cases', 0)}"
           f"+{report.get('dynjit', {}).get('cases', 0)} hits={report.get('hits', 0)}"

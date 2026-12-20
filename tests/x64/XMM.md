@@ -8,7 +8,12 @@ The AMD64 kernel/worker pair transports MXCSR and a legacy FXSAVE image. The
 `XFP2` pair implements original MMX and `#MF`/`#AC`/`#SS`; `XFP3` (`0x58465033`)
 adds synchronous SIMD `#XM` (vector 19) and pairs with the checked same-ISA host
 arithmetic leaf helper (`native/x64/host-math.md`); see [baseline feature gates](BASELINE.md).
-AVX/XSAVE is not advertised, and no guest bytes ever execute on the host CPU.
+AVX/XSAVE is not advertised by this XFP3 pair (with the paired XFP4 kernel ABI and an AVX2-capable
+host, CPUID may advertise x86-64-v3 instead), and raw guest bytes are never executed on the host
+CPU: only translator-emitted host code (offline AOT DLL or online DynJIT) is published
+write-then-execute there, while the checked C# interpreter stays the semantic reference and the
+fallback whenever that environment does not qualify. See
+[ADR-0015](../../docs/adr/0015-native-execution-layers.md).
 
 `python tools/chrix-x64-steps.py run` compares native Linux register and memory
 results; `python tests/x64/check-step-evidence.py EVIDENCE` exercises the offline

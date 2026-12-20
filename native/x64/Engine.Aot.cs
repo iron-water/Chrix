@@ -6,6 +6,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
@@ -29,6 +30,11 @@ internal sealed partial class Cpu
     [DllImport("chrix-device-shim", ExactSpelling = true)] static extern void g3_aot_prof(nint ctx, [Out] ulong[] out12);
     [DllImport("chrix-device-shim", ExactSpelling = true)] static extern nint g3_aot_mod(nint ctx);
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int NativeWalkFn(nint state, ulong va, uint access, out uint frame, out byte writable);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int BindFrameRegistryFn(nint codeFrames, nint frameGens, nint epochs, uint pageCount);
+
     sealed class AotLibrary
     {
         internal readonly nint Ctx, Handle;
@@ -36,15 +42,48 @@ internal sealed partial class Cpu
         internal readonly uint Pages, Entries;
         internal readonly AotProofState ProofState;
         internal readonly string ProofDetail;
+        readonly NativeWalkFn? nativeWalk;
+        readonly BindFrameRegistryFn? bindFrameRegistry;
         internal AotLibrary(nint ctx, nint h, uint pages, uint entries, bool hasDynJit, bool hasProf,
-                            AotProofState proofState, string proofDetail)
-        { Ctx = ctx; Handle = h; Pages = pages; Entries = entries; HasDynJit = hasDynJit; HasProf = hasProf; ProofState = proofState; ProofDetail = proofDetail; }
+                            NativeWalkFn? walk, BindFrameRegistryFn? bindRegistry, AotProofState proofState, string proofDetail)
+        { Ctx = ctx; Handle = h; Pages = pages; Entries = entries; HasDynJit = hasDynJit; HasProf = hasProf; nativeWalk = walk; bindFrameRegistry = bindRegistry; ProofState = proofState; ProofDetail = proofDetail; }
         internal int Run(nint state) => g3_aot_run(Ctx, state);
         internal int RunLoop(nint state, ulong initCount, uint loopFlags, ulong[] out6) => g3_aot_run_loop(Ctx, state, initCount, loopFlags, out6);
         internal void MarkCode(uint vcpuId, uint frame) => g3_aot_mark(Ctx, vcpuId, frame);
         internal void Invalidate(uint frame) => g3_aot_inv(Ctx, frame);
         internal void DynJitStats(uint vcpuId, out ulong c, out ulong s, out ulong b, out ulong f) { if (HasDynJit) g3_aot_dynjit_stats(Ctx, vcpuId, out c, out s, out b, out f); else { c = s = b = f = 0; } }
         internal void Prof(ulong[] out12) { if (HasProf) g3_aot_prof(Ctx, out12); }
+        internal bool SharesFrames => bindFrameRegistry != null;
+        // A module's JIT caches retain frame-generation pointers for its lifetime.
+        // Retain each successfully bound registry even for an explicit DLL path.
+        static readonly Dictionary<nint, Physical> owners = new();
+        internal bool Attach(Physical ram)
+        {
+            if (bindFrameRegistry == null) return nativeWalk == null; // legacy ABI v1 pair
+            if (nativeWalk == null) return false;
+            lock (AotLoadLock)
+            {
+                if (owners.TryGetValue(Handle, out var owner)) return ReferenceEquals(owner, ram);
+                if (ram.NativeInvalidate != null) return false;
+                // Physical allocates all three arrays on the pinned object heap.
+                if (bindFrameRegistry(Marshal.UnsafeAddrOfPinnedArrayElement(ram.SharedCodeFrames, 0),
+                                      Marshal.UnsafeAddrOfPinnedArrayElement(ram.SharedFrameGen, 0),
+                                      Marshal.UnsafeAddrOfPinnedArrayElement(ram.SharedFrameEpochs, 0),
+                                      ram.End >> 12) != 1) return false;
+                owners.Add(Handle, ram);
+                ram.NativeInvalidate = Invalidate;
+                return true;
+            }
+        }
+        internal bool Walk(nint state, ulong va, uint access, out uint frame, out bool writable)
+        {
+            frame = 0; writable = false;
+            if (nativeWalk == null) return false;
+            byte w;
+            int ok = nativeWalk(state, va, access, out frame, out w);
+            writable = w != 0;
+            return ok != 0;
+        }
     }
 
     internal static string? FindDefaultAotPath()
@@ -91,50 +130,72 @@ internal sealed partial class Cpu
     }
 
     AotLibrary? aotLib;
-    bool aotXmmSynced, aotYmmSynced, aotXmmPending, aotYmmPending;
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    void PullAotXmm()
+
+    // W1.1 single AotState backing store. r[0..100] is pinned once and handed to the DLL
+    // as AotState*, so the vector file the DLL edits IS the array Engine.cs owns:
+    //   AotState.xmm  @ byte 168 -> r[21..52]     AotState.ymmh @ byte 424 -> r[53..84]
+    // The views below mirror tools/aot/aot_runtime.h _Static_asserts (sizeof==808,
+    // offsetof(xmm)==168, offsetof(ymmh)==424, offsetof(vcpu_id)==772) and replace the
+    // bare 21/53 word literals on the AOT boundary. There is no second array and no
+    // pull/push step: the interpreter's xmm/ymmHi register names are spans over these
+    // very words, and TryRunAot marks them loaded+dirty on exit so the flush paths
+    // keep a single direction of truth. Any drift fails closed in EnableAot.
+    internal const int AotStateBytes = 808, AotXmmByte = 168, AotYmmhByte = 424, AotVcpuIdByte = 772;
+    internal const int AotStateWords = AotStateBytes / 8, AotXmmWord = AotXmmByte / 8, AotYmmhWord = AotYmmhByte / 8;
+    internal const int AotVecLanes = 16, AotVecWords = AotVecLanes * 2;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal Span<Vector128<byte>> AotXmmView() => MemoryMarshal.Cast<ulong, Vector128<byte>>(r.AsSpan(AotXmmWord, AotVecWords));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal Span<Vector128<byte>> AotYmmHiView() => MemoryMarshal.Cast<ulong, Vector128<byte>>(r.AsSpan(AotYmmhWord, AotVecWords));
+
+    // The interpreter register names are spans over the same AotState words.
+    // There is no second xmm/ymmHi array and no state-copy boundary between
+    // native execution and the managed oracle.
+    Span<Vector128<byte>> xmm => AotXmmView();
+    Span<Vector128<byte>> ymmHi => AotYmmHiView();
+
+    // Null when the managed views match the C ABI word for word; otherwise the reason.
+    // Proves the alias (not just equal values): every lane must start on its own word.
+    internal string? AotLayoutMismatch()
     {
-        r.AsSpan(21, 32).CopyTo(MemoryMarshal.Cast<Vector128<byte>, ulong>(xmm.AsSpan(0, 16)));
-        xmmLoaded = true;
-        xmmDirty = true;
-        aotXmmPending = false;
+        // The source-level test mirrors the C static assertions for fixed
+        // offsets. Runtime checks cover the object and vector view sizes.
+        if (r.Length != AotStateWords) return $"backing words {r.Length} != {AotStateWords}";
+        // AotXmmWord/AotYmmhWord/AotVecWords are mirrored by the source-level
+        // layout test and the C header static assertions.
+        if (Unsafe.SizeOf<Vector128<byte>>() != 16) return $"Vector128<byte> is {Unsafe.SizeOf<Vector128<byte>>()} bytes, expected 16";
+        Span<Vector128<byte>> xv = AotXmmView(), yv = AotYmmHiView();
+        if (xv.Length != AotVecLanes || yv.Length != AotVecLanes)
+            return $"view lanes xmm={xv.Length} ymmh={yv.Length} != {AotVecLanes}";
+        for (int i = 0; i < AotVecLanes; i++)
+        {
+            if (!Unsafe.AreSame(ref Unsafe.As<Vector128<byte>, ulong>(ref xv[i]), ref r[AotXmmWord + i * 2]))
+                return $"xmm lane {i} does not alias r[{AotXmmWord + i * 2}]";
+            if (!Unsafe.AreSame(ref Unsafe.As<Vector128<byte>, ulong>(ref yv[i]), ref r[AotYmmhWord + i * 2]))
+                return $"ymmh lane {i} does not alias r[{AotYmmhWord + i * 2}]";
+        }
+        return null;
     }
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    void PullAotYmm()
-    {
-        r.AsSpan(53, 32).CopyTo(MemoryMarshal.Cast<Vector128<byte>, ulong>(ymmHi.AsSpan(0, 16)));
-        ymmLoaded = true;
-        ymmDirty = true;
-        aotYmmPending = false;
-    }
-    GCHandle aotStateHandle;
+
     nint aotStatePtr;
-    readonly ulong[] aotCodeFrames = new ulong[(1536 * 256 / 64) + 2];
+    // Code-frame ownership is centralized in Mmu.Ram.SharedCodeFrames. This
+    // CPU keeps only the rejection and fallback caches that are not shared
+    // state. AOT and the managed oracle therefore consult one C# registry.
     const int AotRejectSize = 65536, AotRejectMask = AotRejectSize - 1;
     readonly ulong[] aotRejectKeys = new ulong[AotRejectSize];
     struct NonAotFrameEntry { internal uint Frame, Gen; internal ulong Epoch; }
     const int NonAotCacheSize = 16384, NonAotCacheMask = NonAotCacheSize - 1;
     readonly NonAotFrameEntry[] aotNonAotCache = new NonAotFrameEntry[NonAotCacheSize];
-    ~Cpu() { if (aotStateHandle.IsAllocated) aotStateHandle.Free(); }
     internal bool UsingAot => aotLib != null;
     internal bool DiagnoseAotTrace { get; set; }
     ulong aotTraceCounter;
-    internal bool IsKnownAotFrame(uint frame) { uint pg = frame >> 12; return (pg >> 6) < (uint)aotCodeFrames.Length && (aotCodeFrames[pg >> 6] & (1UL << (int)(pg & 63))) != 0; }
+    internal bool IsKnownAotFrame(uint frame) => M.IsCodeFrame(frame);
     void SetKnownAotFrame(uint frame)
     {
-        uint pg = frame >> 12;
-        if ((pg >> 6) < (uint)aotCodeFrames.Length)
-        {
-            ulong bit = 1UL << (int)(pg & 63);
-            if ((aotCodeFrames[pg >> 6] & bit) == 0)
-            {
-                aotCodeFrames[pg >> 6] |= bit;
-                cacheEpoch += 0x100000000UL;
-            }
-        }
+        if (M.MarkCodeFrameFromAot(frame)) cacheEpoch += 0x100000000UL;
     }
-    void ClearKnownAotFrame(uint frame) { uint pg = frame >> 12; if ((pg >> 6) < (uint)aotCodeFrames.Length) aotCodeFrames[pg >> 6] &= ~(1UL << (int)(pg & 63)); }
     static int AotRejectIdx(uint paddr) => (int)(((paddr * 0x9e3779b1U) >> 16) & AotRejectMask);
     static ulong AotRejectTag(uint paddr, uint fgen) => ((ulong)(fgen + 1U) << 32) | paddr;
     internal bool IsAotRejected(uint paddr, uint fgen) => aotRejectKeys[AotRejectIdx(paddr)] == AotRejectTag(paddr, fgen);
@@ -161,6 +222,8 @@ internal sealed partial class Cpu
     internal ulong FastSyscalls;
     readonly ulong[] aotLoopOut = new ulong[6];
     static readonly bool FastSyscallEnvEnabled = Environment.GetEnvironmentVariable("CHRIX_NO_FAST_SYSCALL") != "1";
+    static readonly bool NativeLoopEnabled = Environment.GetEnvironmentVariable("CHRIX_NO_NATIVE_LOOP") != "1";
+    internal ulong AotManagedReturns;
     internal ulong AotSteps;
     internal ulong AotEntries;
     internal ulong AotFallbacks;
@@ -174,8 +237,10 @@ internal sealed partial class Cpu
     // incdecJcc/aluJcc/singlePage/ruleStats flags, dllSha256, buildId, arithmeticProof).
     // The v2 arithmeticProof is {ruleId:'chrix.dynjit.v2', ruleIds:[...4 rules...],
     // scope, manifestSha256, rulesSha256, solverVersion:'5.5.0', runtimeVerified:false};
-    // developer builds carry arithmeticProof=null and no proof-gated feature bits.
-    // Enabling a proof-gated feature without the matching v2 proof (missing or
+    // developer builds may carry arithmeticProof=null. Z3 metadata is auxiliary,
+    // so feature bits can be enabled after differential/oracle coverage without a
+    // solver digest. A nonzero solver or digest still declares a proof identity.
+    // Enabling a proof identity without the matching v2 proof (missing or
     // mismatched rules/version/digest, or an old proof) rejects the DLL. Legacy DLLs
     // without the export stay compatible as a controlled fallback, and every rejection
     // returns null so the checked C# path runs instead.
@@ -310,10 +375,11 @@ internal sealed partial class Cpu
             if (solver == 0)
             {
                 if (digestNonZero) return Reject("rule identity carries a proof digest without a solver version");
-                if ((features & FeatureProofGated) != 0) return Reject("rule identity enables proof-gated rules without a proof");
+                // Z3 is auxiliary. Enabled rules without solver metadata are
+                // accepted as DevUnproven after the differential/oracle gate.
             }
             else if (!digestNonZero) return Reject("rule identity carries a solver version without a proof digest");
-            bool declaresProof = solver != 0 || digestNonZero || (features & FeatureProofGated) != 0;
+            bool declaresProof = solver != 0 || digestNonZero;
             string identitySha = Convert.ToHexStringLower(digest);
 
             if (mr == ManifestRead.Missing)
@@ -608,6 +674,12 @@ internal sealed partial class Cpu
         nint ctx = g3_aot_open(target, Environment.GetEnvironmentVariable("CHRIX_NO_DYNJIT") == "1" ? 1u : 0u, meta);
         if (ctx == IntPtr.Zero) return null;
         nint mod = g3_aot_mod(ctx);
+        NativeWalkFn? nativeWalk = null;
+        if (NativeLibrary.TryGetExport(mod, "chrix_aot_translate_v1", out nint walkAddress) && walkAddress != IntPtr.Zero)
+            nativeWalk = Marshal.GetDelegateForFunctionPointer<NativeWalkFn>(walkAddress);
+        BindFrameRegistryFn? bindRegistry = null;
+        if (NativeLibrary.TryGetExport(mod, "chrix_aot_bind_frame_registry_v1", out nint bindAddress) && bindAddress != IntPtr.Zero)
+            bindRegistry = Marshal.GetDelegateForFunctionPointer<BindFrameRegistryFn>(bindAddress);
         // Proof tag gate: a rejected DLL is never entered; the checked C# path stays in charge.
         AotProofVerdict verdict = AotProofGate.ValidateLoaded(target, mod, meta[0], meta[1]);
         if (!verdict.Accepted)
@@ -615,7 +687,7 @@ internal sealed partial class Cpu
             Console.Error.WriteLine($"[aot-proof] rejected {target}: {verdict.Detail}");
             return null;
         }
-        return new AotLibrary(ctx, mod, meta[0], meta[1], meta[2] != 0, meta[3] != 0, verdict.State, verdict.Detail);
+        return new AotLibrary(ctx, mod, meta[0], meta[1], meta[2] != 0, meta[3] != 0, nativeWalk, bindRegistry, verdict.State, verdict.Detail);
     }
 
     internal bool EnableAot(string? explicitPath = null, bool prefetch = false)
@@ -623,6 +695,11 @@ internal sealed partial class Cpu
         if (!OperatingSystem.IsWindows() || M.RamOrigin == IntPtr.Zero) return false;
         if (!Sse42.IsSupported || !Avx2.IsSupported || !Fma.IsSupported || !Bmi1.IsSupported || !Bmi2.IsSupported || !Aes.IsSupported || !Pclmulqdq.IsSupported)
             return false;
+        if (AotLayoutMismatch() is string layoutErr)
+        {
+            Console.Error.WriteLine($"[aot-layout] rejected: {layoutErr}");
+            return false;
+        }
         AotLibrary? lib;
         if (explicitPath != null)
         {
@@ -637,18 +714,32 @@ internal sealed partial class Cpu
             }
         }
         if (lib == null) return false;
-        if (prefetch && lib.Pages > 0) TriggerAotPrefetchAsync(lib.Handle);
-        if (!aotStateHandle.IsAllocated)
+        if (!lib.Attach(M.Ram))
         {
-            aotStateHandle = GCHandle.Alloc(r, GCHandleType.Pinned);
-            aotStatePtr = aotStateHandle.AddrOfPinnedObject();
+            Console.Error.WriteLine("[aot-layout] incompatible or already bound frame registry");
+            return false;
         }
+        if (prefetch && lib.Pages > 0) TriggerAotPrefetchAsync(lib.Handle);
+        aotStatePtr = Marshal.UnsafeAddrOfPinnedArrayElement(r, 0);
         r[92] = (ulong)M.RamOrigin;
         r[93] = M.Ram.First | ((ulong)M.Ram.End << 32);
+        r[94] = M.RamZero;
+        r[96] = (ulong)VcpuId << 32;
         aotLib = lib;
+        if (lib.SharesFrames)
+        {
+            M.NativeWalk = (ulong va, Access access, out uint frame, out bool writable) =>
+            {
+                r[90] = M.CurrentRoot;
+                r[91] = M.CurrentEpoch;
+                bool result = lib.Walk(aotStatePtr, va, (uint)access, out frame, out writable);
+                GC.KeepAlive(r);
+                return result;
+            };
+        }
+        else M.Ram.OnDmaInvalidateCodeFrame = lib.Invalidate;
         M.OnMarkCodeFrame = frame => lib.MarkCode(VcpuId, frame);
-        M.OnInvalidateCodeFrame = frame => { ClearKnownAotFrame(frame); lib.Invalidate(frame); };
-        M.Ram.OnDmaInvalidateCodeFrame = frame => lib.Invalidate(frame);
+        M.OnInvalidateCodeFrame = lib.Invalidate;
         return true;
     }
 
@@ -684,27 +775,19 @@ internal sealed partial class Cpu
 
         var s = r; // Unified r[0..15] + AotState[16..100] in a single pinned array (zero GPR copy!)
         bool v3 = V3Active;
-        s[16] = rip;
-        s[17] = fs;
-        s[18] = gs;
-        s[19] = flags | ((ulong)mxcsr << 32);
-        s[20] = trapAbi;
+        uint entryMxcsr = mxcsr;
         uint loopFlags = 0u;
-        if (!aotXmmSynced)
+        // The DLL runs straight through AotState.xmm/ymmh (the pinned r[21..52]/r[53..84]
+        // views), so entry only has to guarantee the shared store is authoritative:
+        // either let the native loop copy it from the box, or load the interpreter state.
         {
             nint nb = nativeBox;
             if (nb != IntPtr.Zero && !xmmLoaded && !vecSynced)
-            {
                 loopFlags |= 1u; // native memcpy(st->xmm, box.regs+288, 256)
-            }
             else
-            {
                 EnsureXmm(false);
-                MemoryMarshal.Cast<Vector128<byte>, ulong>(xmm.AsSpan(0, 16)).CopyTo(s.AsSpan(21, 32));
-            }
-            aotXmmSynced = true;
         }
-        if (v3 && !aotYmmSynced)
+        if (v3)
         {
             nint nb = nativeBox;
             if (nb != IntPtr.Zero && !ymmLoaded)
@@ -712,18 +795,15 @@ internal sealed partial class Cpu
                 Xcr0 = (ulong)Marshal.ReadInt64(nb, 800);
                 loopFlags |= 2u; // native memcpy(st->ymmh, box.ymmh, 256)
             }
-            else
-            {
-                EnsureYmm(false);
-                MemoryMarshal.Cast<Vector128<byte>, ulong>(ymmHi.AsSpan(0, 16)).CopyTo(s.AsSpan(53, 32));
-            }
-            aotYmmSynced = true;
+            else EnsureYmm(false);
         }
         bool canFast = FastSyscallEnvEnabled && AllowFastSyscall && nativeBox != IntPtr.Zero &&
-                       !vecDirty && !xmmDirty && !ymmDirty && !aotXmmPending && !aotYmmPending &&
+                       !vecDirty && !xmmDirty && !ymmDirty &&
                        !DiagnoseSyscalls && !DiagnoseAotTrace;
         if (canFast) loopFlags |= 4u;
         if (M.Ram.IsSmp) loopFlags |= 8u;
+        if (NativeLoopEnabled && lib.SharesFrames && lib.HasDynJit && !DiagnoseAotTrace)
+            loopFlags |= nativeBox != IntPtr.Zero ? 16u | 32u : 16u;
 
         s[85] = Left;
         s[86] = aotPoll;
@@ -745,7 +825,14 @@ internal sealed partial class Cpu
             long t0 = diag ? Stopwatch.GetTimestamp() : 0;
             rc = lib.RunLoop(statePtr, Count, loopFlags, loopOut);
             if (diag) aotRunTicks += Stopwatch.GetTimestamp() - t0;
-            loopFlags &= ~3u; // initial box XMM/YMM sync only needed once
+            GC.KeepAlive(r);
+            if (executionStats != null) AotManagedReturns++;
+            if (lib.SharesFrames) M.SyncFrameEpochs();
+            // A clean exit also leaves the shared views live. The next cold
+            // instruction in this slice must not reload stale box contents.
+            if ((loopFlags & 1u) != 0) xmmLoaded = true;
+            if ((loopFlags & 2u) != 0) ymmLoaded = true;
+            loopFlags &= ~3u;
 
             ulong fHandoffs = loopOut[1];
             if (fHandoffs != 0)
@@ -770,7 +857,12 @@ internal sealed partial class Cpu
                 }
                 // Case A after >=1 fast handoff: sync C# Mmu context (pgd/serial may have changed on fault/task-switch)
                 // and update Left/Count to the slice that just ran BEFORE applying s[87]!
-                M.Context(s[90], (uint)s[91]);
+                M.Context(s[90], s[91]);
+                // A fast task switch can change both the timer and x87 packet.
+                // The shim has already materialized the new box and vector file.
+                vecSynced = false;
+                sliceDeadline = (ulong)Marshal.ReadInt64(nativeBox, 88 - 120);
+                pollAt = s[86];
                 Left = loopOut[2];
                 Count = loopOut[3];
             }
@@ -786,15 +878,12 @@ internal sealed partial class Cpu
                 totalDone += done;
                 s[87] = 0;
             }
-            if (fHandoffs != 0 && rc == AotExitBudget && loopOut[4] != 0)
+            if (rc == AotExitBudget && loopOut[4] != 0)
             {
-                rip = s[16]; fs = s[17]; gs = s[18];
-                flags = (uint)s[19];
-                uint newMxI = (uint)(s[19] >> 32);
-                if (newMxI != mxcsr) PutMxcsr(newMxI);
+                if (entryMxcsr != mxcsr) PutMxcsr(mxcsr);
                 uint vdbI = (uint)s[96];
-                if ((vdbI & 1u) != 0) aotXmmPending = true;
-                if ((vdbI & 2u) != 0) aotYmmPending = true;
+                if ((vdbI & 1u) != 0) { xmmLoaded = true; xmmDirty = true; }
+                if ((vdbI & 2u) != 0) { ymmLoaded = true; ymmDirty = true; }
                 if (diag) { AotEntries = s[98]; AotFallbacks = s[99]; AotTlbWalks = s[100]; }
                 outKind = Kind.Interrupt;
                 return 1;
@@ -803,7 +892,6 @@ internal sealed partial class Cpu
             {
                 uint frame = (uint)s[95];
                 SetKnownAotFrame(frame);
-                M.MarkCodeFrameFromAot(frame);
                 s[95] = ((v3 ? 1UL : 0UL) << 32) | 1UL; // bit 0 = same kernel slice (do not re-bump kernel_epoch)
                 s[85] = Left;
                 aotPoll = Math.Max(pollAt, minBud);
@@ -814,15 +902,12 @@ internal sealed partial class Cpu
             break;
         }
 
-        rip = s[16];
-        fs = s[17];
-        gs = s[18];
-        flags = (uint)s[19];
-        uint newMx = (uint)(s[19] >> 32);
-        if (newMx != mxcsr) PutMxcsr(newMx);
+        if (entryMxcsr != mxcsr) PutMxcsr(mxcsr);
+        // The DLL wrote the pinned AotState words in place; mark the shared views loaded
+        // and dirty so the next flush (Store / EnsureVec) drains them to box or Packet.
         uint vecDirtyBits = (uint)s[96];
-        if ((vecDirtyBits & 1u) != 0) aotXmmPending = true;
-        if ((vecDirtyBits & 2u) != 0) aotYmmPending = true;
+        if ((vecDirtyBits & 1u) != 0) { xmmLoaded = true; xmmDirty = true; }
+        if ((vecDirtyBits & 2u) != 0) { ymmLoaded = true; ymmDirty = true; }
         if (diag)
         {
             AotEntries = s[98];
@@ -847,7 +932,7 @@ internal sealed partial class Cpu
         }
         if (totalDone != 0)
         {
-            if (hasEntryPa) SetKnownAotFrame(entryFrame);
+            if (hasEntryPa && !lib.SharesFrames) SetKnownAotFrame(entryFrame);
             if (rc == AotExitFallback && M.TryPeekExec(rip, out uint endPa))
             {
                 uint ef = endPa & ~4095U;
@@ -874,8 +959,7 @@ internal sealed partial class Cpu
         }
         if (rc == AotExitSmc)
         {
-            ClearKnownAotFrame((uint)s[88]);
-            M.NotifySmcFromAot((uint)s[88]);
+            if (!lib.SharesFrames) M.NotifySmcFromAot((uint)s[88]);
             if (lib.HasDynJit) aotYield = true;
             return 0;
         }

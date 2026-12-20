@@ -19,6 +19,9 @@ Every benchmark:
       * AOT/DynJIT coverage (compiled/retired, aotSteps/steps)
       * AOT_EXIT_FALLBACK counts (aotPosFb + aotZeroFb, aotFb, aotSkipRej, topAotFb)
       * DynJIT compiles, code cache KB, flushes, oneMs, aotWalks, aotMs
+      * W0 execution envelope: execution-layer instruction counts, exit reason
+        counts (SMC/MARKCODE/FALLBACK/FAULT/SYSCALL/BUDGET), aot_sync_context
+        count and per-page SMC counts (validated against real-evidence rules)
   - Retains ALL failed samples verbatim in the JSON report and exits non-zero on any failure.
 """
 import argparse
@@ -37,6 +40,7 @@ from pathlib import Path
 
 from host_info import collect_environment
 from pair_stats import paired_summary
+from telemetry import parse_chrix_telemetry, validate_telemetry as validate_execution_telemetry
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
@@ -50,6 +54,10 @@ DEFAULT_WORK = ROOT / ".work" / "p41-matrix"
 DEFAULT_DISTRO = "Ubuntu-26.04"
 EXPECTED_P32_AOT_SHA = "87112711ebfb651b6ad9762d76dfca564b27e0cf3a5f4649b50845e3a1b4dd91"
 STATES = ("cold", "warm", "persistent", "io-steady")
+G5_TARGET_RATIO = 2.0
+# G5 is a ladder, not a single npm <= 2.0 switch: tier1 <= 29x (TCG parity),
+# tier2 <= 10x, tier3 <= 5x, target <= 2.0x.  Reports never claim G5 verified.
+G5_LADDER = {"tier1": 29.0, "tier2": 10.0, "tier3": 5.0, "target": G5_TARGET_RATIO}
 
 
 def sha256_file(path: Path) -> str:
@@ -409,64 +417,6 @@ def parse_pm_result(text: str, expected_bench: str) -> dict | None:
     return None
 
 
-def parse_chrix_telemetry(log_text: str) -> dict:
-    tel = {}
-    m_dev = re.search(r"\[devices\]\s+(\{.*\})", log_text)
-    if m_dev:
-        try:
-            d = json.loads(m_dev.group(1))
-            ret = int(d.get("retired", 0))
-            comp = int(d.get("compiled", 0))
-            aot = int(d.get("aotSteps", 0))
-            tel["devices"] = {
-                "rc": d.get("rc"),
-                "cpus": d.get("cpus"),
-                "retired": ret,
-                "compiled": comp,
-                "aotSteps": aot,
-                "aotCoveragePct": round((aot * 100.0 / ret), 4) if ret > 0 else 0.0,
-                "compiledCoveragePct": round((comp * 100.0 / ret), 4) if ret > 0 else 0.0,
-                "mathSteps": int(d.get("mathSteps", 0)),
-                "handoffs": int(d.get("handoffs", 0)),
-                "mmio": int(d.get("mmio", 0)),
-            }
-        except Exception:
-            pass
-    m_ws = re.search(r"\[worker-stats\]\s+(.*)", log_text)
-    if m_ws:
-        ws = {}
-        for k, v in re.findall(r"([a-zA-Z0-9_]+)=([0-9.]+)", m_ws.group(1)):
-            ws[k] = float(v) if "." in v else int(v)
-        tel["workerStats"] = ws
-    m_x64 = re.search(r"\[x64-stats\]\s+(.*)", log_text)
-    if m_x64:
-        line = m_x64.group(1)
-        xs = {}
-        for k in (
-            "steps", "block", "il", "aot", "aotEntries", "aotFb", "aotWalks",
-            "aotMs", "aotCalls", "aotSkipNA", "aotSkipRej", "aotPosFb", "aotZeroFb",
-            "aotYields", "dynJit", "dynComp", "dynSteps", "dynKB", "dynFlush",
-            "math", "liveIl", "decodes", "oneMs", "hostMathMs", "sliceSetupMs",
-            "walks", "writesToCode", "slices",
-        ):
-            m = re.search(rf"\b{k}=([0-9.]+)", line)
-            if m:
-                v = m.group(1)
-                xs[k] = float(v) if "." in v else int(v)
-        xs["totalFallbackExits"] = int(xs.get("aotPosFb", 0)) + int(xs.get("aotZeroFb", 0))
-        m_top = re.search(r"topAotFb=\[([^\]]*)\]", line)
-        if m_top:
-            xs["topAotFb"] = m_top.group(1)
-        m_top1 = re.search(r"topOne=\[([^\]]*)\]", line)
-        if m_top1:
-            xs["topOne"] = m_top1.group(1)
-        tel["x64Stats"] = xs
-    m_brk = re.search(r"\[broker\]\s+(.*)", log_text)
-    if m_brk:
-        tel["brokerLine"] = m_brk.group(1).strip()
-    return tel
-
-
 def summarize_samples(samples: list[dict]) -> dict:
     ok = [s for s in samples if s.get("ok")]
     failed = [s for s in samples if not s.get("ok")]
@@ -679,6 +629,19 @@ def run_chrix_single_boot(
         elif KEEP_LOG:
             res["logTail"] = [l for l in combined.splitlines() if l.startswith(("[devices]", "[broker]"))]
         return res
+
+
+def telemetry_problem(telemetry) -> str | None:
+    """Return a failure detail for a telemetry boot sample, or None when valid."""
+    if not isinstance(telemetry, dict) or telemetry.get('ok') is not True:
+        return 'telemetry boot failed or x64 stats missing'
+    tel = telemetry.get('telemetry')
+    if not isinstance(tel, dict) or not isinstance(tel.get('x64Stats'), dict):
+        return 'telemetry boot failed or x64 stats missing'
+    errors = validate_execution_telemetry(tel)
+    if errors:
+        return 'telemetry execution evidence invalid: ' + ','.join(errors[:4])
+    return None
 
 
 def jitcache_dir_info(jdir: Path) -> dict:
@@ -1270,8 +1233,9 @@ def measure(entry, spec, args, artifacts, manifest, work, share, checkpoint):
         if state['status'] != 'complete':
             continue
         telemetry = entry['telemetry' + mode.title()] = sample(lambda: boot(mode, True), digest)
-        if not telemetry['ok'] or not telemetry.get('telemetry', {}).get('x64Stats'):
-            state.update(status='failed', error='telemetry boot failed or x64 stats missing')
+        problem = telemetry_problem(telemetry)
+        if problem:
+            state.update(status='failed', error=problem)
     for state_name, template in (('persistent', getattr(args, 'persistent_cmd', '')),
                                   ('io-steady', getattr(args, 'io_steady_cmd', ''))):
         measure_live_state(entry, entry['states'][state_name], spec, args, artifacts, manifest,
@@ -1398,7 +1362,9 @@ def main(argv=None) -> int:
         'profile': args.profile, 'rounds': args.rounds, 'referenceOnly': args.reference_only,
         'runtime': str(args.runtime), 'assetsManifest': str(args.assets), 'wslDistro': args.distro,
         'environment': {}, 'workloads': {'cpu': [], 'io': [], 'npm': [], 'agent': []},
-        'benchmarks': [], 'allPassed': False, 'g5': {'status': 'unverified', 'targetRatio': 2.0},
+        'benchmarks': [], 'allPassed': False,
+        'g5': {'status': 'unverified', 'targetRatio': G5_TARGET_RATIO,
+               'ladder': dict(G5_LADDER)},
     }
 
     def checkpoint():

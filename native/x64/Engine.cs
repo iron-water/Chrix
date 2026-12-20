@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Bring-up interpreter, UP only. Never execute guest bytes on the host CPU. Unknown encodings
-// trap at the original RIP. Each fetch checks EXEC, each operand checks its own permission.
+// Checked x86-64 execution core. The default path is the offline AOT DLL and the online DynJIT
+// in Engine.Aot.cs; One() here is the semantic reference and the fallback used whenever that
+// environment does not qualify (no translator DLL, host below x86-64-v3, translator disabled or
+// incompatible DLL identity). Raw guest bytes are never executed on the host CPU: only
+// translator-emitted host code, published write-then-execute, runs there. One vCPU per Cpu
+// instance; the native kernel may run 1..8 of them (docs/adr/0016-smp-is-not-up-only.md).
+// Unknown encodings trap at the original RIP. Each fetch checks EXEC, each operand checks its
+// own permission.
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Numerics;
@@ -13,8 +19,18 @@ namespace Chrix.X64;
 internal sealed partial class Cpu(Physical ram)
 {
     internal readonly Mmu M=new(ram);internal readonly byte[] Packet=new byte[800];
-    readonly ulong[] r=new ulong[101]; // [0..15]=GPRs, [0..100]=808B AotState (zero copy on AOT boundary!)
-    ulong rip,cur,fs,gs,segment;uint flags,mxcsr,trapAbi;byte rex,segPrefix;int width;bool hasRex,addr32;
+    // Single pinned AotState backing store (808B = 101 words): [0..15]=GPRs,
+    // [16..100]=AotState. xmm@168 and ymmh@424 are MemoryMarshal views over this very
+    // array (Engine.Aot.cs AotXmmView/AotYmmHiView), so the DLL and C# share one store.
+    readonly ulong[] r=GC.AllocateArray<ulong>(AotStateWords,pinned:true);
+    ulong rip { get=>r[16]; set=>r[16]=value; }
+    ulong fs { get=>r[17]; set=>r[17]=value; }
+    ulong gs { get=>r[18]; set=>r[18]=value; }
+    // AotState.rflags and mxcsr occupy adjacent 32-bit lanes of word 19.
+    uint flags { get=>(uint)r[19]; set=>r[19]=(r[19]&0xffffffff00000000UL)|value; }
+    uint mxcsr { get=>(uint)(r[19]>>32); set=>r[19]=((ulong)value<<32)|(uint)r[19]; }
+    uint trapAbi { get=>(uint)r[20]; set=>r[20]=value; }
+    ulong cur,segment;byte rex,segPrefix;int width;bool hasRex,addr32;
     nint nativeBox;bool vecSynced,vecDirty;
     internal ulong Left,Count,Steps,Address,Instruction;internal uint Direction;internal nint IrqWordPtr{get;set;}internal bool DiagnoseSyscalls{get;set;}readonly HashSet<long> reportedSyscalls=[];
     // Debugging a trusted image only: translate the bytes *already consumed* by
@@ -28,10 +44,9 @@ internal sealed partial class Cpu(Physical ram)
     ulong Field(int i)=>BinaryPrimitives.ReadUInt64LittleEndian(Packet.AsSpan(i));
     void Put(int i,ulong n)=>BinaryPrimitives.WriteUInt64LittleEndian(Packet.AsSpan(i),n);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]void EnsureVec(bool dirty){
-        if(aotXmmPending)PullAotXmm();
         if(!vecSynced){LoadVec();}
         if(xmmLoaded&&xmmDirty){FlushXmmToPacket();vecDirty=true;}
-        if(dirty){vecDirty=true;xmmLoaded=false;aotXmmSynced=false;}
+        if(dirty){vecDirty=true;xmmLoaded=false;}
     }
     [MethodImpl(MethodImplOptions.NoInlining)]void LoadVec(){
         Marshal.Copy(IntPtr.Add(nativeBox,288),Packet,288,512);
@@ -41,7 +56,7 @@ internal sealed partial class Cpu(Physical ram)
     }
     void Load(){
         nint nb=nativeBox;
-        xmmLoaded=false;xmmDirty=false;ymmLoaded=false;ymmDirty=false;aotXmmSynced=false;aotYmmSynced=false;aotXmmPending=false;aotYmmPending=false;aotYield=false;
+        xmmLoaded=false;xmmDirty=false;ymmLoaded=false;ymmDirty=false;aotYield=false;
         if(nb!=IntPtr.Zero){
             r[0]=(ulong)Marshal.ReadInt64(nb,0);
             r[1]=(ulong)Marshal.ReadInt64(nb,80);r[2]=(ulong)Marshal.ReadInt64(nb,88);r[3]=(ulong)Marshal.ReadInt64(nb,96);
@@ -70,37 +85,20 @@ internal sealed partial class Cpu(Physical ram)
             Marshal.WriteInt64(nb,160,(long)r[11]);Marshal.WriteInt64(nb,168,(long)r[12]);Marshal.WriteInt64(nb,176,(long)r[13]);
             Marshal.WriteInt64(nb,184,(long)r[14]);Marshal.WriteInt64(nb,192,(long)r[15]);
             Marshal.WriteInt64(nb,256,(long)rip);Marshal.WriteInt32(nb,264,(int)flags);
-            if(aotXmmPending&&!xmmDirty&&!vecDirty){
-                for(int i=0;i<32;i++)Marshal.WriteInt64(nb,288+i*8,(long)r[21+i]);
-                aotXmmPending=false;
-            }else{
-                if(aotXmmPending)PullAotXmm();
-                if(vecDirty){
-                    Marshal.WriteInt32(nb,268,(int)mxcsr);
-                    if(vecSynced){
-                        if(xmmLoaded&&xmmDirty)FlushXmmToPacket();
-                        Marshal.Copy(Packet,288,IntPtr.Add(nb,288),512);
-                    }else if(xmmLoaded&&xmmDirty){
-                        FlushXmmToNative(nb);
-                    }
+            if(vecDirty){
+                Marshal.WriteInt32(nb,268,(int)mxcsr);
+                if(vecSynced){
+                    if(xmmLoaded&&xmmDirty)FlushXmmToPacket();
+                    Marshal.Copy(Packet,288,IntPtr.Add(nb,288),512);
                 }else if(xmmLoaded&&xmmDirty){
                     FlushXmmToNative(nb);
                 }
+            }else if(xmmLoaded&&xmmDirty){
+                FlushXmmToNative(nb);
             }
-            if(aotYmmPending&&!ymmDirty){
-                if(trapAbi==XsaveTrapAbi){
-                    Marshal.WriteInt64(nb,800,(long)Xcr0);
-                    for(int i=0;i<32;i++)Marshal.WriteInt64(nb,808+i*8,(long)r[53+i]);
-                }
-                aotYmmPending=false;
-            }else{
-                if(aotYmmPending)PullAotYmm();
-                if(ymmDirty)FlushYmmToNative(nb);
-            }
+            if(ymmDirty)FlushYmmToNative(nb);
             return;
         }
-        if(aotXmmPending)PullAotXmm();
-        if(aotYmmPending)PullAotYmm();
         if(xmmLoaded&&xmmDirty)FlushXmmToPacket();
         for(int i=0;i<16;i++)Put(i switch{0=>0,4=>248,_=>(9+i)*8},r[i]);Put(256,rip);BinaryPrimitives.WriteUInt32LittleEndian(Packet.AsSpan(264),flags);
         BinaryPrimitives.WriteUInt32LittleEndian(Packet.AsSpan(268),mxcsr);
@@ -1549,7 +1547,7 @@ internal sealed partial class Cpu(Physical ram)
     Kind RunCore(ulong budget,ulong count,bool irq,ulong deadline,bool bumpCodeSlice){long ts=diagnoseStats?Stopwatch.GetTimestamp():0;FastKernelRc=-1;Load();Left=budget;Count=count;ulong startSteps=Steps;sliceDeadline=deadline;Address=Instruction=0;Direction=0;M.BeginSlice(bumpCodeSlice);if(diagnoseStats)sliceSetupTicks+=Stopwatch.GetTimestamp()-ts;
         bool hasIrqPtr=M.Ram.IsSmp&&IrqWordPtr!=IntPtr.Zero;
         pollAt=(deadline==ulong.MaxValue&&!hasIrqPtr)?0:budget;try{
-        if(irq||(hasIrqPtr&&Marshal.ReadInt32(IrqWordPtr)!=0))return Kind.Interrupt;ulong pollStep=hasIrqPtr?(aotLib!=null?65536UL:4096UL):(aotLib!=null?524288UL:4096UL);bool aotFreshKernel=AotBumpKernelEpoch,aotForceRecheck=AotForceExecRecheck;AotBumpKernelEpoch=true;AotForceExecRecheck=false;while(Left!=0){if(Left<=pollAt){if((deadline!=ulong.MaxValue&&(ulong)Stopwatch.GetTimestamp()>=deadline)||(hasIrqPtr&&Marshal.ReadInt32(IrqWordPtr)!=0))return Kind.Interrupt;pollAt=Left>pollStep?Left-pollStep:0;}
+        if(irq||(hasIrqPtr&&Marshal.ReadInt32(IrqWordPtr)!=0))return Kind.Interrupt;ulong pollStep=hasIrqPtr?(aotLib!=null?65536UL:4096UL):(aotLib!=null?524288UL:4096UL);bool aotFreshKernel=AotBumpKernelEpoch,aotForceRecheck=AotForceExecRecheck;AotBumpKernelEpoch=true;AotForceExecRecheck=false;while(Left!=0){if(Left<=pollAt){if((sliceDeadline!=ulong.MaxValue&&(ulong)Stopwatch.GetTimestamp()>=sliceDeadline)||(hasIrqPtr&&Marshal.ReadInt32(IrqWordPtr)!=0))return Kind.Interrupt;pollAt=Left>pollStep?Left-pollStep:0;}
             if(EnableBlocks){
                 if(aotLib!=null){bool fromY=aotYield;aotYield=false;int ar=TryRunAot(fromY,aotFreshKernel,aotForceRecheck,out var aotKind);aotFreshKernel=false;aotForceRecheck=false;if(ar!=0)return aotKind;if(Left==0)return Kind.Budget;if(Left<=pollAt||aotYield)continue;if(nativeBox!=IntPtr.Zero&&aotLib.HasDynJit&&aotLib.Pages==0&&Left<=DynJitMinBudget&&Steps>startSteps)return Kind.Interrupt;}
                 if(aotLib==null||!aotLib.HasDynJit){RunBlocks();if(Left==0)return Kind.Budget;if((Left<=pollAt||aotYield)&&!M.Faulted)continue;}

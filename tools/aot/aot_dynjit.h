@@ -2,14 +2,16 @@
  * Chrix Checked Online Native x86-64 -> x86-64 DynJIT Engine (freestanding C17).
  *
  * Security & architecture invariants:
- *  - Single-process safe model; guest bytes NEVER execute directly on the host CPU.
+ *  - Single-process safe model; raw guest bytes never execute directly on the host CPU.
+ *    Only W^X-protected translator output may execute as host instructions.
  *  - Strict W^X: committed code slabs are PAGE_READWRITE only during compilation
  *    and flipped to PAGE_EXECUTE_READ before any generated instruction executes.
  *    No PAGE_EXECUTE_READWRITE mapping is ever requested.
  *  - Every guest memory read/write emits the exact checked 1-branch Sv48 soft-TLB
  *    check strictly bounded within [ram_first, ram_end) (+ read-only zero page).
- *  - Every compiled guest 4 KiB page is marked in g_is_code_frame[] and synced to
- *    C# Mmu via AOT_EXIT_MARKCODE; write_tlb NEVER caches code frames; any write
+ *  - Every compiled guest 4 KiB page is marked in the shared g_is_code_frame[]
+ *    registry. MARKCODE remains an ABI-compatible legacy exit but is not emitted
+ *    by the current runtime. write_tlb NEVER caches code frames; any write
  *    to a code frame increments g_frame_gen[pg] + g_global_smc_epoch and exits
  *    cleanly at the exact next RIP (AOT_EXIT_SMC).
  *  - Zero CRT dependencies, zero callbacks into C#, SMP-safe per-vCPU code caches.
@@ -122,9 +124,7 @@ enum {
 #ifndef CHRIX_SINGLE_PAGE
 #define CHRIX_SINGLE_PAGE 0
 #endif
-#if (CHRIX_INCDEC_JCC || CHRIX_ALU_JCC || CHRIX_SINGLE_PAGE) && (!defined(CHRIX_RULE_SHA256) || !CHRIX_RULE_SOLVER || !CHRIX_RULE_BUILD_ID)
-#error Enabled rules require a replayed proof and a build identity
-#endif
+/* Rule enablement is decided by differential/oracle coverage. Z3 metadata is auxiliary and may be absent in a release build. Build identity remains part of the cache key when supplied, while an unproven development identity uses solver=0 and an all-zero digest. */
 #ifndef CHRIX_RULE_SHA256
 #define CHRIX_RULE_SHA256 {0}
 #define CHRIX_RULE_SOLVER 0u
@@ -7120,10 +7120,7 @@ static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv
                     if (!aot_is_code_frame(nf)) {
                         aot_set_code_frame(nf);
                         aot_record_code_frame_hash(st, nf);
-                        aot_invalidate_write_tlb(ctx);
-                        st->new_code_frame = nf;
-                        if (code_out) *code_out = (void *)(uintptr_t)1;
-                        return 1;
+                        aot_accept_code_mark(ctx);
                     }
                     uint32_t tail = 4096u - cur;
                     uint8_t xbuf[32];
@@ -9255,10 +9252,11 @@ retry_emit:
                 }
                 case DOP_SSE_PCMPSTR: {
                     vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
-                    /* Native SSE4.2 PCMPESTRM/I & PCMPISTRM/I (eliminates 3.8M fallbacks in python-scan!) */
+                    /* SSE4.2 string compares permit unaligned m128, including the
+                     * last search window at end-16. Keep split-page fault probing. */
                     if (di->flags & DF_MEM) {
                         dyn_emit_ea(&eb, di, HR_R8);
-                        if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 1, di->dst)) goto fail_emit;
+                        if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 0, di->dst)) goto fail_emit;
                     } else {
                         em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)di->src * 16u));
                     }

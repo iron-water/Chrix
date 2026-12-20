@@ -5,8 +5,12 @@
 One corpus is executed three ways: the candidate DLL (--on, all three rules on),
 the baseline DLL (--off, all three rules off, ruleStats on in both) and a Python
 specification that mirrors the guest RAM, the soft page table walk and the
-one-page cache rule.  Both DLLs must match one unified schema-2 proof manifest
-(ruleId chrix.dynjit.v2) through their sidecar arithmeticProof.
+one-page cache rule.  With ``--proof`` both DLLs must match one unified schema-2
+proof manifest (ruleId chrix.dynjit.v2) through their sidecar arithmeticProof;
+without it they must instead be unproven (solver 0, all-zero digest) and both
+sidecars must carry a top-level ``rulesSha256`` equal to the real SHA-256 of
+``tools/aot/formal/rules.json``.  An unproven run adds ``unprovenRulesSha256``
+to the report and keeps every other field of the schema.
 
 Corpus categories, each a scalar MOV load or store (width 1/2/4/8) at a fixed
 code slot followed by a UD2 tripwire:
@@ -35,11 +39,14 @@ pass.  `--replay FILE` re-runs exactly that record.
 
 Run: python -B tests/aot/incdec/memory_diff.py --on ON.dll --off OFF.dll \
          --proof .work/formal/proof-result.json --out .work/formal/memory-diff.json
+     python -B tests/aot/incdec/memory_diff.py --on ON.dll --off OFF.dll \
+         --out .work/formal/memory-diff.json
 """
 import argparse
 import hashlib
 import json
 from pathlib import Path
+import random
 import struct
 import sys
 
@@ -135,6 +142,59 @@ def corpus():
     add('store64-noncode', 'store', 8, DATA_VA + 0x200)
     for kind in ('load', 'store'):
         add(f'{kind}64-fault-restart', kind, 8, DATA_VA + 0x300, rights=0x5a, fix=0xd7)
+    return cases
+
+
+def randomized_corpus(seed, count):
+    """Deterministic random single-page memory cases for the three-way differential."""
+    rng = random.Random(seed)
+    cases = []
+    for index in range(count):
+        roll = rng.random()
+        kind = 'load' if rng.random() < 0.5 else 'store'
+        width = rng.choice((1, 2, 4, 8))
+        rights, nxt, alias, fix = 0xd7, 0x5a, 0x5a, None
+        if roll < 0.35:
+            category = 'aligned'
+            ea = DATA_VA + rng.randrange(0, PAGE, width)
+        elif roll < 0.50:
+            category = 'tail'
+            ea = DATA_VA + PAGE - width
+        elif roll < 0.65:
+            category = 'misaligned'
+            if width == 1:
+                width = 2
+            offset = rng.randrange(1, PAGE - width)
+            while offset % width == 0:
+                offset = rng.randrange(1, PAGE - width)
+            ea = DATA_VA + offset
+        elif roll < 0.80:
+            category = 'cross'
+            if width == 1:
+                width = 2
+            gap = rng.randrange(1, width)
+            ea = DATA_VA + PAGE - gap
+            nxt = rng.choice((0xd7, 0x5a))
+        elif roll < 0.90:
+            category = 'perm'
+            ea = DATA_VA + rng.randrange(0, PAGE - width + 1)
+            rights = rng.choice((0x5b, 0x53, 0x5a, 0x1b, 0xd5, 0xdf))
+        elif roll < 0.95:
+            category = 'code'
+            ea = CODE_VA + rng.randrange(0, PAGE - width + 1)
+        elif roll < 0.98:
+            category = 'smc'
+            kind = 'store'
+            ea = ALIAS_VA + rng.randrange(0, PAGE - width + 1)
+            alias = 0xd7
+        else:
+            category = 'restart'
+            ea = DATA_VA + rng.randrange(0, PAGE - width + 1)
+            rights = 0x5a
+            fix = 0xd7
+        cases.append({'id': f'rand-{index:04d}-{category}-{kind}{width * 8}',
+                      'kind': kind, 'width': width, 'ea': ea, 'rights': rights,
+                      'next': nxt, 'alias': alias, 'fix': fix})
     return cases
 
 
@@ -418,13 +478,46 @@ def minimize_case(candidate, baseline, case, baseline_rule):
     return best, attempts, True
 
 
+def run_randomized(candidate, baseline, report, args, baseline_rule, seed, count):
+    """Run the replayable randomized memory differential on both DLLs."""
+    cases = randomized_corpus(seed, count)
+
+    def evaluate(case):
+        try:
+            run_case(candidate, baseline, case, baseline_rule)
+        except Mismatch as exc:
+            exc.detail.setdefault('case', case['id'])
+            exc.detail['caseRecord'] = dict(case)
+            exc.detail['randomized'] = {'seed': seed,
+                                        'index': report['randomized']['cases'] - 1}
+            if not args.no_minimize:
+                best, attempts, reproduced = minimize_case(candidate, baseline, case,
+                                                           baseline_rule)
+                exc.detail['minimized'] = best
+                exc.detail['minimizationAttempts'] = attempts
+                exc.detail['minimizationReproduced'] = reproduced
+            exc.detail['replay'] = replay_record(case, exc, candidate, baseline)
+            raise
+
+    dynjit.execute_randomized(seed, cases, evaluate, report)
+
+
+def seal_report(report):
+    """Seal the report with a self-hash that covers every field, randomized included."""
+    report.pop('reportSha256', None)
+    report['reportSha256'] = dynjit.sha(dynjit.canonical(report))
+    return report
+
+
 def evaluate(args, report):
     try:
-        proof = dynjit.load_proof(args.proof, replay=args.replay_proof)
+        proof = dynjit.load_evidence(args.proof, replay=args.replay_proof)
     except ValueError as exc:
         raise dynjit.Failure(str(exc))
     report.update(dynjit.report_header('single-page-memory', RULE, proof))
     report.update({'scope': 'single-page-scalar-memory'})
+    random_seed, random_cases = dynjit.random_parameters(args)
+    report.setdefault('randomized', {'seed': random_seed, 'cases': 0, 'failures': 0})
     try:
         candidate = dynjit.Machine(args.on, proof, expect='on')
         baseline = dynjit.Machine(args.off, proof, expect='off')
@@ -499,33 +592,51 @@ def evaluate(args, report):
                 if spec['pageRead'] or spec['pageWrite']:
                     hits += 1
                 outcomes[{FALLBACK: 'retired', FAULT: 'fault', SMC: 'smc'}[spec['rc']]] += 1
+    if args.case is None:
+        run_randomized(candidate, baseline, report, args, baseline_rule,
+                       random_seed, random_cases)
     report.update(status='pass', hits=hits, negativeCases=len(cases) - hits,
                   observationsSha256=dynjit.sha(dynjit.canonical(rows)),
                   counters=totals, outcomes=outcomes)
-    report['reportSha256'] = dynjit.sha(dynjit.canonical(report))
+    seal_report(report)
     return report
 
 
-def main(argv=None):
+def build_parser():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--on', type=Path, required=True,
                     help='candidate DLL with incdecJcc+aluJcc+singlePage+stats enabled')
     ap.add_argument('--off', type=Path, required=True,
                     help='baseline DLL with the three rules disabled and stats enabled')
-    ap.add_argument('--proof', type=Path, default=ROOT / '.work/formal/proof-result.json',
-                    help='unified schema-2 proof manifest (ruleId chrix.dynjit.v2)')
+    ap.add_argument('--proof', type=Path, default=None,
+                    help='optional unified schema-2 proof manifest (ruleId chrix.dynjit.v2); '
+                         'without it the run uses the unproven contract')
     ap.add_argument('--out', type=Path, default=ROOT / '.work/formal/memory-diff.json')
     ap.add_argument('--case', help='run a single corpus case by id')
     ap.add_argument('--replay', type=Path, help='replay record written by a failed report')
     ap.add_argument('--replay-proof', action='store_true',
-                    help='recompute every SMT obligation while loading the proof')
+                    help='recompute every SMT obligation while loading the proof (needs --proof)')
     ap.add_argument('--no-minimize', action='store_true', help='skip failure minimisation')
+    dynjit.add_random_arguments(ap)
+    return ap
+
+
+def main(argv=None):
+    ap = build_parser()
     args = ap.parse_args(argv)
-    if args.out.resolve() in (args.on.resolve(), args.off.resolve(), args.proof.resolve()):
-        ap.error('output must differ from every input')
+    if args.replay_proof and args.proof is None:
+        ap.error('--replay-proof requires --proof')
+    for other in (args.on, args.off, args.proof):
+        if other is not None and args.out.resolve() == other.resolve():
+            ap.error('output must differ from every input')
+    try:
+        random_seed, random_cases = dynjit.random_parameters(args)
+    except ValueError as exc:
+        ap.error(str(exc))
     proof_stub = {'ruleId': dynjit.RULE_ID, 'ruleIds': list(dynjit.RULE_IDS),
                   'manifestSha256': None, 'fileSha256': None}
     report = dynjit.report_header('single-page-memory', RULE, proof_stub)
+    report['randomized'] = {'seed': random_seed, 'cases': 0, 'failures': 0}
     try:
         evaluate(args, report)
     except dynjit.Failure as exc:

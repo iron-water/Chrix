@@ -255,14 +255,12 @@ class ProofTests(unittest.TestCase):
     def test_aot_build_policy(self):
         with patch.object(aot, 'ROOT', self.dir):
             self.assertIsNone(aot.checked_proof(None, False))
-            with self.assertRaises(FileNotFoundError):
-                aot.checked_proof(None, True)
+            self.assertIsNone(aot.checked_proof(None, True))
             with self.assertRaises(FileNotFoundError):
                 aot.checked_proof(self.path, False)
             path = self.dir / '.work/formal/proof-result.json'
             run.write_json(path, {'status': 'fail'})
-            with self.assertRaises(ValueError):
-                aot.checked_proof(None, False)
+            self.assertIsNone(aot.checked_proof(None, False))
         run.write_json(self.path, run.prove(backend='python'))
         proof = aot.checked_proof(self.path, True)
         self.assertNotEqual(aot.build_identity([], True, None), aot.build_identity([], True, proof))

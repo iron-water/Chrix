@@ -104,6 +104,28 @@ class TimingAndFailureTests(unittest.TestCase):
 
 
 class ScenarioTests(unittest.TestCase):
+    def test_g5_ladder_and_geomean_evidence_fields(self):
+        self.assertEqual(run.G5_LADDER,
+                         {'tier1': 29.0, 'tier2': 10.0, 'tier3': 5.0, 'target': 2.0})
+        evidence = run.g5_evidence(2.5)
+        self.assertIs(evidence['verified'], False)
+        self.assertEqual(evidence['status'], 'unverified')
+        self.assertEqual(evidence['ladder'], run.G5_LADDER)
+        self.assertEqual(evidence['agentGeomeanP50Ratio'], 2.5)
+        base = run.g5_evidence()
+        self.assertIsNone(base['agentGeomeanP50Ratio'])
+
+    def test_result_summary_geomean_p50_ratio(self):
+        summary = {
+            'a': {'valid': True, 'p50Ratio': 2.0},
+            'b': {'valid': True, 'p50Ratio': 8.0},
+            'c': {'valid': False},
+        }
+        result = run.result_summary(summary)
+        self.assertEqual(result['measuredOps'], 2)
+        self.assertAlmostEqual(result['geomeanP50Ratio'], 4.0, places=9)
+        self.assertIsNone(run.result_summary({})['geomeanP50Ratio'])
+
     def test_missing_paths_are_explicitly_blocked(self):
         state=run.resolve_scenarios({'typescript':None,'npm':None,'fui':None})
         for name,entry in state.items():

@@ -60,7 +60,37 @@ Every state keeps all executed pairs in the order they ran (alternating
 statistics (`validPairs`, `invalidRounds`, `eligible`, `ratioMedian`,
 `ratioP95`, `ratioCI95`). Ratios are only emitted for an eligible sample
 (>= 10 valid pairs, both orders, alternating, one digest). `g5.status` is
-always `unverified`; the report never claims G5.
+always `unverified` (with the `tier1 <= 29x / tier2 <= 10x / tier3 <= 5x /
+target <= 2.0x` ladder declaration in `g5.ladder`); the report never claims G5.
+
+### Execution telemetry (W0)
+
+Every `telemetryCold` / `telemetryWarm` sample keeps the legacy `devices`,
+`workerStats`, `x64Stats` and `broker` channels and adds a normalized
+`telemetry.execution` envelope:
+
+- `instructionCounts`: `{total, aot, dynjit, block, il, one}` derived from the
+  legacy `[x64-stats]` line (`dynjit` is a subset of `aot`, `il` of `block`,
+  and `one = total - aot - block`).
+- `exitReasonCounts`: `{smc, markcode, fallback, fault, syscall, budget}`.
+- `aotSyncContext`: number of `aot_sync_context` invocations.
+- `smcByPage`: `{total, pageCount, pages}` with lowercase `0x...` page-base
+  keys aligned to 4096 and positive per-page counts.
+
+The new counters are optional log evidence: `[x64-execution] {json}` can carry
+any of the four keys, `[x64-exits]` accepts `key=value` or JSON, `[x64-smc-pages]`
+accepts an object / wrapped object / pair list, and `[x64-stats]` accepts
+`exit<Reason>=N` plus `aotSyncContext=N` keys. The runner and the release gate
+validate them against real-evidence invariants (counts are non-negative
+integers, `aot + block + one == total`, `il <= block`, `dynjit <= aot`, all six
+exit reasons present and non-zero when steps ran, page keys aligned and summing
+to the declared total). Reports from older runners that carry no `execution`
+object are accepted unchanged (legacy fallback). The release gate also
+evaluates G5 as the ladder above: `checks.g5` exposes `tiers`, `achievedTier`,
+`agentGeomeanP50Ratio` (verified against the Agent report's rows/paired
+statistics with fallback when `result` is absent) and `nonNpmNoRegression`;
+a release candidate must reach at least `tier1`, report a real Agent geomean and
+show no >3% regression on CPU/Agent/I/O.
 
 ```powershell
 # Diagnostic / candidate / release matrix runs
@@ -68,14 +98,15 @@ python -B -u tests/perf-matrix/run.py --profile diagnostic --out .work/p41-matri
 python -B -u tests/perf-matrix/run.py --profile candidate --out .work/p41-matrix/candidate.json
 python -B -u tests/perf-matrix/run.py --profile release --out .work/p41-matrix/release.json
 
-# Release gate: five gate classes (functional, proof, performance, security, cache identity).
-# Proof input is the schema-2 manifest (ruleId chrix.dynjit.v2 + four ruleIds,
-# runtimeVerified=false); --cache-identity is the cache identity evidence JSON.
+# The gate checks functionality, differential results, performance, security and cache identity.
+# For a DLL that declares a solver identity, also supply --proof with the matching schema-2 manifest.
 python -B -u tests/perf-matrix/release_gate.py `
   --baseline .work/gate/baseline.json --candidate .work/gate/candidate.json `
   --agent .work/gate/agent/ --io .work/gate/io/ --npm .work/gate/npm/ `
   --functional .work/gate/functional.json --security .work/gate/security.json `
-  --proof .work/gate/proof-result.json --cache-identity .work/gate/cache-identity.json `
+  --differential .work/gate/alu.json .work/gate/incdec.json .work/gate/memory.json `
+  --candidate-dll .work/gate/on/chrix-aot.dll --baseline-dll .work/gate/off/chrix-aot.dll `
+  --cache-identity .work/gate/cache-identity.json `
   --targets vec_fma3_ps --agent-targets grep-tree --out .work/gate/result.json
 
 # Unit tests (stdlib only, no guest/WSL/npm)

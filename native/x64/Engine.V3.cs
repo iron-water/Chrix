@@ -15,7 +15,6 @@ namespace Chrix.X64;
 internal sealed partial class Cpu
 {
     internal const uint XsaveTrapAbi=0x58465034; // XFP4: XSAVE/YMM_Hi128 + x86-64-v3 capable kernel
-    readonly Vector128<byte>[] ymmHi=new Vector128<byte>[16];
     internal ulong Xcr0=7UL; // x87 (bit 0) | SSE (bit 1) | AVX (bit 2)
     bool ymmLoaded,ymmDirty;
     internal bool SimulateNoAvx2{get;set;} // test hook verifying graceful downgrade to x86-64-v2
@@ -23,10 +22,11 @@ internal sealed partial class Cpu
     internal bool HostV3Capable=>!SimulateNoAvx2&&Avx.IsSupported&&Avx2.IsSupported&&Fma.IsSupported&&Bmi1.IsSupported&&Bmi2.IsSupported;
     internal bool V3Active=>trapAbi==XsaveTrapAbi&&HostV3Capable;
 
+    // ymmHi is the pinned AotState view (Engine.Aot.cs AotYmmHiView); like xmm the flag pair
+    // only records which copy is authoritative and whether a flush is owed.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     void EnsureYmm(bool dirty){
-        if(aotYmmPending)PullAotYmm();
-        else if(!ymmLoaded){
+        if(!ymmLoaded){
             nint nb=nativeBox;
             if(nb!=IntPtr.Zero&&trapAbi==XsaveTrapAbi){
                 Xcr0=(ulong)Marshal.ReadInt64(nb,800);
@@ -35,7 +35,7 @@ internal sealed partial class Cpu
             }
             ymmLoaded=true;
         }
-        if(dirty){ymmDirty=true;aotYmmSynced=false;}
+        if(dirty)ymmDirty=true;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -54,13 +54,13 @@ internal sealed partial class Cpu
     Vector256<byte> GetYmm(int idx){EnsureXmm(false);EnsureYmm(false);return Vector256.Create(xmm[idx],ymmHi[idx]);}
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    void SetYmm(int idx,Vector256<byte> v){EnsureXmm(true);EnsureYmm(true);xmm[idx]=v.GetLower();ymmHi[idx]=v.GetUpper();xmmDirty=true;}
+    void SetYmm(int idx,Vector256<byte> v){EnsureXmm(true);EnsureYmm(true);xmm[idx]=v.GetLower();ymmHi[idx]=v.GetUpper();}
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    void SetXmmVex(int idx,Vector128<byte> v){EnsureXmm(true);EnsureYmm(true);xmm[idx]=v;ymmHi[idx]=Vector128<byte>.Zero;xmmDirty=true;}
+    void SetXmmVex(int idx,Vector128<byte> v){EnsureXmm(true);EnsureYmm(true);xmm[idx]=v;ymmHi[idx]=Vector128<byte>.Zero;}
 
-    internal Vector128<byte> ReadYmmHi(int idx){if(aotYmmPending)PullAotYmm();return ymmHi[idx];}
-    internal void WriteYmmHi(int idx,Vector128<byte> v){if(aotYmmPending)PullAotYmm();ymmHi[idx]=v;aotYmmSynced=false;}
+    internal Vector128<byte> ReadYmmHi(int idx)=>ymmHi[idx];
+    internal void WriteYmmHi(int idx,Vector128<byte> v){ymmHi[idx]=v;ymmDirty=true;}
 
     // Zero-exception VEX fast executor for Block/BlockIL (matches ExecVex/TryExecBmi/ExecVex0F 1:1).
     // Returns: 0 = ok, 1 = SMC on store, 2 = page/alignment fault (M.Faulted / M.Misaligned set).

@@ -6,6 +6,8 @@ set -eu
 ROOT=${1:?usage: scenario_npm.sh ROOT [check]}
 CHECK=${2:-}
 [ -d "$ROOT" ] || { echo "BLOCKED: npm scenario root is not a directory" >&2; exit 77; }
+# Keep Node and the npm entry accessible after changing into the project.
+ROOT=$(cd "$ROOT" && pwd -P)
 [ -f "$ROOT/package.json" ] || { echo "BLOCKED: npm scenario root has no package.json" >&2; exit 77; }
 [ -d "$ROOT/node_modules" ] || { echo "BLOCKED: npm scenario root has no node_modules (offline only)" >&2; exit 77; }
 find_exe() {

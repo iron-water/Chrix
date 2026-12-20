@@ -24,6 +24,8 @@
 #define JIT_RULE_STATS             2u
 #define JIT_RULE_ALU_JCC           4u
 #define JIT_RULE_SINGLE_PAGE       8u
+/* Rule feature bits. They select which compiled rules a DLL may use; a replayed
+ * proof digest is optional metadata, so these bits do not require one. */
 #define JIT_PROOF_FEATURES         (JIT_RULE_INCDEC_JCC | JIT_RULE_ALU_JCC | JIT_RULE_SINGLE_PAGE)
 #define CHRIX_JITMISS_MAGIC        0x4D434843u /* 'CHCM' */
 #define CHRIX_JITCACHE_MAX_BYTES   (192u * 1024u * 1024u)
@@ -38,7 +40,9 @@
 #endif
 
 /* Exact rule and build identity. Solver version is packed as major/minor/patch.
- * Zero version and zero digest explicitly identify an unverified developer build. */
+ * Zero solver version with an all-zero digest identifies an unproven build: rule
+ * enablement is gated by differential/oracle coverage, so a rule may be enabled
+ * without a replayed proof and Z3 metadata stays auxiliary. */
 typedef struct JitRuleIdentity {
     uint16_t rule_abi;
     uint16_t features;
@@ -53,8 +57,11 @@ static inline int jitc_identity_valid(const JitRuleIdentity *id) {
         (id->features & ~(JIT_PROOF_FEATURES | JIT_RULE_STATS))) return 0;
     uint32_t nonzero = 0;
     for (unsigned i = 0; i < 32u; ++i) nonzero |= id->manifest[i];
-    if (id->solver_version) return nonzero != 0u;
-    return !nonzero && !(id->features & JIT_PROOF_FEATURES);
+    /* A solver version and a manifest digest are one proof claim: both present, or
+     * neither. A rules-enabled build without a replayed proof keeps solver_version == 0
+     * and an all-zero digest, which is a legal cache identity and can never compare
+     * equal to a proof-bearing one. An explicit proof still requires both. */
+    return (id->solver_version != 0u) == (nonzero != 0u);
 }
 
 static inline int jitc_identity_equal(const JitRuleIdentity *a, const JitRuleIdentity *b) {
