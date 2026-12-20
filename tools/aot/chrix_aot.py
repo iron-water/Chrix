@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Chrix W1.3 Offline Whole-Function x86-64 -> C17 -> Clang -O2 Win64 DLL AOT Compiler (v5).
+"""Chrix Offline Whole-Function x86-64 -> C17 -> Clang -O2 Win64 DLL AOT Compiler (v6).
 
 Takes one or more x86-64 ELF binaries (e.g. libc.so.6, ld-linux-x86-64.so.2, libstdc++, node)
 and an optional hot-page SHA-256 profile, decodes complete functions (including x86-64-v3
@@ -8,8 +8,14 @@ VEX/AVX/AVX2/BMI1/BMI2/FMA3/F16C/MOVBE/TZCNT/LZCNT, SHA-NI, AES-NI, LOCK RMW, RE
 into safe freestanding C using offset-0 L1d 1-branch checked Sv48 soft-MMU helpers, L1d PMD
 cache, zero-spill 3/4-arg slow paths, hardware lahf/seto RFLAGS (aot_runtime.h), direct
 intra-module calls, shared L1i-hot indirect call/musttail jump dispatchers, and PIC .rodata
-jump-table + endbr64 entry extraction, compiles shards in parallel with Clang 22
-(--target=x86_64-pc-windows-msvc), and links a self-contained Windows DLL (chrix-aot.dll).
+jump-table + endbr64 entry extraction. Shards compile in parallel with Clang 22 and link
+into a self-contained Win64 DLL (chrix-aot.dll) with lld-link (/DLL /NOENTRY /CETCOMPAT
+/OPT:REF, no DLL imports). The default DynJIT-only build uses the native Windows
+clang + lld-link toolchain (no WSL, no Z3 replay, no profile build); offline ELF AOT and
+explicit --rootfs/--llvm-prefix/--proof-manifest options keep the WSL LLVM-22 path; explicit
+--clang/--lld-link/--windows-toolchain paths select the native Windows toolchain. The
+adjacent chrix-aot.json sidecar records abiVersion 2, compilerVersion 10 and the verifiable
+build toolchain identity (compiler/linker versions, SHA-256 digests and flags digest).
 """
 from __future__ import annotations
 
@@ -19,19 +25,37 @@ import json
 import os
 import re
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Mapping, Optional, Set, Tuple
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME_H = Path(__file__).resolve().parent / "aot_runtime.h"
 DYNJIT_H = Path(__file__).resolve().parent / "aot_dynjit.h"
 JITCACHE_H = Path(__file__).resolve().parent / "aot_jitcache.h"
+EXEC_HINTS_H = RUNTIME_H.with_name("aot_exec_hints.h")
 RULES_JSON = Path(__file__).resolve().parent / "formal" / "rules.json"
+
+AOT_COMPILER_VERSION = 10
+AOT_TARGET_TRIPLE = "x86_64-pc-windows-msvc"
+# Shared by the native Windows build and the WSL LLVM-22 scripts so both paths emit
+# identical freestanding code with no CRT/DLL imports.
+AOT_COMPILE_FLAGS = (
+    "--target=x86_64-pc-windows-msvc -msse4.2 -maes -mpclmul -mavx2 -mfma -mbmi -mbmi2 -mf16c "
+    "-ffreestanding -fno-builtin -mno-stack-arg-probe -fno-exceptions "
+    "-fno-asynchronous-unwind-tables -Wno-unused-label"
+)
+AOT_LINK_FLAGS = ("/DLL", "/NOENTRY", "/CETCOMPAT", "/OPT:REF")
+REQUIRED_LLVM_MAJOR = 22
+WINDOWS_CLANG_ENV = "CHRIX_AOT_CLANG"
+WINDOWS_LLD_ENV = "CHRIX_AOT_LLD_LINK"
+WINDOWS_TOOLCHAIN_ENV = "CHRIX_AOT_WINDOWS_TOOLCHAIN"
 
 
 def resolve_wsl_rootfs(explicit: Optional[str] = None) -> str:
@@ -3677,6 +3701,320 @@ def win_to_wsl(p: Path) -> str:
     return s
 
 
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def runtime_abi_version() -> int:
+    text = RUNTIME_H.read_text(encoding="utf-8")
+    m = re.search(r"#define\s+AOT_ABI_VERSION\s+(\d+)u?\b", text)
+    if not m:
+        raise RuntimeError(f"AOT_ABI_VERSION is missing from {RUNTIME_H}")
+    return int(m.group(1))
+
+
+@dataclass
+class WindowsToolchain:
+    """Resolved native Windows clang + lld-link toolchain (default DynJIT path)."""
+    clang: Path
+    lld_link: Path
+    clang_version: str
+    clang_sha256: str
+    lld_version: str
+    lld_sha256: str
+    mode: str = "windows-native"
+
+
+def _locate_windows_toolchain_bin(root: Path) -> Path:
+    """Locate clang.exe/lld-link.exe inside a Windows LLVM bin directory or prefix."""
+    if not root.is_dir():
+        raise RuntimeError(
+            f"windows toolchain directory not found at {root} (from --windows-toolchain / {WINDOWS_TOOLCHAIN_ENV}); "
+            f"pass the LLVM {REQUIRED_LLVM_MAJOR} bin directory (contains clang.exe and lld-link.exe) or its prefix"
+        )
+    for bin_dir in (root, root / "bin"):
+        if (bin_dir / "clang.exe").is_file() and (bin_dir / "lld-link.exe").is_file():
+            return bin_dir
+    raise RuntimeError(
+        f"windows toolchain at {root} is missing clang.exe/lld-link.exe "
+        f"(checked {root} and {root / 'bin'}); pass the LLVM {REQUIRED_LLVM_MAJOR} bin directory or prefix"
+    )
+
+
+def _resolve_windows_tool(
+    tool: str, explicit: str, env_name: str, env: Mapping[str, str], which, toolchain_bin: Optional[Path] = None,
+) -> Path:
+    raw = (explicit or env.get(env_name, "")).strip()
+    if raw:
+        p = Path(raw)
+        if not p.is_absolute():
+            raise RuntimeError(f"{tool} path must be an absolute full path (got {raw!r} from --{tool} / {env_name})")
+        if not p.is_file():
+            raise RuntimeError(f"{tool} not found at {p} (from --{tool} / {env_name}); point it at the existing {tool}.exe")
+        return p
+    if toolchain_bin is not None:
+        cand = toolchain_bin / f"{tool}.exe"
+        if not cand.is_file():
+            raise RuntimeError(f"{tool}.exe not found in windows toolchain {toolchain_bin}")
+        return cand
+    found = which(tool)
+    if not found:
+        raise RuntimeError(
+            f"{tool} not found: pass --{tool} <full path> or --windows-toolchain <LLVM {REQUIRED_LLVM_MAJOR} dir>, "
+            f"set {env_name} / {WINDOWS_TOOLCHAIN_ENV}, or add the LLVM bin directory to PATH. The default DynJIT "
+            f"build uses the native Windows clang + lld-link toolchain and does not need WSL."
+        )
+    return Path(found)
+
+
+def _probe_tool_version(exe: Path, tool: str, runner) -> str:
+    try:
+        proc = runner([str(exe), "--version"], capture_output=True, text=True, check=False)
+    except OSError as exc:
+        raise RuntimeError(f"failed to run {tool} at {exe}: {exc}") from exc
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        raise RuntimeError(f"{tool} at {exe} --version failed (exit {proc.returncode}): {(err or out)[-400:]}")
+    line = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
+    if not line:
+        raise RuntimeError(f"{tool} at {exe} --version produced no version output")
+    return line
+
+
+def _require_llvm_major(tool: str, exe: Path, version_line: str, env_name: str) -> None:
+    pattern = r"clang version (\d+)\." if tool == "clang" else r"\bLLD\s+(\d+)\."
+    m = re.search(pattern, version_line)
+    if not m:
+        raise RuntimeError(f"unrecognized {tool} version output at {exe}: {version_line!r}")
+    major = int(m.group(1))
+    if major != REQUIRED_LLVM_MAJOR:
+        raise RuntimeError(
+            f"{tool} at {exe} reports {version_line!r} but LLVM {REQUIRED_LLVM_MAJOR} is required "
+            f"(install LLVM {REQUIRED_LLVM_MAJOR}.x or set {env_name} to the matching {tool}.exe)"
+        )
+
+
+def resolve_windows_toolchain(
+    clang: str = "",
+    lld_link: str = "",
+    windows_toolchain: str = "",
+    env: Optional[Mapping[str, str]] = None,
+    which=None,
+    runner=None,
+) -> WindowsToolchain:
+    """Resolve the native Windows clang/lld-link from explicit paths, a toolchain directory or PATH."""
+    env = os.environ if env is None else env
+    which = shutil.which if which is None else which
+    runner = subprocess.run if runner is None else runner
+    toolchain_bin: Optional[Path] = None
+    raw_toolchain = (windows_toolchain or env.get(WINDOWS_TOOLCHAIN_ENV, "")).strip()
+    if raw_toolchain:
+        toolchain_bin = _locate_windows_toolchain_bin(Path(raw_toolchain).expanduser().resolve())
+    clang_path = _resolve_windows_tool("clang", clang, WINDOWS_CLANG_ENV, env, which, toolchain_bin).resolve()
+    lld_path = _resolve_windows_tool("lld-link", lld_link, WINDOWS_LLD_ENV, env, which, toolchain_bin).resolve()
+    clang_version = _probe_tool_version(clang_path, "clang", runner)
+    lld_version = _probe_tool_version(lld_path, "lld-link", runner)
+    _require_llvm_major("clang", clang_path, clang_version, WINDOWS_CLANG_ENV)
+    _require_llvm_major("lld-link", lld_path, lld_version, WINDOWS_LLD_ENV)
+    return WindowsToolchain(
+        clang=clang_path,
+        lld_link=lld_path,
+        clang_version=clang_version,
+        clang_sha256=sha256_file(clang_path),
+        lld_version=lld_version,
+        lld_sha256=sha256_file(lld_path),
+    )
+
+
+def make_toolchain_metadata(
+    mode: str,
+    clang_path,
+    clang_version: str,
+    clang_sha256: str,
+    lld_path,
+    lld_version: str,
+    lld_sha256: str,
+    opt_level: str,
+    cold_opt_level: str,
+) -> Dict[str, object]:
+    """Build the verifiable toolchain identity recorded in the AOT sidecar."""
+    identity: Dict[str, object] = {
+        "mode": mode,
+        "target": AOT_TARGET_TRIPLE,
+        "compiler": {"name": "clang", "path": str(clang_path), "version": clang_version, "sha256": clang_sha256},
+        "linker": {"name": "lld-link", "path": str(lld_path), "version": lld_version, "sha256": lld_sha256},
+        "flags": {
+            "common": AOT_COMPILE_FLAGS,
+            "hot": opt_level,
+            "cold": cold_opt_level,
+            "link": list(AOT_LINK_FLAGS),
+        },
+    }
+    identity["identitySha256"] = hashlib.sha256(
+        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return identity
+
+
+def windows_toolchain_metadata(tc: WindowsToolchain, opt_level: str, cold_opt_level: str) -> Dict[str, object]:
+    return make_toolchain_metadata(
+        tc.mode, tc.clang, tc.clang_version, tc.clang_sha256,
+        tc.lld_link, tc.lld_version, tc.lld_sha256, opt_level, cold_opt_level,
+    )
+
+
+def _pe_section_rva_to_offset(raw: bytes, rva: int) -> Optional[int]:
+    if len(raw) < 0x40 or raw[:2] != b"MZ":
+        raise ValueError("not a PE image (missing MZ header)")
+    pe = struct.unpack_from("<I", raw, 0x3C)[0]
+    if pe + 24 > len(raw) or raw[pe:pe + 4] != b"PE\0\0":
+        raise ValueError("not a PE image (missing PE signature)")
+    nsect = struct.unpack_from("<H", raw, pe + 6)[0]
+    opt_size = struct.unpack_from("<H", raw, pe + 20)[0]
+    opt = pe + 24
+    if opt + 2 > len(raw) or struct.unpack_from("<H", raw, opt)[0] != 0x20B:
+        raise ValueError("not a PE32+ (x64) image")
+    sect = opt + opt_size
+    for i in range(nsect):
+        off = sect + i * 40
+        if off + 40 > len(raw):
+            break
+        vsize, vaddr, rawsize, rawptr = struct.unpack_from("<IIII", raw, off + 8)
+        span = max(vsize, rawsize)
+        if vaddr <= rva < vaddr + span:
+            return rawptr + (rva - vaddr)
+    return None
+
+
+def pe_import_count(path: Path) -> int:
+    """Count non-empty DLL import descriptors in a PE32+ image."""
+    raw = path.read_bytes()
+    if len(raw) < 0x40 or raw[:2] != b"MZ":
+        raise ValueError(f"{path}: not a PE image")
+    pe = struct.unpack_from("<I", raw, 0x3C)[0]
+    if pe + 24 > len(raw) or raw[pe:pe + 4] != b"PE\0\0":
+        raise ValueError(f"{path}: not a PE image")
+    opt = pe + 24
+    if opt + 112 + 16 > len(raw) or struct.unpack_from("<H", raw, opt)[0] != 0x20B:
+        raise ValueError(f"{path}: not a PE32+ image")
+    imp_rva, imp_size = struct.unpack_from("<II", raw, opt + 112 + 8)
+    if imp_rva == 0 or imp_size == 0:
+        return 0
+    off = _pe_section_rva_to_offset(raw, imp_rva)
+    if off is None:
+        raise ValueError(f"{path}: import directory RVA 0x{imp_rva:x} is not mapped by any section")
+    count = 0
+    while off + 20 <= len(raw):
+        if struct.unpack_from("<IIIII", raw, off) == (0, 0, 0, 0, 0):
+            break
+        count += 1
+        off += 20
+        if count > 4096:
+            raise ValueError(f"{path}: import descriptor table is malformed")
+    return count
+
+
+def verify_no_dll_imports(path: Path) -> None:
+    """Fail closed when the freestanding AOT DLL would import any host DLL."""
+    count = pe_import_count(path)
+    if count:
+        raise RuntimeError(f"{path}: linked DLL has {count} DLL import descriptor(s); the freestanding AOT DLL must have no DLL imports")
+
+
+def compile_dll_windows(
+    work_dir: Path,
+    hot_c_files: List[Path],
+    cold_c_files: List[Path],
+    out_dll: Path,
+    jobs: int,
+    opt_level: str = "-O2",
+    cold_opt_level: str = "-Os -fno-unroll-loops",
+    toolchain: Optional[WindowsToolchain] = None,
+    runner=None,
+) -> None:
+    """Compile C17 hot (-O2 .text$h) and cold (-Os .text$z) shards with native Windows clang and link with lld-link."""
+    if toolchain is None:
+        raise RuntimeError("compile_dll_windows requires a resolved WindowsToolchain")
+    runner = subprocess.run if runner is None else runner
+    work_dir.mkdir(parents=True, exist_ok=True)
+    hot_flags = shlex.split(AOT_COMPILE_FLAGS + " " + opt_level)
+    cold_flags = shlex.split(AOT_COMPILE_FLAGS + " " + cold_opt_level)
+    shards = [(f, hot_flags) for f in hot_c_files] + [(f, cold_flags) for f in cold_c_files]
+    if not shards:
+        raise RuntimeError("no C shards to compile")
+    objs = {cfile: work_dir / (cfile.name + ".obj") for cfile, _ in shards}
+    clang = str(toolchain.clang)
+    max_workers = max(1, min(jobs, len(shards)))
+
+    def compile_one(item):
+        cfile, flags = item
+        obj = objs[cfile]
+        cmd = [clang, *flags, "-c", str(cfile), "-o", str(obj)]
+        proc = runner(cmd, capture_output=True, text=True, check=False)
+        return cfile, proc
+
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            results = list(pool.map(compile_one, shards))
+    except OSError as exc:
+        raise RuntimeError(f"failed to start Windows clang at {clang}: {exc}") from exc
+    failures = []
+    for cfile, proc in results:
+        if proc.returncode != 0:
+            out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            failures.append(f"{cfile.name} (exit {proc.returncode}):\n{out[-4000:]}")
+        elif not objs[cfile].is_file():
+            failures.append(f"{cfile.name}: clang reported success but {objs[cfile]} is missing")
+    if failures:
+        raise RuntimeError("Windows clang compilation failed:\n" + "\n".join(failures))
+
+    out_dll.parent.mkdir(parents=True, exist_ok=True)
+    link_cmd = [str(toolchain.lld_link), *AOT_LINK_FLAGS, f"/OUT:{out_dll}", *[str(objs[c]) for c, _ in shards]]
+    try:
+        proc = runner(link_cmd, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        raise RuntimeError(f"failed to start lld-link at {toolchain.lld_link}: {exc}") from exc
+    if proc.returncode != 0:
+        out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        raise RuntimeError(f"lld-link failed (exit {proc.returncode}):\n{out[-4000:]}")
+    if not out_dll.is_file():
+        raise RuntimeError(f"lld-link reported success but {out_dll} is missing")
+    verify_no_dll_imports(out_dll)
+
+
+def _read_toolchain_env(path: Path) -> Dict[str, str]:
+    data: Dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            data[key.strip()] = value.strip()
+    return data
+
+
+def _load_wsl_toolchain_identity(work_dir: Path, mode: str, opt_level: str, cold_opt_level: str) -> Dict[str, object]:
+    path = work_dir / "toolchain.env"
+    if not path.is_file():
+        raise RuntimeError(f"WSL compiler did not report a toolchain identity ({path} is missing)")
+    data = _read_toolchain_env(path)
+    required = ("clang.path", "clang.version", "clang.sha256", "lld-link.path", "lld-link.version", "lld-link.sha256")
+    missing = [key for key in required if not data.get(key)]
+    if missing:
+        raise RuntimeError(f"WSL toolchain identity is incomplete ({', '.join(missing)} missing from {path})")
+    for key in ("clang.sha256", "lld-link.sha256"):
+        if not re.fullmatch(r"[0-9a-f]{64}", data[key]):
+            raise RuntimeError(f"WSL toolchain identity has a malformed {key} in {path}")
+    return make_toolchain_metadata(
+        mode, data["clang.path"], data["clang.version"], data["clang.sha256"],
+        data["lld-link.path"], data["lld-link.version"], data["lld-link.sha256"],
+        opt_level, cold_opt_level,
+    )
+
+
 def compile_dll_wsl(
     work_dir: Path,
     hot_c_files: List[Path],
@@ -3687,13 +4025,15 @@ def compile_dll_wsl(
     opt_level: str = "-O2",
     cold_opt_level: str = "-Os -fno-unroll-loops",
     llvm_prefix: str = "",
-) -> None:
-    """Compile C17 hot (-O2 .text$h) and cold (-Os .text$z) shards in parallel with Clang 22 and link Win64 DLL."""
+) -> Dict[str, object]:
+    """Compile C17 hot (-O2 .text$h) and cold (-Os .text$z) shards in parallel with Clang 22 and link Win64 DLL.
+
+    Returns the verifiable build toolchain identity recorded in the adjacent manifest.
+    """
     wsl_work = win_to_wsl(work_dir)
     hot_names = [f.name for f in hot_c_files]
     cold_names = [f.name for f in cold_c_files]
     all_objs = [n + ".obj" for n in hot_names] + [n + ".obj" for n in cold_names]
-    common = "--target=x86_64-pc-windows-msvc -msse4.2 -maes -mpclmul -mavx2 -mfma -mbmi -mbmi2 -mf16c -ffreestanding -fno-builtin -mno-stack-arg-probe -fno-exceptions -fno-asynchronous-unwind-tables -Wno-unused-label"
     lines = ['#!/usr/bin/env bash', 'set -euo pipefail', 'cd -- "$(dirname -- "$0")"']
     if llvm_prefix:
         # A private, unpacked Ubuntu prefix needs no mount, chroot or system packages.
@@ -3701,16 +4041,35 @@ def compile_dll_wsl(
                   'bin="$prefix/usr/lib/llvm-22/bin"',
                   'export LD_LIBRARY_PATH="$prefix/usr/lib/x86_64-linux-gnu"',
                   'test -x "$bin/clang" && test -x "$bin/lld-link" || exit 1',
-                  'export PATH="$bin:$PATH"',
-                  'clang --version | grep -E "clang version 22[.]"',
-                  'lld-link --version | grep -E "LLD 22[.]"']
+                  'export PATH="$bin:$PATH"']
+    lines += ['clang --version | grep -E "clang version 22[.]" >/dev/null',
+              'lld-link --version | grep -E "LLD 22[.]" >/dev/null']
     for names, options in ((hot_names, opt_level), (cold_names, cold_opt_level)):
         if names:
-            flags = shlex.join(shlex.split(common + ' ' + options))
-            lines.append(f'printf "%s\\n" {shlex.join(names)} | xargs -P {jobs} -I{{}} clang {flags} -c {{}} -o {{}}.obj')
-    lines.append(f'lld-link /DLL /NOENTRY /CETCOMPAT /OPT:REF /OUT:chrix-aot.dll {" ".join(all_objs)}')
+            flags = shlex.join(shlex.split(AOT_COMPILE_FLAGS + ' ' + options))
+            lines.append(f'for f in {shlex.join(names)}; do echo "$f"; done | xargs -P {jobs} -I{{}} clang {flags} -c {{}} -o {{}}.obj')
+    lines.append(f'lld-link {" ".join(AOT_LINK_FLAGS)} /OUT:chrix-aot.dll {" ".join(all_objs)}')
+    lines += [
+        'clang_real=$(readlink -f "$(command -v clang)")',
+        'lld_real=$(readlink -f "$(command -v lld-link)")',
+        'clang_version=$(clang --version | sed -n 1p)',
+        'lld_version=$(lld-link --version | sed -n 1p)',
+        'clang_sha256=$(sha256sum "$clang_real" | cut -d" " -f1)',
+        'lld_sha256=$(sha256sum "$lld_real" | cut -d" " -f1)',
+        '{',
+        '  echo "clang.path=$clang_real"',
+        '  echo "clang.version=$clang_version"',
+        '  echo "clang.sha256=$clang_sha256"',
+        '  echo "lld-link.path=$lld_real"',
+        '  echo "lld-link.version=$lld_version"',
+        '  echo "lld-link.sha256=$lld_sha256"',
+        '} > toolchain.env',
+    ]
     inner_sh = work_dir / "compile_inner.sh"
     inner_sh.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    stale = work_dir / "toolchain.env"
+    if stale.exists():
+        stale.unlink()
     if llvm_prefix:
         subprocess.run(['wsl', '--exec', 'bash', win_to_wsl(inner_sh)], check=True)
     else:
@@ -3729,6 +4088,9 @@ def compile_dll_wsl(
     if built.resolve() != out_dll.resolve():
         out_dll.parent.mkdir(parents=True, exist_ok=True)
         out_dll.write_bytes(built.read_bytes())
+    return _load_wsl_toolchain_identity(
+        work_dir, 'wsl-llvm-prefix' if llvm_prefix else 'wsl-rootfs', opt_level, cold_opt_level,
+    )
 
 
 def _is_always_hot_sym(name: str) -> bool:
@@ -3793,12 +4155,35 @@ def proof_fields(proof):
 def build_identity(modules, dynjit_only, proof, features=0):
     rules_sha = hashlib.sha256(RULES_JSON.read_bytes()).hexdigest()
     identity = (json.dumps(modules, sort_keys=True) + ('|dynjit-v3' if dynjit_only else '') +
-                hashlib.sha256(RUNTIME_H.read_bytes() + DYNJIT_H.read_bytes() + JITCACHE_H.read_bytes()).hexdigest() +
+                hashlib.sha256(RUNTIME_H.read_bytes() + DYNJIT_H.read_bytes() + JITCACHE_H.read_bytes() + EXEC_HINTS_H.read_bytes()).hexdigest() +
                 f'|rules-v2:{features}|rules-manifest:{rules_sha}')
     if proof:
         fields = proof_fields(proof)
         identity += '|proof-v2:' + fields['manifestSha256']
     return hashlib.sha256(identity.encode('utf-8')).hexdigest()[:16]
+
+
+def select_toolchain_mode(args, env: Optional[Mapping[str, str]] = None) -> str:
+    """Select the compiler backend for this invocation.
+
+    Offline ELF AOT (``--elf``), explicit ``--rootfs`` / ``--llvm-prefix`` (CLI or env)
+    and the formal ``--proof-manifest`` replay keep the WSL LLVM-22 path. The default
+    DynJIT-only build uses the native Windows clang + lld-link toolchain; explicit
+    ``--clang`` / ``--lld-link`` / ``--windows-toolchain`` paths force that native path.
+    """
+    env = os.environ if env is None else env
+    if (getattr(args, "rootfs", "") or getattr(args, "llvm_prefix", None)
+            or env.get("CHRIX_AOT_ROOTFS", "").strip()
+            or env.get("CHRIX_AOT_LLVM_PREFIX", "").strip()):
+        return "wsl"
+    if not getattr(args, "dynjit_only", False):
+        return "wsl"
+    if (getattr(args, "clang", "") or getattr(args, "lld_link", "")
+            or getattr(args, "windows_toolchain", "")):
+        return "windows-native"
+    if getattr(args, "proof_manifest", None):
+        return "wsl"
+    return "windows-native"
 
 
 def main() -> int:
@@ -3819,8 +4204,12 @@ def main() -> int:
     ap.add_argument("--work", type=Path, required=True, help="Build scratch directory")
     ap.add_argument("--out", type=Path, required=True, help="Output chrix-aot.dll path")
     toolchain = ap.add_mutually_exclusive_group()
-    toolchain.add_argument('--rootfs', default='', help='WSL LLVM-22 rootfs path (CHRIX_AOT_ROOTFS or auto-detected)')
-    toolchain.add_argument('--llvm-prefix', help='Unpacked Ubuntu LLVM 22 prefix in WSL (CHRIX_AOT_LLVM_PREFIX), no chroot')
+    toolchain.add_argument('--rootfs', default='', help='WSL LLVM-22 rootfs path for offline ELF AOT (CHRIX_AOT_ROOTFS or auto-detected)')
+    toolchain.add_argument('--llvm-prefix', help='Unpacked Ubuntu LLVM 22 prefix in WSL for offline ELF AOT (CHRIX_AOT_LLVM_PREFIX), no chroot')
+    ap.add_argument('--clang', default='', help='Full path to Windows clang.exe for the native DynJIT build (CHRIX_AOT_CLANG or PATH)')
+    ap.add_argument('--lld-link', dest='lld_link', default='', help='Full path to Windows lld-link.exe for the native DynJIT build (CHRIX_AOT_LLD_LINK or PATH)')
+    ap.add_argument('--windows-toolchain', dest='windows_toolchain', default='', help='Windows LLVM 22 toolchain directory (bin dir or prefix containing clang.exe/lld-link.exe) for the native DynJIT build (CHRIX_AOT_WINDOWS_TOOLCHAIN)')
+    ap.add_argument('--no-proof', action='store_true', help='Skip Z3 proof discovery and verification (package builds)')
     ap.add_argument('--proof-manifest', type=Path, help='Replay formal/run.py result before code generation')
     ap.add_argument('--incdec-jcc', action='store_true', help='Opt in to x64.incdec-reg.jcc.dead.v1 (disabled by default, qualify with differential tests)')
     ap.add_argument('--alu-jcc', action='store_true', help='Opt in to x64.alu-reg.jcc.v1 (disabled by default, qualify with differential tests)')
@@ -3830,20 +4219,47 @@ def main() -> int:
     args = ap.parse_args()
     if not args.dynjit_only and not args.elf:
         ap.error("at least one --elf is required unless --dynjit-only is specified")
+    if args.no_proof and args.proof_manifest is not None:
+        ap.error("--no-proof cannot be combined with --proof-manifest")
     if args.dynjit_only:
         args.elf = []
-    try:
-        # --release selects the release layout and compiler flags. Z3 metadata is
-        # auxiliary, so only an explicitly supplied manifest is strict.
-        proof = checked_proof(args.proof_manifest, False)
-    except Exception as exc:
-        print(f'[aot] proof check failed: {exc}', file=sys.stderr)
-        return 1
+    mode = select_toolchain_mode(args)
+    if mode == "wsl" and (args.clang or args.lld_link or args.windows_toolchain) and (args.rootfs or args.llvm_prefix or not args.dynjit_only):
+        ap.error("--clang/--lld-link/--windows-toolchain select the native Windows toolchain and cannot be combined with --rootfs, --llvm-prefix or --elf")
+    proof = None
+    if not args.no_proof and (mode != "windows-native" or args.proof_manifest is not None):
+        try:
+            # --release selects the release layout and compiler flags. Z3 metadata is
+            # auxiliary, so only an explicitly supplied manifest is strict. The native
+            # Windows package build never discovers or replays a proof manifest.
+            proof = checked_proof(args.proof_manifest, False)
+        except Exception as exc:
+            print(f'[aot] proof check failed: {exc}', file=sys.stderr)
+            return 1
     print('[aot] arithmetic proof:', proof['manifestSha256'] if proof else 'no auxiliary proof metadata')
-    llvm_prefix = '' if args.rootfs else (args.llvm_prefix or os.environ.get('CHRIX_AOT_LLVM_PREFIX', ''))
-    if llvm_prefix and not llvm_prefix.startswith('/'):
-        ap.error('--llvm-prefix must be an absolute WSL path')
-    rootfs = '' if llvm_prefix else resolve_wsl_rootfs(args.rootfs)
+    toolchain = None
+    llvm_prefix = ''
+    rootfs = ''
+    if mode == "windows-native":
+        try:
+            toolchain = resolve_windows_toolchain(args.clang, args.lld_link, args.windows_toolchain)
+        except RuntimeError as exc:
+            print(f"[aot] {exc}", file=sys.stderr)
+            return 1
+        print(
+            f"[aot] toolchain windows-native: clang {toolchain.clang_version!r} sha256={toolchain.clang_sha256[:16]}...; "
+            f"lld-link {toolchain.lld_version!r} sha256={toolchain.lld_sha256[:16]}...",
+            flush=True,
+        )
+    else:
+        llvm_prefix = '' if args.rootfs else (args.llvm_prefix or os.environ.get('CHRIX_AOT_LLVM_PREFIX', ''))
+        if llvm_prefix and not llvm_prefix.startswith('/'):
+            ap.error('--llvm-prefix must be an absolute WSL path')
+        try:
+            rootfs = '' if llvm_prefix else resolve_wsl_rootfs(args.rootfs)
+        except RuntimeError as exc:
+            print(f"[aot] {exc}", file=sys.stderr)
+            return 1
 
     t0 = time.monotonic()
     hot_set: Optional[Set[str]] = None
@@ -3865,9 +4281,9 @@ def main() -> int:
         print(f"[aot] loaded {len(hot_set)} hot-page SHA-256 filters ({len(hot_tier_set)} in -O2 .text$h tier) from {args.hotpages}", flush=True)
 
     args.work.mkdir(parents=True, exist_ok=True)
-    for header in (RUNTIME_H, DYNJIT_H, JITCACHE_H):
+    for header in (RUNTIME_H, DYNJIT_H, JITCACHE_H, EXEC_HINTS_H):
         source = header.read_bytes()
-        if proof and hashlib.sha256(source).hexdigest() != proof['sourceSha256']['tools/aot/' + header.name]:
+        if proof and hashlib.sha256(source).hexdigest() != proof['sourceSha256'].get('tools/aot/' + header.name):
             raise RuntimeError(f'{header.name} changed after proof replay')
         (args.work / header.name).write_bytes(source)
 
@@ -4138,18 +4554,29 @@ def main() -> int:
     total_funcs = len(hot_func_codes) + len(cold_func_codes)
     t_gen = time.monotonic() - t0
     print(f"[aot] lifted {total_funcs} functions ({len(hot_func_codes)} hot/-O2 .text$h, {len(cold_func_codes)} cold/-Os .text$z) across {n_pages} pages ({len(flat_entries)} entries) in {t_gen:.2f}s; compiling {len(hot_c_files)}+{len(cold_c_files)} shards...", flush=True)
-    compile_dll_wsl(args.work, hot_c_files, cold_c_files, args.out, args.jobs, rootfs, args.opt, args.cold_opt, llvm_prefix)
+    try:
+        if mode == "windows-native":
+            compile_dll_windows(args.work, hot_c_files, cold_c_files, args.out, args.jobs, args.opt, args.cold_opt, toolchain)
+            toolchain_meta = windows_toolchain_metadata(toolchain, args.opt, args.cold_opt)
+        else:
+            toolchain_meta = compile_dll_wsl(args.work, hot_c_files, cold_c_files, args.out, args.jobs, rootfs, args.opt, args.cold_opt, llvm_prefix)
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+        print(f"[aot] {exc}", file=sys.stderr)
+        return 1
     t_total = time.monotonic() - t0
     dll_bytes = args.out.read_bytes()
     if proof and proof['manifestSha256'].encode('ascii') not in dll_bytes:
         raise RuntimeError('missing arithmetic proof identity in linked DLL')
+    if not isinstance(toolchain_meta, dict) or not toolchain_meta.get('identitySha256'):
+        raise RuntimeError('compiler did not report a build toolchain identity')
     dll_sha = hashlib.sha256(dll_bytes).hexdigest()
     fields = proof_fields(proof)
     manifest = {
         'arithmeticProof': fields,
         'rulesSha256': hashlib.sha256(RULES_JSON.read_bytes()).hexdigest(),
-        "abiVersion": 1,
-        "compilerVersion": 9,
+        "abiVersion": runtime_abi_version(),
+        "compilerVersion": AOT_COMPILER_VERSION,
+        'toolchain': toolchain_meta,
         'ruleAbi': 1,
         'incdecJcc': args.incdec_jcc,
         'aluJcc': args.alu_jcc,

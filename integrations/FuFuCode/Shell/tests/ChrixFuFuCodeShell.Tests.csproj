@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <AssemblyName>ChrixFuFuCodeShell.Tests</AssemblyName>
+    <RootNamespace>Chrix.FuFuCode.Shell.Tests</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- 把上一层实现源文件编进测试程序集：独立于 FuFuCode 仓库编译，且 internal 成员可见。 -->
+    <Compile Include="../*.cs" LinkBase="Shell" />
+  </ItemGroup>
+</Project>

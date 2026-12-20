@@ -130,6 +130,12 @@ import subprocess,sys,struct
 syms={p[0]:int(p[2],16) for l in subprocess.check_output(['llvm-nm','--defined-only','-P',sys.argv[1]],text=True).splitlines() if len(p:=l.split())>=3}
 p=Path('chrix-kernel.dll');b=bytearray(p.read_bytes());i=b.index(b'CHRXG1\0\0')+112; assert b[i:i+16]==bytes(16);struct.pack_into('<QQ',b,i,0x334d4d494f435258,syms['chrix_mmio_hook']);p.write_bytes(b)
 assert b[i+16:i+24]==bytes(8);struct.pack_into('<II',b,i+16,int(sys.argv[2]),1);p.write_bytes(b)
+# The live extension is optional. Store RVAs to keep the existing PE relocation table unchanged.
+if sys.argv[2]=='62' and 'chrix_resume' in syms:
+    assert b[i+24:i+56]==bytes(32)
+    base=syms['chrix_image_start']-65536
+    struct.pack_into('<4Q',b,i+24,0x31504b5258585243,syms['chrix_resume']-base,syms['chrix_snapshot_hook']-base,syms['wasm_host_irqs']-base)
+    p.write_bytes(b)
 assert 'vm_probe' in syms or 'virtio_mmio_probe' in syms;assert 'hvc_wasm_put_chars' not in syms and 'kwblk_queue_rq' not in syms
 PY
 python3 g3/relocations.py "$elf" chrix-kernel.dll

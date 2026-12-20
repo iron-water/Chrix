@@ -17,6 +17,8 @@ internal sealed class VsockDevice:Virtio
     }
     readonly Dictionary<(uint Dst,uint Peer),Flow> flows=[];readonly Queue<byte[]> control=[];
     readonly LinkedList<Flow> sending=[]; // one entry per flow with pending stream bytes
+    static readonly byte[] TransportResetEvent=new byte[4]; // id 0 = VIRTIO_VSOCK_EVENT_TRANSPORT_RESET
+    bool transportReset;
     internal long Frames,Denials,Messages;
 
     internal VsockDevice(Func<byte[],byte[]> service,Func<byte[],byte[]>? hostCmd=null,Func<byte[],byte[]>? shm=null,Func<byte[],byte[]>? compute=null):base(19,3,0){
@@ -27,7 +29,17 @@ internal sealed class VsockDevice:Virtio
     }
 
     protected override uint Config(uint off,int size)=>off==0?3U:0;
-    internal override void ResetDevice(){flows.Clear();control.Clear();sending.Clear();}
+    internal override void ResetDevice(){flows.Clear();control.Clear();sending.Clear();transportReset=false;}
+    // Fork rebind: the new worker owns none of the parent's host sessions or unfinished frames.
+    // Drop every flow, queued control reply and unsent stream frame, then ask the guest vsock
+    // transport for a reset so its connected sockets see ECONNRESET and the user agent reconnects
+    // through this worker's own port services (the port delegates stay as constructed).
+    internal void RebindAfterFork(){
+        lock(Gate){
+            flows.Clear();control.Clear();sending.Clear();
+            transportReset=true;
+        }
+    }
     byte[] Packet(uint dst,uint peer,ushort op,Flow? f,ReadOnlySpan<byte> data=default){var b=new byte[Header+data.Length];BinaryPrimitives.WriteUInt64LittleEndian(b,2);BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(8),3);W(b,16,dst);W(b,20,peer);W(b,24,(uint)data.Length);BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(28),1);BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(30),op);W(b,36,Window);W(b,40,f?.Forward??0);data.CopyTo(b.AsSpan(Header));return b;}
     static uint U(byte[] b,int i)=>BinaryPrimitives.ReadUInt32LittleEndian(b.AsSpan(i));static void W(byte[] b,int i,uint v)=>BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(i),v);
     void DiscardControl(uint dst,uint peer){for(int i=control.Count;i>0;i--){var p=control.Dequeue();if(U(p,16)!=dst||U(p,20)!=peer)control.Enqueue(p);}}
@@ -51,7 +63,11 @@ internal sealed class VsockDevice:Virtio
         return null;
     }
     protected override int? Handle(int index,Chain c){
-        if(index==2)return null; // no transport reset event since DEVICE_NEEDS_RESET is not negotiated
+        if(index==2){ // event queue: the only event is the 4-byte transport reset id
+            if(!transportReset)return null;
+            if(c.Count(false)!=0||c.Count(true)<4)throw new InvalidDataException("vsock event");
+            c.Write(TransportResetEvent,0,4);transportReset=false;return 4;
+        }
         if(index==0)return Receive(c);
         if(control.Count>=256)return null; // backpressure until a guest RX chain takes a control packet
         if(c.Count(true)!=0)throw new InvalidDataException("vsock TX");var b=c.Read();if(b.Length<Header||U(b,24)!=b.Length-Header||b.Length>Window+Header)throw new InvalidDataException("vsock framing");Frames++;

@@ -4,7 +4,7 @@
 Checks:
 1. Static invariants of the managed side: xmm/ymmh are MemoryMarshal views over the
    pinned ulong[AotStateWords] backing array (AotState.xmm@168 -> r[21..52],
-   AotState.ymmh@424 -> r[53..84], sizeof(AotState)==808, vcpu_id@772); there is no
+   AotState.ymmh@424 -> r[53..84], sizeof(AotState)==832, vcpu_id@772); there is no
    pull step and no synced/pending bridge flag left (AOT exit marks the shared views
    loaded+dirty in place); the AOT paths use no bare 21/53 word literals; EnableAot
    fails closed on a layout mismatch; no `unsafe` keyword in code.
@@ -48,7 +48,7 @@ class AotLayoutSourceTests(unittest.TestCase):
         self.assertIn('MemoryMarshal.Cast<ulong, Vector128<byte>>(r.AsSpan(AotYmmhWord, AotVecWords))', self.aot)
 
     def test_constants_mirror_c_header(self):
-        self.assertIn('AotStateBytes = 808', self.aot)
+        self.assertIn('AotStateBytes = 832', self.aot)
         self.assertIn('AotXmmByte = 168', self.aot)
         self.assertIn('AotYmmhByte = 424', self.aot)
         self.assertIn('AotVcpuIdByte = 772', self.aot)

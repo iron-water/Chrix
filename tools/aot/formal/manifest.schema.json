@@ -28,13 +28,14 @@
       }
     },
     "sourceHashes": {
-      "description": "Exactly the seven SOURCES files of run.py, each hashed over its raw bytes.",
+      "description": "Exactly the SOURCES files of run.py, each hashed over its raw bytes.",
       "type": "object",
       "additionalProperties": false,
       "required": [
         "tools/aot/aot_dynjit.h",
         "tools/aot/aot_runtime.h",
         "tools/aot/aot_jitcache.h",
+        "tools/aot/aot_exec_hints.h",
         "tools/aot/chrix_aot.py",
         "tools/aot/formal/run.py",
         "tools/aot/formal/solver_cli.py",
@@ -45,6 +46,9 @@
           "$ref": "#/$defs/sha256"
         },
         "tools/aot/aot_runtime.h": {
+          "$ref": "#/$defs/sha256"
+        },
+        "tools/aot/aot_exec_hints.h": {
           "$ref": "#/$defs/sha256"
         },
         "tools/aot/aot_jitcache.h": {

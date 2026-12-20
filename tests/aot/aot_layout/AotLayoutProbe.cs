@@ -2,9 +2,9 @@
 // W1.1 AotState single backing store probe for native/x64/Engine.Aot.cs + Engine.cs.
 //
 // Compiles the real engine sources (AllowUnsafeBlocks=false) and proves that the
-// xmm / ymmh MemoryMarshal views, the pinned ulong[101] AotState words and the
+// xmm / ymmh MemoryMarshal views, the pinned ulong[104] AotState words and the
 // interpreter lazy-load path (EnsureXmm/EnsureYmm/EnsureVec) all address one backing
-// store whose layout mirrors tools/aot/aot_runtime.h (sizeof(AotState)==808, xmm@168,
+// store whose layout mirrors tools/aot/aot_runtime.h (sizeof(AotState)==832, xmm@168,
 // ymmh@424, vcpu_id@772). There is no pull step and no pending/synced bridge flag.
 using System.Buffers.Binary;
 using System.Reflection;
@@ -41,7 +41,8 @@ internal static class AotLayoutProbe
 
         // Layout constants locked to the C ABI _Static_asserts; the guard must accept.
         Check("layout/constants",
-            Cpu.AotStateBytes == 808 && Cpu.AotStateWords == 101 && Cpu.AotXmmByte == 168 &&
+            Cpu.AotRamFirstByte == 808 && Cpu.AotRamEndByte == 816 && Cpu.AotRamZeroByte == 824 &&
+            Cpu.AotStateBytes == 832 && Cpu.AotStateWords == 104 && Cpu.AotXmmByte == 168 &&
             Cpu.AotYmmhByte == 424 && Cpu.AotVcpuIdByte == 772 && Cpu.AotXmmWord == 21 &&
             Cpu.AotYmmhWord == 53 && Cpu.AotVecLanes == 16 && Cpu.AotVecWords == 32,
             $"{Cpu.AotStateBytes}/{Cpu.AotStateWords}/{Cpu.AotXmmWord}/{Cpu.AotYmmhWord}/{Cpu.AotVecWords}");

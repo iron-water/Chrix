@@ -20,13 +20,13 @@ internal static class Worker
         using var rw=a.Length==8?new FileStream(a[7],FileMode.Open,FileAccess.ReadWrite,FileShare.None):null;
         if(g2_version()!=1)return 252; bool jit=a[4]=="jit"&&System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported;IntPtr box=g2_packet();Engine? cpu=null;
         if(a[4]=="jit"&&!jit)Console.Error.WriteLine("[g2] dynamic code unavailable: selecting managed interpreter");
-        uint tid=GetCurrentThreadId(),expectedEnd=ram<<20;ulong old=0,calls=0,illegal=0;var pinned=GCHandle.Alloc(b,GCHandleType.Pinned);
+        uint tid=GetCurrentThreadId();ulong expectedEnd=(ulong)ram<<20;ulong old=0,calls=0,illegal=0;var pinned=GCHandle.Alloc(b,GCHandleType.Pinned);
         ulong Field(int off)=>(ulong)Marshal.ReadInt64(box,off);
         try{
             int rc=g2_boot(pinned.AddrOfPinnedObject(),(uint)b.Length,a[2],ram,ro?.SafeFileHandle.DangerousGetHandle()??0,rw?.SafeFileHandle.DangerousGetHandle()??0);
             while(rc==256){
-                if(Marshal.ReadInt32(box)!=1||Marshal.ReadInt32(box,4)!=920||Field(48)>uint.MaxValue||Field(56)!=0x18000000||Field(72)!=expectedEnd||tid!=GetCurrentThreadId())throw new InvalidDataException("bad G2 handoff");
-                cpu??=new Engine(new Physical((IntPtr)Field(56),checked((uint)Field(64)),expectedEnd,checked((uint)Field(80))),jit);
+                if(Marshal.ReadInt32(box)!=1||Marshal.ReadInt32(box,4) is not (920 or 1184 or 1336 or 1624)||Field(48)>uint.MaxValue||Field(56)!=0x18000000||Field(72)!=expectedEnd||tid!=GetCurrentThreadId())throw new InvalidDataException("bad G2 handoff");
+                cpu??=new Engine(new Physical((IntPtr)Field(56),Field(64),expectedEnd,Field(80)),jit);
                 var s=cpu.S;ulong serial=Field(16);cpu.M.Context(Field(8),(uint)serial);if((serial>>32)!=(old>>32))s.ClearReservation();old=serial;s.Put8(Semantics.Cpu,Field(40));
                 Marshal.Copy(box+120,s.Buf,Semantics.Regs,800);s.LoadPc();var ev=cpu.Run(Field(24),Field(32),Field(48)!=0,Field(88));calls++;
                 if(ev==Kind.Illegal && illegal++<4)Console.Error.WriteLine($"[g2] illegal pc={s.Pc:x} word={cpu.Instruction:x8}");

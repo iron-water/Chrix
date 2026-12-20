@@ -47,7 +47,8 @@ internal sealed record MulticoreFlowControlInfo(
     int AdmissionFreeSlots,
     int MinGuestRamMiB,
     int MaxGuestRamMiB,
-    int EstimatedConcurrentDefaultGuests);
+    int EstimatedConcurrentDefaultGuests,
+    int MaxGuestRamMiBAmd64);
 
 internal sealed record MulticoreGuidanceInfo(
     int RecommendedDefaultCpus,
@@ -651,6 +652,7 @@ internal static class HostCapabilities
             AdmissionFreeSlots: adm.FreeSlots,
             MinGuestRamMiB: adm.MinGuestRamMiB,
             MaxGuestRamMiB: adm.MaxGuestRamMiB,
+            MaxGuestRamMiBAmd64: adm.MaxGuestRamMiBAmd64,
             EstimatedConcurrentDefaultGuests: estGuests);
 
         return new MulticoreGuidanceInfo(

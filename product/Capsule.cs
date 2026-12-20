@@ -265,8 +265,9 @@ internal static class Capsule
         if (m.Spec == null) throw new InvalidDataException("missing capsule spec");
         if (m.Spec.Cpus is < 1 or > HostCapabilities.MaxKernelGuestCpus)
             throw new InvalidDataException($"capsule cpus out of range 1..{HostCapabilities.MaxKernelGuestCpus}");
-        if (m.Spec.RamMiB is < Admission.MinGuestRamMiB or > Admission.MaxGuestRamMiB)
-            throw new InvalidDataException($"capsule ramMiB out of range {Admission.MinGuestRamMiB}..{Admission.MaxGuestRamMiB}");
+        int maxRamMiB = Admission.MaxGuestRamMiBFor(m.Architecture);
+        if (m.Spec.RamMiB < Admission.MinGuestRamMiB || m.Spec.RamMiB > maxRamMiB)
+            throw new InvalidDataException($"capsule ramMiB out of range {Admission.MinGuestRamMiB}..{maxRamMiB}");
         if (m.Spec.TimeoutSeconds is < 1 or > 3600)
             throw new InvalidDataException("capsule timeoutSeconds out of range 1..3600");
 
@@ -783,8 +784,9 @@ internal static class Capsule
         int effectiveTimeout = timeoutOverride != 0 ? timeoutOverride : m.Spec.TimeoutSeconds;
         if (effectiveCpus is < 1 or > HostCapabilities.MaxKernelGuestCpus)
             throw new ArgumentException($"cpus must be 1..{HostCapabilities.MaxKernelGuestCpus}");
-        if (effectiveRam is < Admission.MinGuestRamMiB or > Admission.MaxGuestRamMiB)
-            throw new ArgumentException($"ram must be {Admission.MinGuestRamMiB}..{Admission.MaxGuestRamMiB}");
+        int maxRamMiB = Admission.MaxGuestRamMiBFor(m.Architecture);
+        if (effectiveRam < Admission.MinGuestRamMiB || effectiveRam > maxRamMiB)
+            throw new ArgumentException($"ram must be {Admission.MinGuestRamMiB}..{maxRamMiB}");
         if (effectiveMode is not ("jit" or "interp"))
             throw new ArgumentException("mode must be jit or interp");
         if (effectiveTimeout is < 1 or > 3600)

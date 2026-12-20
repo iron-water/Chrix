@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // F2.3: Agent command-level CoW branching (single & parallel fan-out), whole-disk cold snapshot
 // time-travel rollback, atomic winning-branch promotion, and handle-safe discard/prune cleanup.
-// Strictly honors docs/design/hot-restore.md: stopped cold-disk snapshots + ReFS block-clone /
-// NTFS sparse-range clone + existing WarmWorkerPool/overlayfs. Zero unsafe code, zero Fiber state.
+// Cold branches clone a stopped overlay. Live branches use an immutable image owned
+// by the source broker, then start an isolated worker with private memory views.
 // Fan-out parallelism is at the environment level: every branch is an independent guest carrying
 // its own vCPU count (1..8, default 1) instead of splitting one guest across single-core stand-ins.
 // See docs/adr/0016-smp-is-not-up-only.md.
+using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -51,7 +53,7 @@ internal static class Branching
         RejectLink(f);
         var rec = Workspace.Read<BranchRecord>(f);
         if (rec.Version != RecordVersion || rec.Name != Workspace.Name(branchName)
-            || rec.BaseKind is not ("env" or "snapshot" or "template")
+            || rec.BaseKind is not ("env" or "snapshot" or "template" or "live")
             || rec.Architecture is not ("arm64" or "amd64")
             || string.IsNullOrWhiteSpace(rec.Parent)
             || string.IsNullOrWhiteSpace(rec.Group))
@@ -351,7 +353,7 @@ internal static class Branching
 
         string srcName = Workspace.Name(source);
         var inst = Workspace.Get(srcName, expectedParentId);
-        uint defRam = inst.DefaultRam is >= Admission.MinGuestRamMiB and <= Admission.MaxGuestRamMiB
+        uint defRam = inst.DefaultRam >= Admission.MinGuestRamMiB && inst.DefaultRam <= Admission.MaxGuestRamMiBFor(inst.Architecture)
             ? inst.DefaultRam
             : (inst.Lightweight ? 64u : 512u);
         uint defCpus = inst.DefaultCpus is >= 1 and <= HostCapabilities.MaxKernelGuestCpus ? inst.DefaultCpus : 1u;
@@ -534,8 +536,6 @@ internal static class Branching
         if (profile is not ("restricted" or "trusted"))
             throw new ArgumentException("unknown profile");
         if (profile == "restricted") offline = true;
-        if (ram != 0 && ram is < Admission.MinGuestRamMiB or > Admission.MaxGuestRamMiB)
-            throw new ArgumentException($"RAM must be {Admission.MinGuestRamMiB}..{Admission.MaxGuestRamMiB} MiB");
         if (cpus != 0 && cpus is < 1 or > HostCapabilities.MaxKernelGuestCpus)
             throw new ArgumentException($"CPUs must be 1..{HostCapabilities.MaxKernelGuestCpus}");
 
@@ -562,6 +562,10 @@ internal static class Branching
             ? Workspace.AcquireLease(Workspace.Name(source))
             : null;
         var spec = ResolveSource(source, fromSnapshot, fromTemplate, verifyHash, expectedParentId);
+        // RAM ceiling follows the resolved source architecture: amd64 up to 8 GiB, arm64 stays at 1536 MiB.
+        int maxRamMiB = Admission.MaxGuestRamMiBFor(spec.Architecture);
+        if (ram != 0 && (ram < Admission.MinGuestRamMiB || ram > maxRamMiB))
+            throw new ArgumentException($"RAM must be {Admission.MinGuestRamMiB}..{maxRamMiB} MiB");
 
         bool effLight = lightweight ?? spec.Lightweight;
         uint effRam = ram != 0 ? ram : (effLight ? Math.Min(spec.DefaultRam, 64u) : spec.DefaultRam);
@@ -1005,6 +1009,25 @@ internal static class Branching
                     using var pLease = Workspace.AcquireLease(parentEnv);
                     string pDir = Workspace.ExistingDir(parentEnv);
                     CleanCreatingUnder(Path.Combine(pDir, "snapshots"), cleanedResidue);
+                    string hotDir = Path.Combine(pDir, "hot");
+                    if (Directory.Exists(hotDir))
+                    {
+                        try
+                        {
+                            RejectLink(hotDir);
+                            foreach (string f in Directory.EnumerateFiles(hotDir, ".hot-*.tmp"))
+                            {
+                                try
+                                {
+                                    RejectLink(f);
+                                    File.Delete(f);
+                                    cleanedResidue.Add($"{parentEnv}/hot/{Path.GetFileName(f)}");
+                                }
+                                catch (IOException) { }
+                            }
+                        }
+                        catch (IOException) { }
+                    }
                     foreach (string f in Directory.EnumerateFiles(pDir))
                     {
                         string leaf = Path.GetFileName(f);
@@ -1036,4 +1059,69 @@ internal static class Branching
             pruneMs = ElapsedMs(t0),
         };
     }
+
+    internal static object HotCheckpoint(string envName,string label,string? expectedId=null)
+    {
+        var source=Workspace.Get(envName,expectedId);
+        return LiveCli.Request(source,"live-checkpoint",Workspace.Name(label),120);
+    }
+
+    internal static object HotFork(string source,string branchName,string? label=null,string? expectedId=null)
+    {
+        var parent=Workspace.Get(source,expectedId);
+        Workspace.Name(branchName);
+        if(Directory.Exists(Workspace.Dir(branchName)))throw new IOException("branch already exists");
+        long start=Stopwatch.GetTimestamp();
+        bool ephemeral=label==null;
+        label??="fork-"+Guid.NewGuid().ToString("N");
+        _=HotCheckpoint(source,label,parent.Id);
+        try{return RestoreLive(parent,label,branchName,start);}
+        finally{
+            // The child keeps private section views. An unnamed fork does not
+            // leave a full persistent image for every task in the parent.
+            if(ephemeral&&Workspace.Get(source,parent.Id).Id==parent.Id){
+                try{HotMachineStore.RemoveOwned(HotMachineStore.PathFor(Workspace.ExistingDir(source),label));}
+                catch(IOException e){Console.Error.WriteLine("[live] retained fork image: "+e.Message);}
+            }
+        }
+    }
+
+    internal static object HotRestore(string source,string label,string target,string? expectedId=null)
+        =>RestoreLive(Workspace.Get(source,expectedId),Workspace.Name(label),Workspace.Name(target),Stopwatch.GetTimestamp());
+
+    static object RestoreLive(Instance parent,string label,string target,long start)
+    {
+        var m=HotMachineStore.Load(parent,label);
+        string dir=HotMachineStore.PathFor(Workspace.ExistingDir(parent.Name),label);
+        _=HotMachineStore.State(dir,m);
+        var meta=Workspace.New(target,m.RootSha,"restricted",null,false,[]) with{
+            Architecture="amd64",DefaultRam=m.RamMiB,DefaultCpus=m.Cpus,Lightweight=parent.Lightweight};
+        string final=Workspace.Dir(target),stage=Workspace.Stage(final),backend;
+        try{
+            using(var src=HotMachineStore.OpenBank(Path.Combine(dir,"overlay.ext4"),m.DiskBytes,m.DiskSha))
+            using(var dst=new FileStream(Path.Combine(stage,"overlay.ext4"),FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None)){
+                backend=DiskCopy.Copy(src,dst);dst.Flush(true);
+                if(dst.Length!=m.DiskBytes)throw new IOException("short live overlay clone");
+            }
+            Workspace.CheckExt4Superblock(Path.Combine(stage,"overlay.ext4"));
+            var branch=new BranchRecord(RecordVersion,target,parent.Name,parent.Id,"live",label,"live-"+target,
+                "amd64",m.RootSha,m.DiskBytes,null,backend,DateTime.UtcNow.ToString("O"));
+            Workspace.Write(Path.Combine(stage,"environment.json"),meta);
+            Workspace.Write(Path.Combine(stage,"branch.json"),branch);
+            Directory.Move(stage,final);
+        }catch{Workspace.RemoveStage(stage);throw;}
+        try{
+            var child=LiveCli.StartDetached(meta,new(parent.Name,parent.Id,label));
+            return new{environment=target,branch=target,instanceId=meta.Id,parent=parent.Name,checkpoint=label,label,
+                processState=child.GetProperty("restored").GetBoolean(),root=HotMachineStore.GuestRoot,backend="native-section-cow",
+                diskBackend=backend,cpus=m.Cpus,ramBytes=(long)m.RamMiB<<20,readyMs=ElapsedMs(start),grantsRebound=false};
+        }catch{
+            if(Workspace.IsIdle(target)&&Workspace.Get(target,meta.Id).Id==meta.Id)
+                _=Discard(target,false,parent.Name,parent.Id);
+            throw;
+        }
+    }
+
+    internal static List<object> HotSnapshots(string envName,string? expectedId=null)
+        =>HotMachineStore.List(Workspace.Get(envName,expectedId));
 }

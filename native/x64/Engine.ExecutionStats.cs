@@ -9,6 +9,16 @@ internal sealed partial class Cpu
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     delegate int ExecutionStatsFn(uint vcpu, [Out] ulong[]? counters, uint slots, [Out] ulong[]? pages, uint pageCount);
     ExecutionStatsFn? executionStats;
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int HintStatsFn(uint vcpu, [Out] ulong[] counters, uint count);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate void FinishMissFn();
+
+    internal void FinishMissPublication()
+    {
+        if (aotLib != null && NativeLibrary.TryGetExport(aotLib.Handle, "chrix_aot_miss_finish_v1", out nint fn))
+            Marshal.GetDelegateForFunctionPointer<FinishMissFn>(fn)();
+    }
 
     internal void StartExecutionStats()
     {
@@ -24,7 +34,8 @@ internal sealed partial class Cpu
         ulong total = 0, aot = 0, dynjit = 0, block = 0, il = 0, managedReturns = 0;
         ulong[] exits = new ulong[9], local = new ulong[9];
         ulong[]? pages = null;
-        bool complete = true;
+        bool complete = true, hasHints = false;
+        ulong[] hints = new ulong[5], hintLocal = new ulong[5];
         foreach (Cpu? cpu in cpus)
         {
             if (cpu == null) continue;
@@ -37,12 +48,19 @@ internal sealed partial class Cpu
             cpu.aotLib.DynJitStats(cpu.VcpuId, out _, out ulong steps, out _, out _);
             dynjit += steps;
             // The DLL owns a single physical-page histogram shared by all vCPUs.
-            ulong[]? output = pages == null ? new ulong[cpu.M.Ram.End >> 12] : null;
+            // W4: End is a 64-bit byte address; the page histogram is bounded by 8192 MiB (2M entries).
+            ulong[]? output = pages == null ? new ulong[checked((int)(cpu.M.Ram.End >> 12))] : null;
             if (cpu.executionStats == null || cpu.executionStats(cpu.VcpuId, local, (uint)local.Length,
                     output, (uint)(output?.Length ?? 0)) != 1)
             {
                 complete = false;
                 continue;
+            }
+            if (NativeLibrary.TryGetExport(cpu.aotLib.Handle, "chrix_aot_exec_hint_stats_v1", out nint readHints) &&
+                Marshal.GetDelegateForFunctionPointer<HintStatsFn>(readHints)(cpu.VcpuId, hintLocal, (uint)hintLocal.Length) == 1)
+            {
+                hasHints = true;
+                for (int i = 0; i < hints.Length; i++) hints[i] += hintLocal[i];
             }
             pages ??= output;
             for (int i = 0; i < exits.Length; ++i) exits[i] += local[i];
@@ -73,6 +91,16 @@ internal sealed partial class Cpu
                 json.WriteEndObject();
                 json.WriteNumber("aotSyncContext", exits[0]);
                 json.WriteNumber("managedReturns", managedReturns);
+                if (hasHints)
+                {
+                    json.WriteStartObject("execHints");
+                    json.WriteNumber("ranges", hints[0]);
+                    json.WriteNumber("invalidated", hints[1]);
+                    json.WriteNumber("queued", hints[2]);
+                    json.WriteNumber("ignored", hints[3]);
+                    json.WriteNumber("fullFlushes", hints[4]);
+                    json.WriteEndObject();
+                }
                 json.WriteStartObject("smcByPage");
                 json.WriteStartObject("pages");
                 ulong writes = 0;
@@ -80,7 +108,7 @@ internal sealed partial class Cpu
                 for (int i = 0; i < pages.Length; ++i)
                 {
                     if (pages[i] == 0) continue;
-                    json.WriteNumber($"0x{i << 12:x}", pages[i]);
+                    json.WriteNumber($"0x{(ulong)i << 12:x}", pages[i]);
                     writes += pages[i];
                     count++;
                 }

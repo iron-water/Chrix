@@ -23,7 +23,7 @@
 #include <immintrin.h>
 #endif
 
-#define AOT_ABI_VERSION        1u
+#define AOT_ABI_VERSION        2u
 #define AOT_DYNJIT_ENTRY_ID    UINT32_MAX
 #define AOT_DYNJIT_RO_ENTRY_ID 0xFFFFFFFEu
 #define AOT_MAX_VCPUS          16u
@@ -38,7 +38,7 @@
 #define AOT_PC_SET_MASK        ((AOT_PC_CACHE_SZ >> 1) - 1u)
 #define AOT_RSB_SIZE           64u
 #define AOT_RSB_MASK           (AOT_RSB_SIZE - 1u)
-#define AOT_MAX_PAGES          (1536u * 256u) /* 1536 MiB / 4 KiB = 393216 pages */
+#define AOT_MAX_PAGES          (8192u * 256u) /* aperture ceiling. Allocate only registered frames. */
 #define AOT_MAX_COMPILED_PAGES 16384u
 #define AOT_MAX_MODS           32u
 #define AOT_MAX_CALL_DEPTH     24u
@@ -101,9 +101,7 @@ typedef struct AotState {
     uint64_t pgd;
     uint64_t serial;
     uint64_t ram_origin;
-    uint32_t ram_first;
-    uint32_t ram_end;
-    uint32_t ram_zero;
+    uint32_t legacy_first, legacy_end, legacy_zero; /* ABI 1 prefix, ignored by ABI 2 */
     uint32_t smc_count;
     uint32_t new_code_frame;
     uint32_t v3_active;
@@ -113,8 +111,9 @@ typedef struct AotState {
     uint64_t aot_entries;
     uint64_t aot_fallbacks;
     uint64_t tlb_walks;
+    uint64_t ram_first, ram_end, ram_zero;
 } AotState;
-_Static_assert(sizeof(AotState) == 808 && offsetof(AotState, xmm) == 168 && offsetof(AotState, ymmh) == 424 && offsetof(AotState, budget) == 680 && offsetof(AotState, pgd) == 720 && offsetof(AotState, aot_hits) == 776 && offsetof(AotState, tlb_walks) == 800, "AotState ABI layout");
+_Static_assert(sizeof(AotState) == 832 && offsetof(AotState, ram_first) == 808 && offsetof(AotState, ram_end) == 816 && offsetof(AotState, ram_zero) == 824 && offsetof(AotState, xmm) == 168 && offsetof(AotState, ymmh) == 424 && offsetof(AotState, budget) == 680 && offsetof(AotState, pgd) == 720 && offsetof(AotState, aot_hits) == 776 && offsetof(AotState, tlb_walks) == 800, "AotState ABI layout");
 _Static_assert(offsetof(AotState, vcpu_id) == 772, "vcpu_id offset is read by native/g3/shim-device.c g3_aot_run");
 
 typedef struct AotCtx AotCtx;
@@ -156,7 +155,7 @@ typedef struct AotPcCache {
     uint64_t base_va;  /* +8 (raw code ptr when entry_id >= AOT_DYNJIT_RO_ENTRY_ID) */
     union {
         AotFunc  fn;       /* +16: offline AOT fn (entry_id < AOT_DYNJIT_RO_ENTRY_ID) */
-        uint64_t frame_fg; /* +16: ((uint64_t)fg << 32) | frame (entry_id >= AOT_DYNJIT_RO_ENTRY_ID) */
+        uint64_t frame_fg; /* +16: ((uint64_t)fg << 32) | (frame >> 12) (entry_id >= AOT_DYNJIT_RO_ENTRY_ID) */
     };
     uint32_t gen;      /* +24 */
     uint32_t entry_id; /* +28 */
@@ -232,7 +231,7 @@ typedef struct __attribute__((aligned(128))) AotCtx {
     uint16_t    pad16;
     /* 512-entry L1d PMD cache (va >> 21 -> L0 page table frame) cuts 4-level Sv48 walk to 1 load */
     uint64_t    pmd_tag[AOT_PMD_SIZE];   /* 4 KiB */
-    uint32_t    pmd_page[AOT_PMD_SIZE];  /* 2 KiB */
+    uint64_t    pmd_page[AOT_PMD_SIZE];
     /* Verified module base & page epochs for direct intra-module calls */
     uint64_t    mod_base[AOT_MAX_MODS];
     uint16_t    mod_gen[AOT_MAX_MODS];
@@ -249,10 +248,10 @@ typedef struct __attribute__((aligned(128))) AotCtx {
     uint32_t    last_code_mark;
     uint32_t    last_force_recheck;
     uint32_t    last_dyn_epoch;
-    uint32_t    read_frame[AOT_TLB_SIZE];
-    uint32_t    write_frame[AOT_TLB_SIZE];
+    uint64_t    read_frame[AOT_TLB_SIZE];
+    uint64_t    write_frame[AOT_TLB_SIZE];
     uint64_t    exec_tag[AOT_TLB_SIZE];
-    uint32_t    exec_frame[AOT_TLB_SIZE];
+    uint64_t    exec_frame[AOT_TLB_SIZE];
     uint8_t     exec_ro[AOT_TLB_SIZE];
     AotPcCache  pc_cache[AOT_PC_CACHE_SZ];
     AotAsid     asids[AOT_ASID_CAP];
@@ -281,6 +280,9 @@ typedef struct __attribute__((aligned(128))) AotCtx {
     /* Slot 0 counts context synchronizations. Slots 1..8 use the exit ABI. */
     uint64_t    execution_stats[9];
     uint32_t    track_execution;
+    const volatile uint64_t *hint_log;
+    uint64_t hint_seq, hint_dropped, hint_stats[5];
+    uint64_t rsb_epoch;
 } AotCtx;
 
 #define AOT_CTX_RBX_BIAS      ((int32_t)offsetof(AotCtx, read_tlb))
@@ -328,44 +330,37 @@ _Static_assert(offsetof(AotCtx, write_tlb) - offsetof(AotCtx, read_tlb) == AOT_T
 /* Shared across vCPUs: physical frame code bitmap, verified AOT page cache & read-only zero page. */
 #ifdef CHRIX_AOT_DEFINE_RUNTIME
 const uint8_t     g_aot_zero_page[4096];
-static volatile uint64_t g_default_is_code_frame[(AOT_MAX_PAGES >> 6) + 2];
-static volatile uint32_t g_default_frame_gen[AOT_MAX_PAGES + 1];
-volatile uint64_t *g_is_code_frame = g_default_is_code_frame;
-volatile uint64_t g_ro_code_frame[(AOT_MAX_PAGES >> 6) + 2];
-volatile uint32_t *g_frame_gen = g_default_frame_gen;
+volatile uint64_t *g_is_code_frame, *g_ro_code_frame;
+volatile uint32_t *g_frame_gen, *g_frame_page_gen, *g_frame_hash_fg, *g_frame_verified_epoch;
+volatile int32_t *g_frame_page_id;
 volatile uint64_t g_page_write_epoch;
-volatile int32_t  g_frame_page_id[AOT_MAX_PAGES + 1];
-volatile uint32_t g_frame_page_gen[AOT_MAX_PAGES + 1];
 static volatile uint32_t g_default_frame_epochs[2];
 volatile uint32_t *g_frame_epochs = g_default_frame_epochs;
 static uint32_t g_registry_state;
-uint32_t g_registry_pages = AOT_MAX_PAGES;
+uint32_t g_registry_pages;
 volatile uint32_t g_global_ro_smc_epoch;
 volatile uint32_t g_global_force_recheck_epoch;
 volatile uint32_t g_kernel_epoch = 1u;
-volatile uint32_t g_frame_hash_fg[AOT_MAX_PAGES + 1];
-volatile uint32_t g_frame_verified_epoch[AOT_MAX_PAGES + 1];
-uint64_t          g_frame_hash_lo[AOT_MAX_PAGES + 1];
-uint64_t          g_frame_hash_hi[AOT_MAX_PAGES + 1];
-AotCtx            g_ctxs[AOT_MAX_VCPUS];
-static uint64_t   g_smc_pages[AOT_MAX_PAGES];
+uint64_t *g_frame_hash_lo, *g_frame_hash_hi;
+AotCtx g_ctxs[AOT_MAX_VCPUS];
+static uint64_t *g_smc_pages;
 #else
 extern const uint8_t     g_aot_zero_page[4096];
 extern volatile uint64_t *g_is_code_frame;
-extern volatile uint64_t g_ro_code_frame[(AOT_MAX_PAGES >> 6) + 2];
+extern volatile uint64_t *g_ro_code_frame;
 extern volatile uint32_t *g_frame_gen;
 extern volatile uint64_t g_page_write_epoch;
-extern volatile int32_t  g_frame_page_id[AOT_MAX_PAGES + 1];
-extern volatile uint32_t g_frame_page_gen[AOT_MAX_PAGES + 1];
+extern volatile int32_t *g_frame_page_id;
+extern volatile uint32_t *g_frame_page_gen;
 extern volatile uint32_t *g_frame_epochs;
 extern uint32_t g_registry_pages;
 extern volatile uint32_t g_global_ro_smc_epoch;
 extern volatile uint32_t g_global_force_recheck_epoch;
 extern volatile uint32_t g_kernel_epoch;
-extern volatile uint32_t g_frame_hash_fg[AOT_MAX_PAGES + 1];
-extern volatile uint32_t g_frame_verified_epoch[AOT_MAX_PAGES + 1];
-extern uint64_t          g_frame_hash_lo[AOT_MAX_PAGES + 1];
-extern uint64_t          g_frame_hash_hi[AOT_MAX_PAGES + 1];
+extern volatile uint32_t *g_frame_hash_fg;
+extern volatile uint32_t *g_frame_verified_epoch;
+extern uint64_t *g_frame_hash_lo;
+extern uint64_t *g_frame_hash_hi;
 extern AotCtx            g_ctxs[AOT_MAX_VCPUS];
 #endif
 
@@ -377,14 +372,14 @@ static __forceinline AotCtx *aot_ctx(const AotState *st) {
 #define g_global_smc_epoch       (g_frame_epochs[0])
 #define g_global_code_mark_epoch (g_frame_epochs[1])
 
-static __forceinline int aot_is_code_frame(uint32_t frame) {
-    uint32_t pg = frame >> 12;
+static __forceinline int aot_is_code_frame(uint64_t frame) {
+    uint64_t pg = frame >> 12;
     if (pg >= g_registry_pages) return 0;
     return (int)((__atomic_load_n(&g_is_code_frame[pg >> 6], __ATOMIC_ACQUIRE) >> (pg & 63u)) & 1ull);
 }
 
-static __forceinline void aot_set_code_frame(uint32_t frame) {
-    uint32_t pg = frame >> 12;
+static __forceinline void aot_set_code_frame(uint64_t frame) {
+    uint64_t pg = frame >> 12;
     if (pg >= g_registry_pages) return;
     uint64_t bit = 1ull << (pg & 63u);
     uint64_t prev = __atomic_fetch_or(&g_is_code_frame[pg >> 6], bit, __ATOMIC_ACQ_REL);
@@ -394,15 +389,15 @@ static __forceinline void aot_set_code_frame(uint32_t frame) {
     }
 }
 
-static __forceinline void aot_set_ro_code_frame(uint32_t frame) {
-    uint32_t pg = frame >> 12;
+static __forceinline void aot_set_ro_code_frame(uint64_t frame) {
+    uint64_t pg = frame >> 12;
     if (pg >= g_registry_pages) return;
     __atomic_fetch_or(&g_ro_code_frame[pg >> 6], 1ull << (pg & 63u), __ATOMIC_RELEASE);
 }
 
 /* Returns 0=not code, 1=RWX code invalidated, 2=RO-linked code invalidated */
-static __forceinline int aot_clear_code_frame_on_write(uint32_t frame) {
-    uint32_t pg = frame >> 12;
+static __forceinline int aot_clear_code_frame_on_write(uint64_t frame) {
+    uint64_t pg = frame >> 12;
     if (pg >= g_registry_pages) return 0;
     uint64_t bit = 1ull << (pg & 63u);
     uint64_t prev = __atomic_fetch_and(&g_is_code_frame[pg >> 6], ~bit, __ATOMIC_ACQ_REL);
@@ -412,12 +407,13 @@ static __forceinline int aot_clear_code_frame_on_write(uint32_t frame) {
         __atomic_fetch_add(&g_page_write_epoch, 1ULL, __ATOMIC_RELEASE);
         __atomic_store_n(&g_frame_page_id[pg], 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_frame_hash_fg[pg], 0u, __ATOMIC_RELEASE);
-        __atomic_fetch_add(&g_global_smc_epoch, 1u, __ATOMIC_RELEASE);
-        if (prev_ro & bit) {
-            __atomic_fetch_add(&g_global_ro_smc_epoch, 1u, __ATOMIC_RELEASE);
-            return 2;
+        /* Offline multi-page functions retain their conservative invalidation.
+         * DynJIT links and PC hits are keyed by the target physical page. */
+        if (g_aot_page_count != 0u) {
+            __atomic_fetch_add(&g_global_smc_epoch, 1u, __ATOMIC_RELEASE);
+            if (prev_ro & bit) __atomic_fetch_add(&g_global_ro_smc_epoch, 1u, __ATOMIC_RELEASE);
         }
-        return 1;
+        return (prev_ro & bit) ? 2 : 1;
     }
     return 0;
 }
@@ -557,9 +553,9 @@ static __forceinline AotHash128 aot_hash_page_128(const uint8_t *p) {
     return out;
 }
 
-static __attribute__((noinline)) void aot_record_code_frame_hash(const AotState *st, uint32_t frame) {
-    uint32_t pg = frame >> 12;
-    if (pg >= AOT_MAX_PAGES || frame == st->ram_zero || frame < st->ram_first || (uint64_t)frame + 4096ULL > st->ram_end) return;
+static __attribute__((noinline)) void aot_record_code_frame_hash(const AotState *st, uint64_t frame) {
+    uint64_t pg = frame >> 12;
+    if (pg >= g_registry_pages || frame == st->ram_zero || frame < st->ram_first || (uint64_t)frame + 4096ULL > st->ram_end) return;
     uint32_t cur_ke = __atomic_load_n(&g_kernel_epoch, __ATOMIC_ACQUIRE);
     uint32_t fg = __atomic_load_n(&g_frame_gen[pg], __ATOMIC_ACQUIRE);
     AotHash128 h = aot_hash_page_128((const uint8_t *)(uintptr_t)st->ram_origin + frame);
@@ -570,7 +566,7 @@ static __attribute__((noinline)) void aot_record_code_frame_hash(const AotState 
     __atomic_store_n(&g_frame_hash_fg[pg], aot_hash_tag(fg), __ATOMIC_RELEASE);
 }
 
-static __attribute__((noinline)) void aot_check_code_frame_fresh_slow(const AotState *st, AotCtx *ctx, uint32_t frame, uint32_t pg, uint32_t cur_ke) {
+static __attribute__((noinline)) void aot_check_code_frame_fresh_slow(const AotState *st, AotCtx *ctx, uint64_t frame, uint32_t pg, uint32_t cur_ke) {
     if (frame == st->ram_zero || frame < st->ram_first || (uint64_t)frame + 4096ULL > st->ram_end) return;
     uint32_t fg = __atomic_load_n(&g_frame_gen[pg], __ATOMIC_ACQUIRE);
     if (__atomic_load_n(&g_frame_hash_fg[pg], __ATOMIC_ACQUIRE) != aot_hash_tag(fg)) return;
@@ -588,13 +584,13 @@ static __attribute__((noinline)) void aot_check_code_frame_fresh_slow(const AotS
     }
 }
 
-static __forceinline void aot_check_code_frame_fresh(const AotState *st, AotCtx *ctx, uint32_t frame) {
-    uint32_t pg = frame >> 12;
-    if (__builtin_expect(pg >= AOT_MAX_PAGES, 0)) return;
+static __forceinline void aot_check_code_frame_fresh(const AotState *st, AotCtx *ctx, uint64_t frame) {
+    uint64_t pg = frame >> 12;
+    if (__builtin_expect(pg >= g_registry_pages, 0)) return;
     if (!aot_is_code_frame(frame)) return;
     uint32_t cur_ke = __atomic_load_n(&g_kernel_epoch, __ATOMIC_RELAXED);
     if (__builtin_expect(__atomic_load_n(&g_frame_verified_epoch[pg], __ATOMIC_ACQUIRE) == cur_ke, 1)) return;
-    aot_check_code_frame_fresh_slow(st, ctx, frame, pg, cur_ke);
+    aot_check_code_frame_fresh_slow(st, ctx, frame, (uint32_t)pg, cur_ke);
 }
 
 #define AOT_TLB_LOG_MAGIC 0x31424C5458524843ULL /* "CHRXTLB1", native/g2/bridge/adapter.c */
@@ -716,7 +712,7 @@ static void aot_sync_context(AotState *st, AotCtx *ctx, int force_recheck) {
         aot_zero_fast(ctx->write_tlb, sizeof(ctx->write_tlb));
         aot_zero_fast(ctx->exec_tag, sizeof(ctx->exec_tag));
         aot_zero_fast(ctx->pmd_tag, sizeof(ctx->pmd_tag));
-        if (ctx->frame_exec_va) aot_zero_fast(ctx->frame_exec_va, (size_t)AOT_MAX_PAGES * sizeof(uint64_t));
+        if (ctx->frame_exec_va) aot_zero_fast(ctx->frame_exec_va, (size_t)g_registry_pages * sizeof(uint64_t));
         __builtin_memset(ctx->asids, 0, sizeof(ctx->asids));
         ctx->next_gen = 1u;
         ctx->gen = 1u;
@@ -845,7 +841,7 @@ static void aot_sync_context(AotState *st, AotCtx *ctx, int force_recheck) {
                 aot_zero_fast(ctx->write_tlb, sizeof(ctx->write_tlb));
                 aot_zero_fast(ctx->exec_tag, sizeof(ctx->exec_tag));
                 aot_zero_fast(ctx->pmd_tag, sizeof(ctx->pmd_tag));
-                if (ctx->frame_exec_va) aot_zero_fast(ctx->frame_exec_va, (size_t)AOT_MAX_PAGES * sizeof(uint64_t));
+                if (ctx->frame_exec_va) aot_zero_fast(ctx->frame_exec_va, (size_t)g_registry_pages * sizeof(uint64_t));
                 __builtin_memset(ctx->asids, 0, sizeof(ctx->asids));
                 ctx->next_gen = 1u;
                 victim = 0;
@@ -913,7 +909,7 @@ static __forceinline int aot_pages_ok3(const AotCtx *ctx, uint32_t mod_id, uint6
 }
 
 /* Cold preserve_most slow-path helpers (3/4 register args only -> zero stack args, zero tmp spills!) */
-int aot_walk_fast(AotState *st, AotCtx *ctx, uint64_t va, uint32_t access, uint32_t *out_frame);
+int aot_walk_fast(AotState *st, AotCtx *ctx, uint64_t va, uint32_t access, uint64_t *out_frame);
 AOT_COLD_SLOW int aot_read1_slow(AotState *st, AotCtx *ctx, uint64_t va);
 AOT_COLD_SLOW int aot_read2_slow(AotState *st, AotCtx *ctx, uint64_t va);
 AOT_COLD_SLOW int aot_read4_slow(AotState *st, AotCtx *ctx, uint64_t va);
@@ -931,7 +927,7 @@ AOT_COLD_SLOW int aot_write16_slow(AotState *st, AotCtx *ctx, uint64_t va, const
 AOT_COLD_SLOW int aot_read32_slow(AotState *st, AotCtx *ctx, uint64_t va, void *out32);
 AOT_COLD_SLOW int aot_write32_slow(AotState *st, AotCtx *ctx, uint64_t va, const void *in32);
 AOT_COLD_SLOW int aot_probe_write(AotState *st, AotCtx *ctx, uint64_t va, int n);
-int aot_translate_write(AotState *st, AotCtx *ctx, uint64_t va, uint32_t *out_paddr);
+int aot_translate_write(AotState *st, AotCtx *ctx, uint64_t va, uint64_t *out_paddr);
 /* Shared L1i-hot indirect call & musttail jump dispatchers (eliminates ~100 MiB inline pc_cache bloat) */
 int aot_call_ind_dispatch(AotState *st, AotCtx *ctx, uint64_t target_pc, uint32_t unused);
 int aot_jmp_ind_dispatch(AotState *st, AotCtx *ctx, uint64_t target_pc, uint32_t unused);
@@ -1450,10 +1446,10 @@ void *memset(void *dst, int c, size_t n) {
 }
 
 /* Checked Sv48 page table walk with L1d 512-entry PMD cache — exact match with Memory.cs Mmu.TryWalk */
-static __forceinline int aot_walk_inline_ex(AotState *st, AotCtx *ctx, uint64_t va, uint32_t access, uint32_t *out_frame, uint8_t *out_ro, uint64_t *out_pte) {
+static __forceinline int aot_walk_inline_ex(AotState *st, AotCtx *ctx, uint64_t va, uint32_t access, uint64_t *out_frame, uint8_t *out_ro, uint64_t *out_pte) {
     st->tlb_walks++;
     const uint8_t *ram = (const uint8_t *)(uintptr_t)st->ram_origin;
-    uint32_t first = st->ram_first, end = st->ram_end, zero = st->ram_zero;
+    uint64_t first = st->ram_first, end = st->ram_end, zero = st->ram_zero;
     if (__builtin_expect((va >> 48) == 0, 1)) {
         uint64_t need = (access == 0u) ? 0x52ULL : (access == 1u) ? 0xd4ULL : 0x58ULL;
         uint64_t pmd_key = (va >> 21) | ctx->gen_shift;
@@ -1465,7 +1461,7 @@ static __forceinline int aot_walk_inline_ex(AotState *st, AotCtx *ctx, uint64_t 
             int valid_page = (p >= first && p + 4096u <= end && (p & 4095u) == 0);
             if (__builtin_expect((e & 1u) != 0 && (e & 14u) != 0 && (e & need) == need && (e & 6u) != 4u &&
                 (valid_page || (p == zero && access != 1u)), 1)) {
-                *out_frame = (uint32_t)p;
+                *out_frame = p;
                 if (out_ro) *out_ro = ((e & 4u) == 0u) ? 1u : 0u;
                 if (out_pte) *out_pte = e;
                 return 1;
@@ -1475,21 +1471,21 @@ static __forceinline int aot_walk_inline_ex(AotState *st, AotCtx *ctx, uint64_t 
         for (int shift = 39; shift >= 12; shift -= 9) {
             if (p < first || p > end - 4096u || (p & 4095u) != 0) break;
             uint64_t e;
-            __builtin_memcpy(&e, ram + (uint32_t)(p + ((va >> shift) & 511u) * 8u), 8);
+            __builtin_memcpy(&e, ram + p + ((va >> shift) & 511u) * 8u, 8);
             p = ((e >> 10) & 0xfffffffffffULL) << 12;
             if ((e & 1u) == 0) break;
             if ((e & 14u) == 0) {
                 if (shift == 12) break;
                 if (shift == 21 && p >= first && p + 4096u <= end && (p & 4095u) == 0) {
                     ctx->pmd_tag[pmd_idx] = pmd_key;
-                    ctx->pmd_page[pmd_idx] = (uint32_t)p;
+                    ctx->pmd_page[pmd_idx] = p;
                 }
                 continue;
             }
             int valid_page = (p >= first && p + 4096u <= end && (p & 4095u) == 0);
             if (shift != 12 || (e & need) != need || (e & 6u) == 4u ||
                 (!valid_page && !(p == zero && access != 1u))) break;
-            *out_frame = (uint32_t)p;
+            *out_frame = p;
             if (out_ro) *out_ro = ((e & 4u) == 0u) ? 1u : 0u;
             if (out_pte) *out_pte = e;
             return 1;
@@ -1503,22 +1499,22 @@ static __forceinline int aot_walk_inline_ex(AotState *st, AotCtx *ctx, uint64_t 
     return 0;
 }
 
-static __forceinline int aot_walk_inline(AotState *st, AotCtx *ctx, uint64_t va, uint32_t access, uint32_t *out_frame) {
+static __forceinline int aot_walk_inline(AotState *st, AotCtx *ctx, uint64_t va, uint32_t access, uint64_t *out_frame) {
     return aot_walk_inline_ex(st, ctx, va, access, out_frame, NULL, NULL);
 }
 
-int aot_walk_fast(AotState *st, AotCtx *ctx, uint64_t va, uint32_t access, uint32_t *out_frame) {
+int aot_walk_fast(AotState *st, AotCtx *ctx, uint64_t va, uint32_t access, uint64_t *out_frame) {
     return aot_walk_inline(st, ctx, va, access, out_frame);
 }
 
-static __forceinline int aot_translate_read(AotState *st, AotCtx *ctx, uint64_t va, uint32_t *out_paddr) {
+static __forceinline int aot_translate_read(AotState *st, AotCtx *ctx, uint64_t va, uint64_t *out_paddr) {
     uint64_t key = (va >> 12) | ctx->gen_shift;
     uint32_t idx = (uint32_t)key & AOT_TLB_MASK;
     if (__builtin_expect(ctx->read_tlb[idx].tag == key, 1)) {
         *out_paddr = ctx->read_frame[idx] + (uint32_t)(va & 4095u);
         return 1;
     }
-    uint32_t f;
+    uint64_t f;
     uint64_t pte = 0ULL;
     if (!aot_walk_inline_ex(st, ctx, va, 0u, &f, NULL, &pte)) return 0;
     const uint8_t *pg_ptr = (f == st->ram_zero) ? g_aot_zero_page : (((const uint8_t *)(uintptr_t)st->ram_origin) + f);
@@ -1536,14 +1532,14 @@ static __forceinline int aot_translate_read(AotState *st, AotCtx *ctx, uint64_t 
     return 1;
 }
 
-int aot_translate_write(AotState *st, AotCtx *ctx, uint64_t va, uint32_t *out_paddr) {
+int aot_translate_write(AotState *st, AotCtx *ctx, uint64_t va, uint64_t *out_paddr) {
     uint64_t key = (va >> 12) | ctx->gen_shift;
     uint32_t idx = (uint32_t)key & AOT_TLB_MASK;
     if (__builtin_expect(ctx->write_tlb[idx].tag == key, 1)) {
         *out_paddr = ctx->write_frame[idx] + (uint32_t)(va & 4095u);
         return 1;
     }
-    uint32_t f;
+    uint64_t f;
     uint64_t pte = 0ULL;
     if (!aot_walk_inline_ex(st, ctx, va, 1u, &f, NULL, &pte)) return 0;
     uintptr_t delta = (uintptr_t)(((uint8_t *)(uintptr_t)st->ram_origin) + f) - (uintptr_t)(va & ~4095ULL);
@@ -1562,7 +1558,7 @@ int aot_translate_write(AotState *st, AotCtx *ctx, uint64_t va, uint32_t *out_pa
     return 1;
 }
 
-static __forceinline int aot_translate_exec_ro(AotState *st, AotCtx *ctx, uint64_t va, uint32_t *out_frame, uint8_t *out_ro) {
+static __forceinline int aot_translate_exec_ro(AotState *st, AotCtx *ctx, uint64_t va, uint64_t *out_frame, uint8_t *out_ro) {
     uint64_t key = (va >> 12) | ctx->gen_shift;
     uint32_t idx = (uint32_t)key & AOT_TLB_MASK;
     if (__builtin_expect(ctx->exec_tag[idx] == key, 1)) {
@@ -1570,7 +1566,7 @@ static __forceinline int aot_translate_exec_ro(AotState *st, AotCtx *ctx, uint64
         if (out_ro) *out_ro = ctx->exec_ro[idx];
         return 1;
     }
-    uint32_t f;
+    uint64_t f;
     uint8_t ro = 0u;
     uint64_t pte = 0ULL;
     if (!aot_walk_inline_ex(st, ctx, va, 2u, &f, &ro, &pte)) return 0;
@@ -1585,8 +1581,8 @@ static __forceinline int aot_translate_exec_ro(AotState *st, AotCtx *ctx, uint64
         ctx->read_tlb[idx].delta = (uintptr_t)pg_ptr - (uintptr_t)(va & ~4095ULL);
         ctx->read_frame[idx] = f;
     }
-    if (ctx->frame_exec_va != NULL && (f >> 12) < AOT_MAX_PAGES) {
-        uint32_t fpg = f >> 12;
+    if (ctx->frame_exec_va != NULL && (f >> 12) < g_registry_pages) {
+        uint32_t fpg = (uint32_t)(f >> 12);
         uint64_t cur_tag = ((uint64_t)ctx->gen << 36) | ((va >> 12) & 0xFFFFFFFFFULL);
         uint64_t prev_tag = ctx->frame_exec_va[fpg];
         if ((prev_tag >> 36) == (uint64_t)ctx->gen && prev_tag != cur_tag) {
@@ -1601,7 +1597,7 @@ static __forceinline int aot_translate_exec_ro(AotState *st, AotCtx *ctx, uint64
     return 1;
 }
 
-static __forceinline int aot_translate_exec(AotState *st, AotCtx *ctx, uint64_t va, uint32_t *out_frame) {
+static __forceinline int aot_translate_exec(AotState *st, AotCtx *ctx, uint64_t va, uint64_t *out_frame) {
     return aot_translate_exec_ro(st, ctx, va, out_frame, NULL);
 }
 
@@ -1627,9 +1623,10 @@ __declspec(dllexport) void chrix_aot_prof(uint64_t *out12) {
  * across a context sync. Every frame generation change also bumps the epoch. */
 #if CHRIX_SINGLE_PAGE
 static __forceinline void aot_data_fill(AotState *st, AotCtx *ctx, uint64_t va,
-                                         uint32_t pa, unsigned wr, uint64_t epoch) {
-    uint32_t frame = pa & ~4095u, pg = frame >> 12;
-    if (pg >= AOT_MAX_PAGES || frame == st->ram_zero || frame < st->ram_first ||
+                                         uint64_t pa, unsigned wr, uint64_t epoch) {
+    uint64_t frame = pa & ~4095ULL;
+    uint32_t pg = (uint32_t)(frame >> 12);
+    if (pg >= g_registry_pages || frame == st->ram_zero || frame < st->ram_first ||
         (uint64_t)frame + 4096u > st->ram_end) return;
     uint32_t gen = __atomic_load_n(&g_frame_gen[pg], __ATOMIC_ACQUIRE);
     if (aot_is_code_frame(frame)) return;
@@ -1645,9 +1642,9 @@ static __forceinline void aot_data_fill(AotState *st, AotCtx *ctx, uint64_t va,
 
 static __forceinline int aot_read_slow_core(AotState *st, AotCtx *ctx, uint64_t va, int n, uint64_t *out) {
     const uint8_t *ram = (const uint8_t *)(uintptr_t)st->ram_origin;
-    uint32_t zero = st->ram_zero;
+    uint64_t zero = st->ram_zero;
     if (n == 1 || (int)(va & 4095u) + n <= 4096) {
-        uint32_t p;
+        uint64_t p;
 #if CHRIX_SINGLE_PAGE
         uint64_t epoch = __atomic_load_n(&g_page_write_epoch, __ATOMIC_ACQUIRE);
 #endif
@@ -1655,7 +1652,7 @@ static __forceinline int aot_read_slow_core(AotState *st, AotCtx *ctx, uint64_t 
 #if CHRIX_SINGLE_PAGE
         if ((va & (uint64_t)(n - 1)) == 0) aot_data_fill(st, ctx, va, p, 0, epoch);
 #endif
-        if ((p & ~4095u) == zero) { *out = 0; return 1; }
+        if ((p & ~4095ULL) == zero) { *out = 0; return 1; }
         uint64_t v = 0;
         __builtin_memcpy(&v, ram + p, (size_t)n);
         *out = v;
@@ -1663,9 +1660,9 @@ static __forceinline int aot_read_slow_core(AotState *st, AotCtx *ctx, uint64_t 
     }
     uint64_t v = 0;
     for (int i = 0; i < n; i++) {
-        uint32_t pi;
+        uint64_t pi;
         if (!aot_translate_read(st, ctx, va + (uint64_t)i, &pi)) return 0;
-        uint8_t b = ((pi & ~4095u) == zero) ? 0u : ram[pi];
+        uint8_t b = ((pi & ~4095ULL) == zero) ? 0u : ram[pi];
         v |= (uint64_t)b << (i * 8);
     }
     *out = v;
@@ -1755,10 +1752,11 @@ AOT_COLD_SLOW int aot_stk_read4_slow(AotState *st, AotCtx *ctx, uint64_t va) {
     return 1;
 }
 
-static int aot_write_commit_smc(AotState *st, AotCtx *ctx, uint32_t frame) {
+static int aot_write_commit_smc(AotState *st, AotCtx *ctx, uint64_t frame) {
     int smc_kind = aot_clear_code_frame_on_write(frame);
     if (__builtin_expect(smc_kind != 0, 0)) {
         st->smc_count++;
+        if (g_aot_page_count == 0u) ctx->last_smc = st->smc_count;
         if (__builtin_expect(ctx->track_execution, 0))
             __atomic_fetch_add(&g_smc_pages[frame >> 12], 1ULL, __ATOMIC_RELAXED);
         st->fault_va = frame;
@@ -1773,7 +1771,7 @@ static int aot_write_commit_smc(AotState *st, AotCtx *ctx, uint32_t frame) {
 static __forceinline int aot_write_slow_core(AotState *st, AotCtx *ctx, uint64_t va, int n, uint64_t v) {
     uint8_t *ram = (uint8_t *)(uintptr_t)st->ram_origin;
     if (n == 1 || (int)(va & 4095u) + n <= 4096) {
-        uint32_t p;
+        uint64_t p;
 #if CHRIX_SINGLE_PAGE
         uint64_t epoch = __atomic_load_n(&g_page_write_epoch, __ATOMIC_ACQUIRE);
         if (ctx->last_code_mark != __atomic_load_n(&g_global_code_mark_epoch, __ATOMIC_ACQUIRE))
@@ -1784,19 +1782,19 @@ static __forceinline int aot_write_slow_core(AotState *st, AotCtx *ctx, uint64_t
         if ((va & (uint64_t)(n - 1)) == 0) aot_data_fill(st, ctx, va, p, 1, epoch);
 #endif
         __builtin_memcpy(ram + p, &v, (size_t)n);
-        return aot_write_commit_smc(st, ctx, p & ~4095u);
+        return aot_write_commit_smc(st, ctx, p & ~4095ULL);
     }
-    uint32_t p1, p2;
+    uint64_t p1, p2;
     if (!aot_translate_write(st, ctx, va, &p1) ||
         !aot_translate_write(st, ctx, (va | 4095ULL) + 1ULL, &p2))
         return AOT_WR_FAULT;
     for (int i = 0; i < n; i++) {
-        uint32_t pi;
+        uint64_t pi;
         aot_translate_write(st, ctx, va + (uint64_t)i, &pi);
         ram[pi] = (uint8_t)(v >> (i * 8));
     }
-    int s1 = aot_write_commit_smc(st, ctx, p1 & ~4095u);
-    int s2 = aot_write_commit_smc(st, ctx, p2 & ~4095u);
+    int s1 = aot_write_commit_smc(st, ctx, p1 & ~4095ULL);
+    int s2 = aot_write_commit_smc(st, ctx, p2 & ~4095ULL);
     return (s1 == AOT_WR_SMC || s2 == AOT_WR_SMC) ? AOT_WR_SMC : AOT_WR_OK;
 }
 
@@ -1892,7 +1890,7 @@ AOT_COLD_SLOW int aot_read16_slow(AotState *st, AotCtx *ctx, uint64_t va, void *
 }
 
 AOT_COLD_SLOW int aot_write16_slow(AotState *st, AotCtx *ctx, uint64_t va, const void *in16) {
-    uint32_t p1, p2;
+    uint64_t p1, p2;
     if (!aot_translate_write(st, ctx, va, &p1)) return AOT_WR_FAULT;
     if ((va & 4095u) > 4080u && !aot_translate_write(st, ctx, (va | 4095ULL) + 1ULL, &p2)) return AOT_WR_FAULT;
     uint64_t a, b;
@@ -1914,7 +1912,7 @@ AOT_COLD_SLOW int aot_read32_slow(AotState *st, AotCtx *ctx, uint64_t va, void *
 }
 
 AOT_COLD_SLOW int aot_write32_slow(AotState *st, AotCtx *ctx, uint64_t va, const void *in32) {
-    uint32_t p1, p2;
+    uint64_t p1, p2;
     if (!aot_translate_write(st, ctx, va, &p1)) return AOT_WR_FAULT;
     if ((va & 4095u) > 4064u && !aot_translate_write(st, ctx, (va | 4095ULL) + 1ULL, &p2)) return AOT_WR_FAULT;
     uint64_t q[4];
@@ -1929,7 +1927,7 @@ AOT_COLD_SLOW int aot_write32_slow(AotState *st, AotCtx *ctx, uint64_t va, const
 }
 
 AOT_COLD_SLOW int aot_probe_write(AotState *st, AotCtx *ctx, uint64_t va, int n) {
-    uint32_t p;
+    uint64_t p;
     if (!aot_translate_write(st, ctx, va, &p)) return 0;
     if ((int)(va & 4095u) + n > 4096 && !aot_translate_write(st, ctx, (va | 4095ULL) + 1ULL, &p)) return 0;
     return 1;
@@ -2007,9 +2005,9 @@ static int32_t aot_lookup_page_sha(const uint8_t sha[32]) {
     }
 }
 
-static int32_t aot_verify_frame(AotState *st, uint32_t frame, int *needs_mark_code) {
-    uint32_t pg = frame >> 12;
-    if (pg >= AOT_MAX_PAGES || frame == st->ram_zero) return -1;
+static int32_t aot_verify_frame(AotState *st, uint64_t frame, int *needs_mark_code) {
+    uint64_t pg = frame >> 12;
+    if (pg >= g_registry_pages || frame == st->ram_zero) return -1;
     uint32_t fg = __atomic_load_n(&g_frame_gen[pg], __ATOMIC_ACQUIRE);
     int32_t cached = __atomic_load_n(&g_frame_page_id[pg], __ATOMIC_ACQUIRE);
     if (cached != 0 && __atomic_load_n(&g_frame_page_gen[pg], __ATOMIC_ACQUIRE) == fg) {
@@ -2040,12 +2038,18 @@ static int32_t aot_verify_frame(AotState *st, uint32_t frame, int *needs_mark_co
 static __forceinline uint32_t aot_pc_set_idx(uint64_t pc) {
     return ((((uint32_t)pc * 0x9e3779b1u) >> 17) & AOT_PC_SET_MASK) << 1;
 }
+static __forceinline int aot_pc_generation_matches(const AotPcCache *e) {
+    if (e->entry_id < AOT_DYNJIT_RO_ENTRY_ID) return 1;
+    uint32_t page = (uint32_t)e->frame_fg;
+    return page < g_registry_pages &&
+        (__atomic_load_n(&g_frame_gen[page], __ATOMIC_ACQUIRE) << 2) == ((uint32_t)(e->frame_fg >> 32) & ~3u);
+}
 static __forceinline const AotPcCache *aot_pc_lookup(const AotCtx *ctx, uint64_t pc) {
     uint32_t ge = (uint32_t)ctx->exec_gen;
     uint32_t gr = (uint32_t)ctx->ro_gen;
     const AotPcCache *c = &ctx->pc_cache[aot_pc_set_idx(pc)];
-    if (__builtin_expect(c[0].pc == pc && (c[0].entry_id == AOT_DYNJIT_RO_ENTRY_ID ? c[0].gen == gr : c[0].gen == ge), 1)) return &c[0];
-    if (__builtin_expect(c[1].pc == pc && (c[1].entry_id == AOT_DYNJIT_RO_ENTRY_ID ? c[1].gen == gr : c[1].gen == ge), 1)) return &c[1];
+    if (__builtin_expect(c[0].pc == pc && (c[0].entry_id == AOT_DYNJIT_RO_ENTRY_ID ? c[0].gen == gr : c[0].gen == ge) && aot_pc_generation_matches(&c[0]), 1)) return &c[0];
+    if (__builtin_expect(c[1].pc == pc && (c[1].entry_id == AOT_DYNJIT_RO_ENTRY_ID ? c[1].gen == gr : c[1].gen == ge) && aot_pc_generation_matches(&c[1]), 1)) return &c[1];
     return NULL;
 }
 static __forceinline int aot_pc_ent_valid(const AotPcCache *e, uint32_t ge, uint32_t gr) {
@@ -2066,11 +2070,11 @@ static __forceinline void aot_pc_put_ex(AotCtx *ctx, uint64_t pc, uint64_t base_
 static __forceinline void aot_pc_put(AotCtx *ctx, uint64_t pc, uint64_t base_va, AotFunc fn, uint32_t entry_id) {
     aot_pc_put_ex(ctx, pc, base_va, fn, entry_id, (uint32_t)ctx->exec_gen);
 }
-static __forceinline void aot_pc_put_dyn(AotCtx *ctx, uint64_t pc, void *code, uint32_t frame, uint32_t fg, uint8_t ro) {
+static __forceinline void aot_pc_put_dyn(AotCtx *ctx, uint64_t pc, void *code, uint64_t frame, uint32_t fg, uint8_t ro) {
     uint32_t ge = (uint32_t)ctx->exec_gen, gr = (uint32_t)ctx->ro_gen;
     uint32_t eid = ro ? AOT_DYNJIT_RO_ENTRY_ID : AOT_DYNJIT_ENTRY_ID;
     uint32_t g = ro ? gr : ge;
-    uint64_t ffg = ((uint64_t)fg << 32) | (uint64_t)frame;
+    uint64_t ffg = ((uint64_t)fg << 32) | (frame >> 12);
     uint64_t bva = (uint64_t)(uintptr_t)code;
     AotPcCache *c = &ctx->pc_cache[aot_pc_set_idx(pc)];
     if (c[0].pc == pc || !aot_pc_ent_valid(&c[0], ge, gr)) {
@@ -2085,6 +2089,7 @@ static __forceinline void aot_pc_put_dyn(AotCtx *ctx, uint64_t pc, void *code, u
 
 /* Checked online native x86-64 DynJIT engine (handles V8 RWX JS & uncovered pages!) */
 #include "aot_dynjit.h"
+#include "aot_exec_hints.h"
 
 static __forceinline AotFunc aot_pc_fn(const AotPcCache *c) {
     if (c->entry_id >= AOT_DYNJIT_RO_ENTRY_ID)
@@ -2092,7 +2097,8 @@ static __forceinline AotFunc aot_pc_fn(const AotPcCache *c) {
     return c->fn;
 }
 
-static __attribute__((noinline)) int aot_dispatch_dynjit_or_fb(AotState *st, AotCtx *ctx, uint64_t pc, uint32_t frame) {
+static __attribute__((noinline)) int aot_dispatch_dynjit_or_fb(AotState *st, AotCtx *ctx, uint64_t pc, uint32_t page) {
+    uint64_t frame = (uint64_t)page << 12;
     if (g_dyn_enabled && frame != st->ram_zero) {
         if (!aot_is_code_frame(frame)) {
             aot_set_code_frame(frame);
@@ -2104,7 +2110,7 @@ static __attribute__((noinline)) int aot_dispatch_dynjit_or_fb(AotState *st, Aot
             uint32_t tidx = (uint32_t)((pc >> 12) & AOT_TLB_MASK);
             uint8_t is_ro = (ctx->exec_tag[tidx] == ((pc >> 12) | ctx->gen_shift) && ctx->exec_ro[tidx] != 0u) ? 1u : 0u;
             if (is_ro) aot_set_ro_code_frame(frame);
-            uint32_t fg = dyn_make_fg(frame >> 12, st->v3_active, is_ro);
+            uint32_t fg = dyn_make_fg((uint32_t)(frame >> 12), st->v3_active, is_ro);
             aot_pc_put_dyn(ctx, pc, code, frame, fg, is_ro);
             st->aot_entries++;
             AOT_MUSTTAIL return aot_dynjit_run_trampoline(st, ctx, (uint64_t)(uintptr_t)code, is_ro ? AOT_DYNJIT_RO_ENTRY_ID : AOT_DYNJIT_ENTRY_ID);
@@ -2119,19 +2125,19 @@ static __attribute__((noinline)) int aot_dispatch_dynjit_or_fb(AotState *st, Aot
 static __attribute__((noinline)) int aot_dispatch_slow_tail(AotState *st, AotCtx *ctx, uint64_t pc, uint32_t unused) {
     (void)unused;
     st->rip = pc;
-    uint32_t frame;
+    uint64_t frame;
     if (!aot_translate_exec(st, ctx, pc, &frame)) {
         st->exit_code = AOT_EXIT_FAULT;
         return AOT_EXIT_FAULT;
     }
     if (g_aot_page_count == 0u) {
-        AOT_MUSTTAIL return aot_dispatch_dynjit_or_fb(st, ctx, pc, frame);
+        AOT_MUSTTAIL return aot_dispatch_dynjit_or_fb(st, ctx, pc, (uint32_t)(frame >> 12));
     }
     int need_mark = 0;
     int32_t pidx = aot_verify_frame(st, frame, &need_mark);
     if (need_mark) aot_accept_code_mark(ctx);
     if (pidx < 0) {
-        AOT_MUSTTAIL return aot_dispatch_dynjit_or_fb(st, ctx, pc, frame);
+        AOT_MUSTTAIL return aot_dispatch_dynjit_or_fb(st, ctx, pc, (uint32_t)(frame >> 12));
     }
     const AotPageDesc *pd = &g_aot_pages[pidx];
     uint64_t base_va = (pc & ~4095ULL) - (uint64_t)pd->page_vaddr_off;
@@ -2157,12 +2163,12 @@ static __attribute__((noinline)) int aot_dispatch_slow_tail(AotState *st, AotCtx
         if (fo < mod_off) lo = mid_i + 1u; else hi = mid_i;
     }
     if (!found) {
-        AOT_MUSTTAIL return aot_dispatch_dynjit_or_fb(st, ctx, pc, frame);
+        AOT_MUSTTAIL return aot_dispatch_dynjit_or_fb(st, ctx, pc, (uint32_t)(frame >> 12));
     }
     for (uint32_t sp = found->page_span_lo; sp <= found->page_span_hi; sp++) {
         if ((int32_t)sp == pidx) continue;
         uint64_t sp_va = base_va + (uint64_t)g_aot_pages[sp].page_vaddr_off;
-        uint32_t sp_frame;
+        uint64_t sp_frame;
         if (!aot_translate_exec(st, ctx, sp_va, &sp_frame)) {
             st->aot_fallbacks++;
             st->exit_code = AOT_EXIT_FALLBACK;
@@ -2239,7 +2245,7 @@ int aot_cmpxchg_mem(AotState *st, AotCtx *ctx, uint64_t va, int w, uint64_t *rax
     if (!aot_probe_write(st, ctx, va, w)) return AOT_WR_FAULT;
     uint64_t old = 0;
     if ((va & 4095u) + (uint32_t)w <= 4096u) {
-        uint32_t p;
+        uint64_t p;
         if (!aot_translate_write(st, ctx, va, &p)) return AOT_WR_FAULT;
         uint8_t *ptr = ((uint8_t *)(uintptr_t)st->ram_origin) + p;
         if (w == 8 && (p & 7u) == 0) {
@@ -2259,7 +2265,7 @@ int aot_cmpxchg_mem(AotState *st, AotCtx *ctx, uint64_t va, int w, uint64_t *rax
             int eq = __atomic_compare_exchange_n((uint8_t *)ptr, &exp, (uint8_t)src, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
             old = exp; aot_sub8_f((uint8_t)*rax_io, (uint8_t)old, fl); if (!eq) *rax_io = (*rax_io & ~0xffULL) | (uint8_t)old;
         } else goto slow_cx;
-        return aot_write_commit_smc(st, ctx, p & ~4095u);
+        return aot_write_commit_smc(st, ctx, p & ~4095ULL);
     }
 slow_cx:
     if (!aot_read_slow(st, ctx, va, w, &old)) return AOT_WR_FAULT;
@@ -2281,7 +2287,7 @@ int aot_xadd_mem(AotState *st, AotCtx *ctx, uint64_t va, int w, uint64_t *src_io
     if (!aot_probe_write(st, ctx, va, w)) return AOT_WR_FAULT;
     uint64_t add = *src_io, old = 0;
     if ((va & 4095u) + (uint32_t)w <= 4096u) {
-        uint32_t p;
+        uint64_t p;
         if (!aot_translate_write(st, ctx, va, &p)) return AOT_WR_FAULT;
         uint8_t *ptr = ((uint8_t *)(uintptr_t)st->ram_origin) + p;
         if (w == 8 && (p & 7u) == 0) { old = __atomic_fetch_add((uint64_t *)ptr, add, __ATOMIC_SEQ_CST); aot_add64_f(old, add, fl); *src_io = old; }
@@ -2289,7 +2295,7 @@ int aot_xadd_mem(AotState *st, AotCtx *ctx, uint64_t va, int w, uint64_t *src_io
         else if (w == 2 && (p & 1u) == 0) { old = __atomic_fetch_add((uint16_t *)ptr, (uint16_t)add, __ATOMIC_SEQ_CST); aot_add16_f((uint16_t)old, (uint16_t)add, fl); *src_io = (*src_io & ~0xffffULL) | (uint16_t)old; }
         else if (w == 1) { old = __atomic_fetch_add((uint8_t *)ptr, (uint8_t)add, __ATOMIC_SEQ_CST); aot_add8_f((uint8_t)old, (uint8_t)add, fl); *src_io = (*src_io & ~0xffULL) | (uint8_t)old; }
         else goto fallback_xadd;
-        return aot_write_commit_smc(st, ctx, p & ~4095u);
+        return aot_write_commit_smc(st, ctx, p & ~4095ULL);
     }
 fallback_xadd:
     if (!aot_read_slow(st, ctx, va, w, &old)) return AOT_WR_FAULT;
@@ -2307,7 +2313,7 @@ int aot_xchg_mem(AotState *st, AotCtx *ctx, uint64_t va, int w, uint64_t *reg_io
     if (!aot_probe_write(st, ctx, va, w)) return AOT_WR_FAULT;
     uint64_t val = *reg_io, old = 0;
     if ((va & 4095u) + (uint32_t)w <= 4096u) {
-        uint32_t p;
+        uint64_t p;
         if (!aot_translate_write(st, ctx, va, &p)) return AOT_WR_FAULT;
         uint8_t *ptr = ((uint8_t *)(uintptr_t)st->ram_origin) + p;
         if (w == 8 && (p & 7u) == 0) { old = __atomic_exchange_n((uint64_t *)ptr, val, __ATOMIC_SEQ_CST); *reg_io = old; }
@@ -2315,7 +2321,7 @@ int aot_xchg_mem(AotState *st, AotCtx *ctx, uint64_t va, int w, uint64_t *reg_io
         else if (w == 2 && (p & 1u) == 0) { old = __atomic_exchange_n((uint16_t *)ptr, (uint16_t)val, __ATOMIC_SEQ_CST); *reg_io = (*reg_io & ~0xffffULL) | (uint16_t)old; }
         else if (w == 1) { old = __atomic_exchange_n((uint8_t *)ptr, (uint8_t)val, __ATOMIC_SEQ_CST); *reg_io = (*reg_io & ~0xffULL) | (uint8_t)old; }
         else goto fallback_xchg;
-        return aot_write_commit_smc(st, ctx, p & ~4095u);
+        return aot_write_commit_smc(st, ctx, p & ~4095ULL);
     }
 fallback_xchg:
     if (!aot_read_slow(st, ctx, va, w, &old)) return AOT_WR_FAULT;
@@ -2363,7 +2369,7 @@ int aot_lock_rmw_mem(AotState *st, AotCtx *ctx, uint64_t va, int w, uint32_t op,
     if (!aot_probe_write(st, ctx, va, w)) return AOT_WR_FAULT;
     uint64_t old = 0;
     if ((va & 4095u) + (uint32_t)w <= 4096u) {
-        uint32_t p;
+        uint64_t p;
         if (!aot_translate_write(st, ctx, va, &p)) return AOT_WR_FAULT;
         uint8_t *ptr = ((uint8_t *)(uintptr_t)st->ram_origin) + p;
         if (w == 8 && (p & 7u) == 0) {
@@ -2384,7 +2390,7 @@ int aot_lock_rmw_mem(AotState *st, AotCtx *ctx, uint64_t va, int w, uint32_t op,
             old = cur;
         } else goto slow_rmw;
         aot_rmw_flags(op, w, old, arg, fl);
-        return aot_write_commit_smc(st, ctx, p & ~4095u);
+        return aot_write_commit_smc(st, ctx, p & ~4095ULL);
     }
 slow_rmw:
     if (!aot_read_slow(st, ctx, va, w, &old)) return AOT_WR_FAULT;
@@ -2439,11 +2445,11 @@ int aot_rep_movs(AotState *st, AotCtx *ctx, int w, uint64_t *rdi, uint64_t *rsi,
             if (chunk > cnt) chunk = cnt;
             uint64_t b_rem = lim - done;
             if (chunk > b_rem) chunk = b_rem;
-            uint32_t sp, dp;
+            uint64_t sp, dp;
             if (!aot_translate_read(st, ctx, s, &sp)) { *done_out = done; return AOT_EXIT_FAULT; }
             if (!aot_translate_write(st, ctx, d, &dp)) { *done_out = done; return AOT_EXIT_FAULT; }
             uint8_t *ram = (uint8_t *)(uintptr_t)st->ram_origin;
-            const uint8_t *src_p = ((sp & ~4095u) == st->ram_zero) ? (g_aot_zero_page + (sp & 4095u)) : (ram + sp);
+            const uint8_t *src_p = ((sp & ~4095ULL) == st->ram_zero) ? (g_aot_zero_page + (sp & 4095u)) : (ram + sp);
             uint8_t *dst_p = ram + dp;
             if (src_p < dst_p && (size_t)(dst_p - src_p) < (size_t)chunk) {
                 for (uint64_t i = 0; i < chunk; i++) dst_p[i] = src_p[i];
@@ -2451,7 +2457,7 @@ int aot_rep_movs(AotState *st, AotCtx *ctx, int w, uint64_t *rdi, uint64_t *rsi,
                 aot_fast_memcpy(dst_p, src_p, (size_t)chunk);
             }
             *rsi = s + chunk; *rdi = d + chunk; cnt -= chunk; *rcx = cnt; done += chunk;
-            if (aot_write_commit_smc(st, ctx, dp & ~4095u) == AOT_WR_SMC) {
+            if (aot_write_commit_smc(st, ctx, dp & ~4095ULL) == AOT_WR_SMC) {
                 *done_out = done;
                 return AOT_EXIT_SMC;
             }
@@ -2487,11 +2493,11 @@ int aot_rep_stos(AotState *st, AotCtx *ctx, int w, uint64_t *rdi, uint64_t rax, 
             if (chunk > cnt) chunk = cnt;
             uint64_t b_rem = lim - done;
             if (chunk > b_rem) chunk = b_rem;
-            uint32_t dp;
+            uint64_t dp;
             if (!aot_translate_write(st, ctx, d, &dp)) { *done_out = done; return AOT_EXIT_FAULT; }
             aot_fast_memset(((uint8_t *)(uintptr_t)st->ram_origin) + dp, val, (size_t)chunk);
             *rdi = d + chunk; cnt -= chunk; *rcx = cnt; done += chunk;
-            if (aot_write_commit_smc(st, ctx, dp & ~4095u) == AOT_WR_SMC) {
+            if (aot_write_commit_smc(st, ctx, dp & ~4095ULL) == AOT_WR_SMC) {
                 *done_out = done;
                 return AOT_EXIT_SMC;
             }
@@ -2749,9 +2755,9 @@ void aot_ucomi_f32(float a, float b, int quiet, uint32_t *fl, uint32_t *mxcsr, i
     *fl = (*fl & ~RFL_ARITH) | f;
 }
 
-static int aot_peek_walk_frame(const AotState *st, const AotCtx *ctx, uint64_t va, uint32_t *out_frame) {
+static int aot_peek_walk_frame(const AotState *st, const AotCtx *ctx, uint64_t va, uint64_t *out_frame) {
     const uint8_t *ram = (const uint8_t *)(uintptr_t)st->ram_origin;
-    uint32_t first = st->ram_first, end = st->ram_end, zero = st->ram_zero;
+    uint64_t first = st->ram_first, end = st->ram_end, zero = st->ram_zero;
     if ((va >> 48) != 0) return 0;
     uint64_t pmd_key = (va >> 21) | ctx->gen_shift;
     uint32_t pmd_idx = (uint32_t)(va >> 21) & AOT_PMD_MASK;
@@ -2761,7 +2767,7 @@ static int aot_peek_walk_frame(const AotState *st, const AotCtx *ctx, uint64_t v
         if ((e & 1u) != 0 && (e & 14u) != 0) {
             uint64_t p = ((e >> 10) & 0xfffffffffffULL) << 12;
             if ((p >= first && p + 4096u <= end && (p & 4095u) == 0) || p == zero) {
-                *out_frame = (uint32_t)p;
+                *out_frame = p;
                 return 1;
             }
         }
@@ -2769,9 +2775,9 @@ static int aot_peek_walk_frame(const AotState *st, const AotCtx *ctx, uint64_t v
     }
     uint64_t p = st->pgd;
     for (int shift = 39; shift >= 12; shift -= 9) {
-        if (p < first || p + 4096u > end || (p & 4095u) != 0) return 0;
+        if (p < first || p > end - 4096u || (p & 4095u) != 0) return 0;
         uint64_t e;
-        __builtin_memcpy(&e, ram + (uint32_t)(p + ((va >> shift) & 511u) * 8u), 8);
+        __builtin_memcpy(&e, ram + p + ((va >> shift) & 511u) * 8u, 8);
         if ((e & 1u) == 0) return 0;
         p = ((e >> 10) & 0xfffffffffffULL) << 12;
         if ((e & 14u) == 0) {
@@ -2780,7 +2786,7 @@ static int aot_peek_walk_frame(const AotState *st, const AotCtx *ctx, uint64_t v
         }
         if (shift != 12) return 0;
         if ((p >= first && p + 4096u <= end && (p & 4095u) == 0) || p == zero) {
-            *out_frame = (uint32_t)p;
+            *out_frame = p;
             return 1;
         }
         return 0;
@@ -2801,7 +2807,7 @@ __declspec(dllexport) int chrix_aot_range_touches_code(AotState *st, uint64_t va
             if (p >= end) break;
             continue;
         }
-        uint32_t frame = 0;
+        uint64_t frame = 0;
         if (ctx->read_tlb[idx].tag == (pg | ctx->gen_shift)) {
             frame = ctx->read_frame[idx];
         } else if (!aot_peek_walk_frame(st, ctx, p, &frame)) {
@@ -2819,6 +2825,43 @@ __declspec(dllexport) int chrix_aot_range_touches_code(AotState *st, uint64_t va
 __declspec(dllexport) uint32_t chrix_aot_abi_version(void) { return AOT_ABI_VERSION; }
 __declspec(dllexport) uint32_t chrix_aot_page_count(void)  { return g_aot_page_count; }
 __declspec(dllexport) uint32_t chrix_aot_entry_count(void) { return g_aot_entry_count; }
+/* A standalone offline translator may run without enabling DynJIT. The
+ * shim supplies the same Windows allocator in that configuration. */
+static DynVAllocFn g_registry_alloc;
+__declspec(dllexport) int chrix_aot_registry_allocator_v2(void *fn) {
+    if (!fn || __atomic_load_n(&g_registry_state, __ATOMIC_ACQUIRE) != 0u) return 0;
+    g_registry_alloc = (DynVAllocFn)(uintptr_t)fn;
+    return 1;
+}
+
+/* One allocation per module. The worker owns the two pinned arrays it binds.
+ * Standalone runners also get their bitmap and generations from this arena. */
+static int aot_alloc_registry(uint32_t pages, int standalone) {
+    DynVAllocFn alloc = g_registry_alloc ? g_registry_alloc : g_dyn_valloc;
+    if (!alloc || !pages || pages > AOT_MAX_PAGES) return 0;
+    const size_t n = (pages + 1u) & ~(size_t)1u;
+    const size_t bitmap = ((n + 63u) / 64u) * sizeof(uint64_t);
+    const size_t bytes = bitmap + n * (4u * sizeof(uint32_t) + 4u * sizeof(uint64_t))
+                       + (standalone ? bitmap + n * sizeof(uint32_t) : 0u);
+    uint8_t *p = (uint8_t *)alloc(NULL, bytes, DYN_MEM_COMMIT | DYN_MEM_RESERVE, DYN_PAGE_READWRITE);
+    if (!p) return 0;
+    g_ro_code_frame = (uint64_t *)p; p += bitmap;
+    g_frame_hash_lo = (uint64_t *)p; p += 8u*n;
+    g_frame_hash_hi = (uint64_t *)p; p += 8u*n;
+    g_smc_pages = (uint64_t *)p; p += 8u*n;
+    g_page_off_bloom = (uint64_t *)p; p += 8u*n;
+    g_frame_page_id = (int32_t *)p; p += 4u*n;
+    g_frame_page_gen = (uint32_t *)p; p += 4u*n;
+    g_frame_hash_fg = (uint32_t *)p; p += 4u*n;
+    g_frame_verified_epoch = (uint32_t *)p; p += 4u*n;
+    if (standalone) {
+        g_is_code_frame = (uint64_t *)p; p += bitmap;
+        g_frame_gen = (uint32_t *)p;
+    }
+    g_registry_pages = pages;
+    return 1;
+}
+
 /* One registry for the lifetime of a worker DLL. Native traces capture frame_gen
  * addresses. Never rebind them after the first walk, compile or execution. */
 __declspec(dllexport) int chrix_aot_bind_frame_registry_v1(volatile uint64_t *bits,
@@ -2829,10 +2872,13 @@ __declspec(dllexport) int chrix_aot_bind_frame_registry_v1(volatile uint64_t *bi
     if (!__atomic_compare_exchange_n(&g_registry_state, &state, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return state == 2u && bits == g_is_code_frame && generations == g_frame_gen &&
                epochs == g_frame_epochs && pages == g_registry_pages;
+    if (!aot_alloc_registry(pages, 0)) {
+        __atomic_store_n(&g_registry_state, 0u, __ATOMIC_RELEASE);
+        return 0;
+    }
     g_is_code_frame = bits;
     g_frame_gen = generations;
     g_frame_epochs = epochs;
-    g_registry_pages = pages;
     __atomic_store_n(&g_registry_state, 2u, __ATOMIC_RELEASE);
     return 1;
 }
@@ -2842,18 +2888,22 @@ __declspec(dllexport) int chrix_aot_bind_frame_registry_v1(volatile uint64_t *bi
 static __forceinline int aot_registry_ready(void) {
     uint32_t state = __atomic_load_n(&g_registry_state, __ATOMIC_ACQUIRE);
     if (__builtin_expect(state == 0u, 0) &&
-        __atomic_compare_exchange_n(&g_registry_state, &state, 3u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;
+        __atomic_compare_exchange_n(&g_registry_state, &state, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        int ok = aot_alloc_registry(1536u * 256u, 1);
+        __atomic_store_n(&g_registry_state, ok ? 3u : 0u, __ATOMIC_RELEASE);
+        return ok;
+    }
     return state >= 2u;
 }
 
 static __forceinline int aot_state_valid(const AotState *st) {
     return st && st->vcpu_id < AOT_MAX_VCPUS && st->ram_origin && aot_registry_ready() &&
-           st->ram_zero < st->ram_first && st->ram_first < st->ram_end && st->ram_end <= (g_registry_pages << 12) &&
+           st->ram_zero < st->ram_first && st->ram_first < st->ram_end && st->ram_end <= ((uint64_t)g_registry_pages << 12) &&
            ((st->ram_first | st->ram_end | st->ram_zero) & 4095u) == 0u;
 }
 
-__declspec(dllexport) void chrix_aot_mark_code_frame(uint32_t vcpu_id, uint32_t frame) {
-    if (vcpu_id >= AOT_MAX_VCPUS || !aot_registry_ready()) return;
+__declspec(dllexport) void chrix_aot_mark_code_frame(uint32_t vcpu_id, uint64_t frame) {
+    if (vcpu_id >= AOT_MAX_VCPUS || !aot_registry_ready() || (frame >> 12) >= g_registry_pages || (frame & 4095u)) return;
     aot_set_code_frame(frame);
     aot_accept_code_mark(&g_ctxs[vcpu_id]);
 }
@@ -2864,8 +2914,8 @@ __declspec(dllexport) void chrix_aot_bind_tlb_log(uint32_t vcpu_id, const volati
 __declspec(dllexport) void chrix_aot_bind_mm_gen(uint32_t vcpu_id, const volatile uint64_t *ptr) {
     if (vcpu_id < AOT_MAX_VCPUS) g_ctxs[vcpu_id].mm_gen_ptr = ptr;
 }
-__declspec(dllexport) void chrix_aot_invalidate_frame(uint32_t frame) {
-    if (!aot_registry_ready() || (frame >> 12) >= g_registry_pages) return;
+__declspec(dllexport) void chrix_aot_invalidate_frame(uint64_t frame) {
+    if (!aot_registry_ready() || (frame >> 12) >= g_registry_pages || (frame & 4095u)) return;
     if (!aot_clear_code_frame_on_write(frame))
         __atomic_fetch_add(&g_page_write_epoch, 1ULL, __ATOMIC_RELEASE);
 }
@@ -2906,35 +2956,58 @@ static __forceinline int aot_context_current(AotState *st, AotCtx *ctx) {
     return 1;
 }
 
-static __forceinline int aot_run_slice(AotState *st) {
+/* A code mark alone only revokes the writable translations. Full context
+ * synchronization is still required for changed address spaces, kernel-wide
+ * invalidation and offline multi-page code. */
+static __forceinline void aot_prepare_slice(AotState *st, AotCtx *ctx, int force) {
+    if (__builtin_expect(!force && aot_context_current(st, ctx), 1)) {
+        uint32_t dirty =
+            (__atomic_load_n(&g_global_smc_epoch, __ATOMIC_ACQUIRE) ^ ctx->last_gsmc) |
+            (__atomic_load_n(&g_global_ro_smc_epoch, __ATOMIC_ACQUIRE) ^ ctx->last_ro_smc) |
+            (__atomic_load_n(&g_global_force_recheck_epoch, __ATOMIC_ACQUIRE) ^ ctx->last_force_recheck) |
+            (st->smc_count ^ ctx->last_smc);
+        if (__builtin_expect(!dirty, 1)) {
+            if (__atomic_load_n(&g_global_code_mark_epoch, __ATOMIC_ACQUIRE) != ctx->last_code_mark)
+                aot_accept_code_mark(ctx);
+            return;
+        }
+    }
+    aot_sync_context(st, ctx, force);
+}
+
+static __forceinline int aot_run_slice(AotState *st, const volatile uint32_t *irq) {
     AOT_PROF_START(_tot);
     AotCtx *ctx = aot_ctx(st);
     uint32_t entry_flags = st->new_code_frame;
     st->new_code_frame = 0u;
-    if (__builtin_expect(entry_flags == 1u && aot_context_current(st, ctx), 1)) {
-        uint32_t dirty =
-            (__atomic_load_n(&g_global_smc_epoch, __ATOMIC_ACQUIRE) ^ ctx->last_gsmc) |
-            (__atomic_load_n(&g_global_ro_smc_epoch, __ATOMIC_ACQUIRE) ^ ctx->last_ro_smc) |
-            (__atomic_load_n(&g_global_code_mark_epoch, __ATOMIC_ACQUIRE) ^ ctx->last_code_mark) |
-            (__atomic_load_n(&g_global_force_recheck_epoch, __ATOMIC_ACQUIRE) ^ ctx->last_force_recheck) |
-            (st->smc_count ^ ctx->last_smc);
-        if (__builtin_expect(dirty != 0u, 0)) aot_sync_context(st, ctx, 0);
-    } else {
+    if (__builtin_expect(entry_flags != 1u, 0)) {
         if ((entry_flags & 1u) == 0u) {
             uint32_t ke = __atomic_add_fetch(&g_kernel_epoch, 1u, __ATOMIC_ACQ_REL);
             if (__builtin_expect(ke == 0u, 0)) {
-                aot_zero_fast((void *)g_frame_verified_epoch, sizeof(g_frame_verified_epoch));
+                aot_zero_fast((void *)g_frame_verified_epoch, (size_t)g_registry_pages * sizeof(*g_frame_verified_epoch));
                 __atomic_store_n(&g_kernel_epoch, 1u, __ATOMIC_RELEASE);
             }
         }
         if ((entry_flags & 2u) != 0u) {
             __atomic_add_fetch(&g_global_force_recheck_epoch, 1u, __ATOMIC_ACQ_REL);
         }
-        aot_sync_context(st, ctx, (entry_flags & 2u) != 0u);
     }
+    st->steps_done = 0;
+    uint64_t dispatch_budget = st->budget;
+redispatch:
+    aot_prepare_slice(st, ctx, (entry_flags & 2u) != 0u);
     dyn_sync_vcpu_on_entry(ctx);
     ctx->call_depth = 0u;
-    st->steps_done = 0;
+    if (ctx->hint_log && (ctx->hint_seq != ctx->hint_log[1] || ctx->hint_dropped != ctx->hint_log[3]))
+        aot_consume_exec_hints(st, ctx);
+    /* The RSB contains return pointers without a physical page key. Discard
+     * only this prediction structure after external code registration/writes. */
+    uint64_t write_seq = __atomic_load_n(&g_page_write_epoch, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(write_seq != ctx->rsb_epoch, 0)) {
+        aot_zero_fast(ctx->rsb, sizeof(ctx->rsb));
+        ctx->rsb_idx = 0;
+        ctx->rsb_epoch = write_seq;
+    }
     st->exit_code = AOT_EXIT_BUDGET;
     uint64_t min_bud = (g_aot_page_count == 0u) ? 128ULL : 512ULL;
     while (st->budget > st->poll_at && st->budget >= min_bud) {
@@ -2956,6 +3029,16 @@ static __forceinline int aot_run_slice(AotState *st) {
             rc = aot_dispatch_slow_tail(st, ctx, pc, 0u);
         }
         if (__builtin_expect(rc == AOT_CONT, 1)) continue;
+        /* Every SMC store has already committed at the exact next RIP. Never
+         * fall through into the old trace. Re-enter the dispatcher locally,
+         * including the generation, link, RSB and MM checks above. Retain the
+         * per-frame event counter and the standalone oracle's precise exit. */
+        if (rc == AOT_EXIT_SMC && irq && !g_aot_page_count && st->budget < dispatch_budget &&
+            st->budget > st->poll_at && st->budget >= min_bud && !__atomic_load_n(irq, __ATOMIC_ACQUIRE)) {
+            entry_flags = 1u;
+            dispatch_budget = st->budget;
+            goto redispatch;
+        }
         st->exit_code = (uint32_t)rc;
         AOT_PROF_END(_tot, 0, -1);
         return rc;
@@ -2967,8 +3050,8 @@ static __forceinline int aot_run_slice(AotState *st) {
 
 /* Managed cold accesses use the same translation and generation as the JIT.
  * 3 is an exec-cache-only lookup. It never walks, changes a PTE or raises a fault. */
-__declspec(dllexport) int chrix_aot_translate_v1(AotState *st, uint64_t va, uint32_t access,
-                                                  uint32_t *out_frame, uint8_t *out_writable) {
+__declspec(dllexport) int chrix_aot_translate_v2(AotState *st, uint64_t va, uint32_t access,
+                                                  uint64_t *out_frame, uint8_t *out_writable) {
     if (!out_frame || !out_writable) return 0;
     *out_frame = 0u;
     *out_writable = 0u;
@@ -2993,10 +3076,10 @@ __declspec(dllexport) int chrix_aot_translate_v1(AotState *st, uint64_t va, uint
         ok = aot_translate_exec_ro(st, ctx, va, out_frame, &ro);
         *out_writable = (uint8_t)(ok && !ro);
     } else {
-        uint32_t pa;
+        uint64_t pa;
         ok = access == 0u ? aot_translate_read(st, ctx, va, &pa) : aot_translate_write(st, ctx, va, &pa);
         if (ok) {
-            *out_frame = pa & ~4095u;
+            *out_frame = pa & ~4095ULL;
             *out_writable = access == 1u;
         }
     }
@@ -3005,16 +3088,19 @@ __declspec(dllexport) int chrix_aot_translate_v1(AotState *st, uint64_t va, uint
     return ok;
 }
 
-__declspec(dllexport) int chrix_aot_run(AotState *st) {
+__declspec(dllexport) int chrix_aot_run_native_v2(AotState *st, const volatile uint32_t *irq) {
     if (__builtin_expect(!aot_state_valid(st), 0)) {
         if (st) { st->steps_done = 0; st->exit_code = AOT_EXIT_FALLBACK; }
         return AOT_EXIT_FALLBACK;
     }
-    int rc = aot_run_slice(st);
+    int rc = aot_run_slice(st, irq);
     AotCtx *ctx = aot_ctx(st);
     if (__builtin_expect(ctx->track_execution, 0) && (unsigned)(rc - 1) < 8u)
         ctx->execution_stats[rc]++;
     return rc;
+}
+__declspec(dllexport) int chrix_aot_run(AotState *st) {
+    return chrix_aot_run_native_v2(st, NULL);
 }
 #endif /* CHRIX_AOT_DEFINE_RUNTIME */
 

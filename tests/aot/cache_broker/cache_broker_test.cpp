@@ -37,6 +37,7 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1670,6 +1671,512 @@ static void scenario10_proof_identity() {
     }
 }
 
+// ---------------------------------------------------------------- S11 background compile + persist
+
+// Emulate the Worker publish protocol on the shared miss section: write the payload first,
+// then release-publish the completion counter (or the optional publish-done bit in lock).
+static void worker_publish_page(JitMissHdr *mh, uint32_t idx, const GuestPage &pg) {
+    std::memcpy(mh->pages[idx].bytes, pg.b, 4096u);
+    std::memset(mh->pages[idx].sha256, 0xA5, sizeof(mh->pages[idx].sha256)); // untrusted junk
+    MemoryBarrier();
+    InterlockedExchange(reinterpret_cast<volatile LONG *>(&mh->n_pages), static_cast<LONG>(idx + 1u));
+}
+
+static void worker_publish_entry(JitMissHdr *mh, uint32_t idx, uint32_t pageIdx, uint16_t off, uint16_t flags) {
+    mh->entries[idx].page_idx = pageIdx;
+    mh->entries[idx].off = off;
+    mh->entries[idx].flags = flags;
+    MemoryBarrier();
+    InterlockedExchange(reinterpret_cast<volatile LONG *>(&mh->n_entries), static_cast<LONG>(idx + 1u));
+}
+
+static void worker_publish_done(JitMissHdr *mh) {
+    MemoryBarrier();
+    InterlockedExchange(reinterpret_cast<volatile LONG *>(&mh->lock),
+                        static_cast<LONG>(chrix_jc::JITMISS_LOCK_PUBLISH_DONE));
+}
+
+static void scenario11_background(Ctx &c) {
+    section("S11 background jitcache compile + persist while Worker runs, drain at exit");
+    uint64_t hA[4];
+    std::memcpy(hA, c.shaA, 32);
+
+    // 11a: incremental publish -> background pass persists before commit, handles stay open
+    {
+        fs::path dir = c.rundir / L"s11a_bg";
+        check(fresh_dir(dir), "11a fresh cache dir");
+        set_cache_dir(dir);
+        chrix_jc::PreparedCache pc{};
+        chrix_jc::prepare(c.exe, c.onDll, pc);
+        chrix_jc::BackgroundState bg{};
+        JitMissHdr *mh = static_cast<JitMissHdr *>(pc.missView);
+        check(mh != nullptr && mh->magic == CHRIX_JITMISS_MAGIC && mh->lock == 0u,
+              "11a prepare miss section with lock completion bit clear");
+        check(chrix_jc::background_pending(pc, bg) == 0u && !chrix_jc::background_publish_done(pc),
+              "11a pending/publish_done start at zero/false");
+        TeleSnap t0 = tele_snap();
+        worker_publish_page(mh, 0, c.pageA);
+        worker_publish_entry(mh, 0, 0, 0, 0);
+        check(chrix_jc::background_pending(pc, bg) == 1u, "11a pending sees one published entry");
+        bool ran = chrix_jc::background_pass(pc, bg, 8u);
+        TeleSnap t1 = tele_snap();
+        check(ran && bg.entriesConsumed == 1u && bg.pagesHashed == 1u && !bg.disabled,
+              "11a background pass consumed published miss");
+        check(pc.missView != nullptr && pc.missSec != nullptr && pc.roChildSec == nullptr,
+              "11a background pass keeps session handles open");
+        auto names = list_names(dir);
+        check(names.size() == 1 && names[0] == cache_name(c.onTag, 1),
+              "11a background pass persisted <tag>-1.bin before commit");
+        check(tele_delta(t0, t1, chrix_jc::JITC_R_COLD_COMPILE) == 1 &&
+                  tele_delta(t0, t1, chrix_jc::JITC_R_WRITE_OK) == 1,
+              "11a background telemetry: cold_compile + write_ok");
+        std::vector<uint8_t> blob1;
+        check(read_all(dir / cache_name(c.onTag, 1), blob1), "11a read <tag>-1.bin");
+        const JitTplHdr *tA0 = jitcache_lookup(blob1.data(), static_cast<uint32_t>(blob1.size()),
+                                              c.onTag, c.shaA, 0, 0);
+        check(tA0 != nullptr && static_cast<size_t>(tA0->rec_bytes) == c.recA0.size() &&
+                  std::memcmp(tA0, c.recA0.data(), c.recA0.size()) == 0,
+              "11a record compiled from raw guest bytes (forged shared sha256 ignored)");
+
+        // Worker still running: publish a second miss and let another pass merge it.
+        worker_publish_entry(mh, 1, 0, 16, 0);
+        TeleSnap t2 = tele_snap();
+        check(chrix_jc::background_pass(pc, bg, 8u) && bg.entriesConsumed == 2u && bg.pagesHashed == 1u,
+              "11a second background pass consumed one more entry");
+        TeleSnap t3 = tele_snap();
+        names = list_names(dir);
+        check(names.size() == 1 && names[0] == cache_name(c.onTag, 2),
+              "11a second pass wrote <tag>-2.bin and GC'd -1.bin");
+        check(tele_delta(t2, t3, chrix_jc::JITC_R_CARRY_RECORD) == 1 &&
+                  tele_delta(t2, t3, chrix_jc::JITC_R_COLD_COMPILE) == 1 &&
+                  tele_delta(t2, t3, chrix_jc::JITC_R_WRITE_OK) == 1,
+              "11a second pass telemetry: carry 1 + cold_compile 1 + write_ok 1");
+        std::vector<uint8_t> blob2;
+        check(read_all(dir / cache_name(c.onTag, 2), blob2), "11a read <tag>-2.bin");
+        const JitTplHdr *b2A0 = jitcache_lookup(blob2.data(), static_cast<uint32_t>(blob2.size()),
+                                               c.onTag, c.shaA, 0, 0);
+        const JitTplHdr *b2A16 = jitcache_lookup(blob2.data(), static_cast<uint32_t>(blob2.size()),
+                                                c.onTag, c.shaA, 16, 0);
+        check(b2A0 != nullptr && b2A16 != nullptr, "11a second blob resolves pageA off0 and off16");
+        if (b2A0 && b2A16) {
+            uint32_t o0 = find_slot_rec_off(blob2, hA, 0, 0);
+            uint32_t o16 = find_slot_rec_off(blob2, hA, 16, 0);
+            check(b2A0->page_next_off == o16 && b2A16->page_next_off == o0,
+                  "11a pageA ring relinked after background merge");
+        }
+
+        // Worker publishes one last miss and exits: final drain persists it and releases handles.
+        worker_publish_page(mh, 1, c.pageB);
+        worker_publish_entry(mh, 2, 1, 0, 0);
+        TeleSnap t4 = tele_snap();
+        chrix_jc::commit_with_state(pc, bg);
+        TeleSnap t5 = tele_snap();
+        check(pc.missView == nullptr && pc.missSec == nullptr && pc.roChildSec == nullptr && pc.roBytes == 0u,
+              "11a drain released all session handles");
+        check(bg.entriesConsumed == 3u && pc.compiled == 3u &&
+                  pc.commitReason == chrix_jc::JITC_R_WRITE_OK,
+              "11a drain consumed remaining miss and reported write_ok");
+        check(tele_delta(t4, t5, chrix_jc::JITC_R_CARRY_RECORD) == 2 &&
+                  tele_delta(t4, t5, chrix_jc::JITC_R_COLD_COMPILE) == 1 &&
+                  tele_delta(t4, t5, chrix_jc::JITC_R_WRITE_OK) == 1,
+              "11a drain telemetry: carry 2 + cold_compile 1 + write_ok 1");
+        names = list_names(dir);
+        check(names.size() == 1 && names[0] == cache_name(c.onTag, 3), "11a drain wrote <tag>-3.bin");
+        std::vector<uint8_t> blob3;
+        check(read_all(dir / cache_name(c.onTag, 3), blob3), "11a read <tag>-3.bin");
+        check(jitcache_lookup(blob3.data(), static_cast<uint32_t>(blob3.size()), c.onTag, c.shaA, 0, 0) != nullptr &&
+                  jitcache_lookup(blob3.data(), static_cast<uint32_t>(blob3.size()), c.onTag, c.shaA, 16, 0) != nullptr &&
+                  jitcache_lookup(blob3.data(), static_cast<uint32_t>(blob3.size()), c.onTag, c.shaB, 0, 0) != nullptr,
+              "11a drained blob resolves A0/A16/B0");
+    }
+
+    // 11b: drain with nothing new does not rewrite or emit no_change/no_miss
+    {
+        fs::path dir = c.rundir / L"s11b_drain_noop";
+        check(fresh_dir(dir), "11b fresh cache dir");
+        set_cache_dir(dir);
+        chrix_jc::PreparedCache pc{};
+        chrix_jc::prepare(c.exe, c.onDll, pc);
+        chrix_jc::BackgroundState bg{};
+        JitMissHdr *mh = static_cast<JitMissHdr *>(pc.missView);
+        check(mh != nullptr, "11b prepare miss section");
+        worker_publish_page(mh, 0, c.pageA);
+        worker_publish_entry(mh, 0, 0, 0, 0);
+        check(chrix_jc::background_pass(pc, bg, 8u), "11b background pass persisted the miss");
+        TeleSnap t0 = tele_snap();
+        chrix_jc::commit_with_state(pc, bg);
+        TeleSnap t1 = tele_snap();
+        check(pc.missView == nullptr && pc.missSec == nullptr, "11b drain released handles");
+        check(pc.commitReason == chrix_jc::JITC_R_WRITE_OK, "11b drain keeps background write_ok reason");
+        check(tele_delta(t0, t1, chrix_jc::JITC_R_WRITE_OK) == 0 &&
+                  tele_delta(t0, t1, chrix_jc::JITC_R_NO_CHANGE) == 0 &&
+                  tele_delta(t0, t1, chrix_jc::JITC_R_NO_MISS) == 0,
+              "11b drain with no remaining misses emits no write/no_change/no_miss");
+        auto names = list_names(dir);
+        check(names.size() == 1 && names[0] == cache_name(c.onTag, 1), "11b cache file untouched by no-op drain");
+    }
+
+    // 11c: publish-done bit in the existing lock field is only a hint; counters stay authoritative
+    {
+        fs::path dir = c.rundir / L"s11c_done_bit";
+        check(fresh_dir(dir), "11c fresh cache dir");
+        set_cache_dir(dir);
+        chrix_jc::PreparedCache pc{};
+        chrix_jc::prepare(c.exe, c.onDll, pc);
+        chrix_jc::BackgroundState bg{};
+        JitMissHdr *mh = static_cast<JitMissHdr *>(pc.missView);
+        check(mh != nullptr && !chrix_jc::background_publish_done(pc), "11c publish_done starts false");
+        worker_publish_done(mh);
+        check(chrix_jc::background_publish_done(pc), "11c publish_done observed from lock bit 0");
+        check(chrix_jc::background_pending(pc, bg) == 0u && !chrix_jc::background_pass(pc, bg, 8u),
+              "11c publish_done with no published entries does no work");
+        worker_publish_page(mh, 0, c.pageA);
+        worker_publish_entry(mh, 0, 0, 0, 0);
+        check(chrix_jc::background_pass(pc, bg, 8u) && bg.publishDone && bg.entriesConsumed == 1u,
+              "11c pass runs after entries published and latches publish_done");
+        std::vector<uint8_t> blob;
+        check(read_all(dir / cache_name(c.onTag, 1), blob) &&
+                  jitcache_lookup(blob.data(), static_cast<uint32_t>(blob.size()), c.onTag, c.shaA, 0, 0) != nullptr,
+              "11c record persisted under publish_done hint");
+        chrix_jc::commit_with_state(pc, bg);
+        check(pc.missView == nullptr && pc.missSec == nullptr, "11c drain released handles");
+    }
+
+    // 11d: untrusted miss entries in the background path are validated/discarded like commit
+    {
+        fs::path dir = c.rundir / L"s11d_untrusted";
+        check(fresh_dir(dir), "11d fresh cache dir");
+        set_cache_dir(dir);
+        chrix_jc::PreparedCache pc{};
+        chrix_jc::prepare(c.exe, c.onDll, pc);
+        chrix_jc::BackgroundState bg{};
+        JitMissHdr *mh = static_cast<JitMissHdr *>(pc.missView);
+        check(mh != nullptr, "11d prepare miss section");
+        worker_publish_page(mh, 0, c.pageA);
+        worker_publish_page(mh, 1, c.pageB);
+        worker_publish_entry(mh, 0, 0, 4096, 0);                          // off out of range
+        worker_publish_entry(mh, 1, 0, 0, 0x10);                          // unknown ISA flag bit
+        worker_publish_entry(mh, 2, CHRIX_JITMISS_MAX_PAGES, 0, 0);       // page_idx impossible
+        worker_publish_entry(mh, 3, 0, 0, 0);                             // valid
+        worker_publish_entry(mh, 4, 0, 0, 0);                             // duplicate of 3
+        TeleSnap t0 = tele_snap();
+        check(chrix_jc::background_pass(pc, bg, 16u) && bg.entriesConsumed == 5u && !bg.disabled,
+              "11d background pass consumed all five entries");
+        TeleSnap t1 = tele_snap();
+        check(tele_delta(t0, t1, chrix_jc::JITC_R_DISCARD_ENTRY) == 2 &&
+                  tele_delta(t0, t1, chrix_jc::JITC_R_DISCARD_FLAGS) == 1 &&
+                  tele_delta(t0, t1, chrix_jc::JITC_R_DISCARD_DUPLICATE) == 1 &&
+                  tele_delta(t0, t1, chrix_jc::JITC_R_COLD_COMPILE) == 1 &&
+                  tele_delta(t0, t1, chrix_jc::JITC_R_WRITE_OK) == 1,
+              "11d telemetry: 2 discard_entry + discard_flags + discard_duplicate + cold_compile + write_ok");
+        check(pc.discarded == 4u && pc.compiled == 1u, "11d session counters: 4 discarded, 1 compiled");
+        std::vector<uint8_t> blob;
+        check(read_all(dir / cache_name(c.onTag, 1), blob), "11d read <tag>-1.bin");
+        JitCacheHdr hdr{};
+        check(chrix_jc::is_valid_cache_blob(blob, c.onTag, hdr) && hdr.n_records == 1u &&
+                  jitcache_lookup(blob.data(), static_cast<uint32_t>(blob.size()), c.onTag, c.shaA, 0, 0) != nullptr,
+              "11d only the valid entry was compiled and persisted");
+
+        // Undecodable page bytes are rejected in the background path too.
+        GuestPage bad;
+        bad.b[0] = 0x62;
+        worker_publish_page(mh, 2, bad);
+        worker_publish_entry(mh, 5, 2, 0, 0);
+        TeleSnap t2 = tele_snap();
+        check(chrix_jc::background_pass(pc, bg, 16u) && bg.entriesConsumed == 6u,
+              "11d background pass consumed undecodable entry");
+        TeleSnap t3 = tele_snap();
+        check(tele_delta(t2, t3, chrix_jc::JITC_R_COMPILE_REJECTED) == 1 &&
+                  tele_delta(t2, t3, chrix_jc::JITC_R_WRITE_OK) == 0,
+              "11d undecodable page: compile_rejected, no cache write");
+        check(pc.compiledRejected == 1u && list_names(dir).size() == 1u,
+              "11d rejected compile counted, cache file unchanged");
+        chrix_jc::commit_with_state(pc, bg);
+        check(pc.missView == nullptr && pc.missSec == nullptr, "11d drain released handles");
+    }
+
+    // 11e: background waits for a referenced page; final drain discards an unpublished page ref
+    {
+        fs::path dir = c.rundir / L"s11e_page_wait";
+        check(fresh_dir(dir), "11e fresh cache dir");
+        set_cache_dir(dir);
+        chrix_jc::PreparedCache pc{};
+        chrix_jc::prepare(c.exe, c.onDll, pc);
+        chrix_jc::BackgroundState bg{};
+        JitMissHdr *mh = static_cast<JitMissHdr *>(pc.missView);
+        check(mh != nullptr, "11e prepare miss section");
+        worker_publish_page(mh, 0, c.pageA);
+        worker_publish_entry(mh, 0, 1, 0, 0); // page 1 not published yet
+        check(!chrix_jc::background_pass(pc, bg, 8u) && bg.entriesConsumed == 0u && !bg.disabled,
+              "11e pass leaves entry whose page is not published yet");
+        check(list_names(dir).empty(), "11e no cache file written for unpublished page");
+        worker_publish_page(mh, 1, c.pageB);
+        check(chrix_jc::background_pass(pc, bg, 8u) && bg.entriesConsumed == 1u,
+              "11e pass consumes entry once page is published");
+        std::vector<uint8_t> blob;
+        check(read_all(dir / cache_name(c.onTag, 1), blob) &&
+                  jitcache_lookup(blob.data(), static_cast<uint32_t>(blob.size()), c.onTag, c.shaB, 0, 0) != nullptr,
+              "11e published pageB record persisted");
+        worker_publish_entry(mh, 1, 2, 0, 0); // page 2 never published
+        TeleSnap t0 = tele_snap();
+        chrix_jc::commit_with_state(pc, bg);
+        TeleSnap t1 = tele_snap();
+        check(bg.entriesConsumed == 2u && tele_delta(t0, t1, chrix_jc::JITC_R_DISCARD_ENTRY) == 1,
+              "11e final drain discards entry referencing an unpublished page");
+        check(pc.missView == nullptr && pc.missSec == nullptr, "11e drain released handles");
+    }
+
+    // 11f: two broker sessions sharing a tag merge under the per-tag mutex
+    {
+        fs::path dir = c.rundir / L"s11f_merge";
+        check(fresh_dir(dir), "11f fresh cache dir");
+        set_cache_dir(dir);
+        chrix_jc::PreparedCache pa{}, pb{};
+        chrix_jc::prepare(c.exe, c.onDll, pa);
+        chrix_jc::prepare(c.exe, c.onDll, pb);
+        chrix_jc::BackgroundState bga{}, bgb{};
+        JitMissHdr *mha = static_cast<JitMissHdr *>(pa.missView);
+        JitMissHdr *mhb = static_cast<JitMissHdr *>(pb.missView);
+        check(mha != nullptr && mhb != nullptr && pa.buildTag == pb.buildTag, "11f two sessions share the tag");
+        worker_publish_page(mha, 0, c.pageA);
+        worker_publish_entry(mha, 0, 0, 0, 0);
+        check(chrix_jc::background_pass(pa, bga, 8u), "11f session A background pass wrote <tag>-1.bin");
+        check(list_names(dir).size() == 1u && has_name(list_names(dir), cache_name(c.onTag, 1)),
+              "11f session A produced seq 1");
+        worker_publish_page(mhb, 0, c.pageB);
+        worker_publish_entry(mhb, 0, 0, 0, 0);
+        TeleSnap t0 = tele_snap();
+        check(chrix_jc::background_pass(pb, bgb, 8u), "11f session B background pass merged concurrently");
+        TeleSnap t1 = tele_snap();
+        check(tele_delta(t0, t1, chrix_jc::JITC_R_CARRY_RECORD) == 1 &&
+                  tele_delta(t0, t1, chrix_jc::JITC_R_COLD_COMPILE) == 1 &&
+                  tele_delta(t0, t1, chrix_jc::JITC_R_WRITE_OK) == 1,
+              "11f session B telemetry: carried A record + compiled B + write_ok");
+        auto names = list_names(dir);
+        check(names.size() == 1u && names[0] == cache_name(c.onTag, 2), "11f session B wrote seq 2");
+        std::vector<uint8_t> blob2;
+        check(read_all(dir / cache_name(c.onTag, 2), blob2), "11f read merged seq 2");
+        JitCacheHdr hdr2{};
+        check(chrix_jc::is_valid_cache_blob(blob2, c.onTag, hdr2) && hdr2.n_records == 2u,
+              "11f merged blob holds records from both sessions");
+        const JitTplHdr *mA0 = jitcache_lookup(blob2.data(), static_cast<uint32_t>(blob2.size()), c.onTag, c.shaA, 0, 0);
+        const JitTplHdr *mB0 = jitcache_lookup(blob2.data(), static_cast<uint32_t>(blob2.size()), c.onTag, c.shaB, 0, 0);
+        check(mA0 != nullptr && mB0 != nullptr, "11f merged blob resolves A0 and B0");
+        if (mA0) {
+            check(static_cast<size_t>(mA0->rec_bytes) == c.recA0.size() &&
+                      std::memcmp(mA0, c.recA0.data(), c.recA0.size()) == 0,
+                  "11f session A record carried byte-identically");
+        }
+        chrix_jc::commit_with_state(pa, bga);
+        chrix_jc::commit_with_state(pb, bgb);
+        check(pa.missView == nullptr && pb.missView == nullptr && list_names(dir).size() == 1u &&
+                  has_name(list_names(dir), cache_name(c.onTag, 2)),
+              "11f no-op drains leave merged seq 2 untouched");
+    }
+
+    // 11g: busy per-tag mutex makes the background pass back off without losing misses
+    {
+        fs::path dir = c.rundir / L"s11g_mutex_busy";
+        check(fresh_dir(dir), "11g fresh cache dir");
+        set_cache_dir(dir);
+        chrix_jc::PreparedCache pc{};
+        chrix_jc::prepare(c.exe, c.onDll, pc);
+        chrix_jc::BackgroundState bg{};
+        JitMissHdr *mh = static_cast<JitMissHdr *>(pc.missView);
+        check(mh != nullptr, "11g prepare miss section");
+        worker_publish_page(mh, 0, c.pageA);
+        worker_publish_entry(mh, 0, 0, 0, 0);
+        std::wstring mtxName = L"Local\\ChrixJitCache-" + chrix_jc::hex64(pc.buildTag);
+        HANDLE readyEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE releaseEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        check(readyEv != nullptr && releaseEv != nullptr, "11g create holder events");
+        std::thread holderThread([&]() {
+            HANDLE h = CreateMutexW(nullptr, FALSE, mtxName.c_str());
+            if (h) {
+                DWORD w = WaitForSingleObject(h, 2000u);
+                bool held = (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED);
+                if (held) SetEvent(readyEv);
+                WaitForSingleObject(releaseEv, 5000u);
+                if (held) ReleaseMutex(h);
+                CloseHandle(h);
+            }
+        });
+        check(WaitForSingleObject(readyEv, 2000u) == WAIT_OBJECT_0,
+              "11g hold per-tag mutex on another thread (another broker)");
+        ULONGLONG start = GetTickCount64();
+        bool ran = chrix_jc::background_pass(pc, bg, 8u);
+        ULONGLONG elapsed = GetTickCount64() - start;
+        check(!ran && bg.entriesConsumed == 0u && !bg.disabled && list_names(dir).empty(),
+              "11g busy mutex: pass backs off, cursor kept, background not disabled");
+        check(elapsed < 2000u, "11g busy mutex wait is bounded (closable)");
+        SetEvent(releaseEv);
+        holderThread.join();
+        CloseHandle(releaseEv);
+        CloseHandle(readyEv);
+        check(chrix_jc::background_pass(pc, bg, 8u) && bg.entriesConsumed == 1u,
+              "11g retry after mutex release consumes the miss");
+        std::vector<uint8_t> blob;
+        check(read_all(dir / cache_name(c.onTag, 1), blob) &&
+                  jitcache_lookup(blob.data(), static_cast<uint32_t>(blob.size()), c.onTag, c.shaA, 0, 0) != nullptr,
+              "11g retried pass persisted the record");
+        chrix_jc::commit_with_state(pc, bg);
+        check(pc.missView == nullptr && pc.missSec == nullptr, "11g drain released handles");
+    }
+
+    // 11h: AOT DLL disappearing mid-session disables background, final drain fails closed
+    {
+        fs::path dir = c.rundir / L"s11h_aot_gone";
+        check(fresh_dir(dir), "11h fresh temp dir");
+        fs::path dllCopy = dir / L"chrix-aot.dll";
+        std::vector<uint8_t> dllBytes;
+        check(read_all(c.onDll, dllBytes) && write_all(dllCopy, dllBytes.data(), dllBytes.size()),
+              "11h copy on DLL to temp path");
+        fs::path cdir = dir / L"cache";
+        std::error_code ec;
+        fs::create_directories(cdir, ec);
+        set_cache_dir(cdir);
+        chrix_jc::PreparedCache pc{};
+        chrix_jc::prepare(c.exe, dllCopy, pc);
+        chrix_jc::BackgroundState bg{};
+        JitMissHdr *mh = static_cast<JitMissHdr *>(pc.missView);
+        check(pc.buildTag == c.onTag && mh != nullptr, "11h prepare with copied DLL");
+        worker_publish_page(mh, 0, c.pageA);
+        worker_publish_entry(mh, 0, 0, 0, 0);
+        check(fs::remove(dllCopy, ec), "11h remove DLL before background pass");
+        TeleSnap t0 = tele_snap();
+        bool ran = chrix_jc::background_pass(pc, bg, 8u);
+        TeleSnap t1 = tele_snap();
+        check(!ran && bg.disabled && bg.entriesConsumed == 0u,
+              "11h missing AOT disables background state without consuming");
+        check(tele_delta(t0, t1, chrix_jc::JITC_R_DISCARD_AOT) == 1,
+              "11h background records discard_aot");
+        check(list_names(cdir).empty() && pc.missView != nullptr,
+              "11h no cache written, handles kept for the final drain");
+        check(!chrix_jc::background_pass(pc, bg, 8u), "11h disabled background refuses further passes");
+        chrix_jc::commit_with_state(pc, bg);
+        check(pc.missView == nullptr && pc.missSec == nullptr && pc.roChildSec == nullptr &&
+                  pc.commitReason == chrix_jc::JITC_R_DISCARD_AOT,
+              "11h final drain fails closed with discard_aot and releases handles");
+        check(list_names(cdir).empty(), "11h no cache file written after AOT loss");
+    }
+
+    // 11i: cache write failure disables background, final drain fails closed
+    {
+        fs::path dir = c.rundir / L"s11i_write_fail";
+        check(fresh_dir(dir), "11i fresh cache dir");
+        set_cache_dir(dir);
+        chrix_jc::PreparedCache pc{};
+        chrix_jc::prepare(c.exe, c.onDll, pc);
+        chrix_jc::BackgroundState bg{};
+        JitMissHdr *mh = static_cast<JitMissHdr *>(pc.missView);
+        check(mh != nullptr, "11i prepare miss section");
+        worker_publish_page(mh, 0, c.pageA);
+        worker_publish_entry(mh, 0, 0, 0, 0);
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        TeleSnap t0 = tele_snap();
+        bool ran = chrix_jc::background_pass(pc, bg, 8u);
+        TeleSnap t1 = tele_snap();
+        check(!ran && bg.disabled && bg.entriesConsumed == 0u,
+              "11i write failure disables background and keeps the cursor");
+        check(tele_delta(t0, t1, chrix_jc::JITC_R_WRITE_FAILED) == 1,
+              "11i background records write_failed");
+        chrix_jc::commit_with_state(pc, bg);
+        check(pc.missView == nullptr && pc.missSec == nullptr &&
+                  pc.commitReason == chrix_jc::JITC_R_WRITE_FAILED,
+              "11i final drain fails closed with write_failed and releases handles");
+    }
+
+    // 11j: bounded background batches keep each pass short; the rest drains at exit
+    {
+        fs::path dir = c.rundir / L"s11j_bounded";
+        check(fresh_dir(dir), "11j fresh cache dir");
+        set_cache_dir(dir);
+        chrix_jc::PreparedCache pc{};
+        chrix_jc::prepare(c.exe, c.onDll, pc);
+        chrix_jc::BackgroundState bg{};
+        JitMissHdr *mh = static_cast<JitMissHdr *>(pc.missView);
+        check(mh != nullptr, "11j prepare miss section");
+        worker_publish_page(mh, 0, c.pageA);
+        worker_publish_page(mh, 1, c.pageB);
+        worker_publish_entry(mh, 0, 0, 0, 0);
+        worker_publish_entry(mh, 1, 0, 16, 0);
+        worker_publish_entry(mh, 2, 1, 0, 0);
+        worker_publish_entry(mh, 3, 0, 0, 1);
+        check(chrix_jc::background_pass(pc, bg, 2u) && bg.entriesConsumed == 2u,
+              "11j first bounded pass consumed exactly 2 entries");
+        auto names = list_names(dir);
+        check(names.size() == 1u && names[0] == cache_name(c.onTag, 1), "11j first pass wrote seq 1");
+        std::vector<uint8_t> blob1;
+        check(read_all(dir / cache_name(c.onTag, 1), blob1), "11j read seq 1");
+        JitCacheHdr hdr1{};
+        check(chrix_jc::is_valid_cache_blob(blob1, c.onTag, hdr1) && hdr1.n_records == 2u,
+              "11j seq 1 holds the first batch only");
+        check(chrix_jc::background_pass(pc, bg, 2u) && bg.entriesConsumed == 4u,
+              "11j second bounded pass consumed the remaining 2 entries");
+        names = list_names(dir);
+        check(names.size() == 1u && names[0] == cache_name(c.onTag, 2), "11j second pass wrote seq 2");
+        std::vector<uint8_t> blob2;
+        check(read_all(dir / cache_name(c.onTag, 2), blob2), "11j read seq 2");
+        JitCacheHdr hdr2{};
+        check(chrix_jc::is_valid_cache_blob(blob2, c.onTag, hdr2) && hdr2.n_records == 4u,
+              "11j seq 2 merged all 4 records");
+        chrix_jc::commit_with_state(pc, bg);
+        check(pc.missView == nullptr && pc.missSec == nullptr && list_names(dir).size() == 1u &&
+                  has_name(list_names(dir), cache_name(c.onTag, 2)),
+              "11j drain with nothing new keeps seq 2 and releases handles");
+    }
+
+    // 11k: live concurrent publisher thread while the broker consumes in background
+    {
+        fs::path dir = c.rundir / L"s11k_concurrent";
+        check(fresh_dir(dir), "11k fresh cache dir");
+        set_cache_dir(dir);
+        chrix_jc::PreparedCache pc{};
+        chrix_jc::prepare(c.exe, c.onDll, pc);
+        chrix_jc::BackgroundState bg{};
+        JitMissHdr *mh = static_cast<JitMissHdr *>(pc.missView);
+        check(mh != nullptr, "11k prepare miss section");
+        const uint32_t nPublish = 8u;
+        std::thread publisher([mh, &c]() {
+            worker_publish_page(mh, 0, c.pageA);
+            for (uint32_t i = 0; i < 8u; ++i) {
+                uint16_t off = (i < 4u) ? 0u : 16u;
+                uint16_t flags = static_cast<uint16_t>(i & 3u);
+                worker_publish_entry(mh, i, 0, off, flags);
+            }
+        });
+        bool allConsumed = false;
+        for (unsigned spin = 0; spin < 20000u; ++spin) {
+            if (chrix_jc::background_pending(pc, bg) > 0u) chrix_jc::background_pass(pc, bg, 4u);
+            if (bg.entriesConsumed >= nPublish) { allConsumed = true; break; }
+            Sleep(1);
+        }
+        publisher.join();
+        check(allConsumed && bg.entriesConsumed == nPublish && !bg.disabled,
+              "11k background consumed all concurrently published entries");
+        chrix_jc::commit_with_state(pc, bg);
+        check(pc.missView == nullptr && pc.missSec == nullptr, "11k drain released handles");
+        auto names = list_names(dir);
+        check(names.size() == 1u && names[0].rfind(chrix_jc::hex64(c.onTag) + L"-", 0) == 0 &&
+                  names[0].compare(names[0].size() - 4, 4, L".bin") == 0,
+              "11k final cache file has the tag prefix and .bin suffix");
+        std::vector<uint8_t> blob;
+        check(read_all(dir / names.back(), blob), "11k read final blob");
+        JitCacheHdr hdr{};
+        check(chrix_jc::is_valid_cache_blob(blob, c.onTag, hdr) && hdr.n_records == nPublish,
+              "11k final blob holds all 8 concurrently published records");
+        bool allHit = true;
+        for (uint32_t i = 0; i < nPublish; ++i) {
+            uint16_t off = (i < 4u) ? 0u : 16u;
+            uint16_t flags = static_cast<uint16_t>(i & 3u);
+            if (jitcache_lookup(blob.data(), static_cast<uint32_t>(blob.size()), c.onTag, c.shaA, off, flags) == nullptr)
+                allHit = false;
+        }
+        check(allHit, "11k every concurrently published key resolves in the final blob");
+    }
+}
+
 // ---------------------------------------------------------------- entry point
 
 int wmain(int argc, wchar_t **argv) {
@@ -1726,6 +2233,7 @@ int wmain(int argc, wchar_t **argv) {
         scenario8_flags(c);
         scenario9_reasons(c);
         scenario10_proof_identity();
+        scenario11_background(c);
     } catch (const std::exception &e) {
         std::printf("FATAL: unhandled exception: %s\n", e.what());
         return 2;

@@ -36,7 +36,20 @@ internal static class Program
     [DllImport(Shim,ExactSpelling=true,CharSet=CharSet.Unicode)]static extern void g3_begin_startup_async(uint mach,string? aotPath,uint noDynJit);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_finish_machine_async(uint mach);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_stdin_live();
+    [DllImport(Shim,ExactSpelling=true)]static extern int g3_hot_pause();
+    [DllImport(Shim,ExactSpelling=true)]static extern int g3_hot_resume(int success);
+    [DllImport(Shim,ExactSpelling=true)]static extern uint g3_hot_parked_mask();
+    [DllImport(Shim,ExactSpelling=true)]static extern int g3_hot_capture_aotstate(uint vcpu,byte[] dst,uint cap);
+    [DllImport(Shim,ExactSpelling=true)]static extern int g3_hot_copy_packet(uint vcpu,byte[] dst,uint cap);
+    [DllImport(Shim,ExactSpelling=true)]static extern int g3_live_prepare(nint ram,nint kernel);
+    [DllImport(Shim,ExactSpelling=true)]static extern int g3_live_resume();
+    [DllImport(Shim,ExactSpelling=true)]static extern int g3_live_seal();
+    [DllImport(Shim,ExactSpelling=true)]static extern int g3_live_chunk(uint bank,ulong off,[Out] byte[] bytes,uint count);
+    [DllImport(Shim,ExactSpelling=true)]static extern int g3_hot_ram_meta([Out] ulong[] meta,uint count);
+    [DllImport(Shim,ExactSpelling=true)]static extern long g3_hot_dma_epoch();
     static bool IsPrintableAscii(string s){for(int i=0;i<s.Length;i++)if(s[i]<' '||s[i]>'~')return false;return true;}
+    // W4: x64 guests may use up to 8192 MiB of physical RAM; ARM64 keeps the 1536 MiB bound.
+    static uint MaxMib(uint machine)=>machine==62?8192U:1536U;
     internal static int Main(string[] a){try{return Run(a);}catch(Exception ex){Console.Error.WriteLine("[chrix] "+ex.Message);return 1;}}
     static int Run(string[] a){
         if(a is ["--selftest"])return DeviceChecks.Run();
@@ -81,10 +94,12 @@ internal static class Program
         bool skipIn=g3_stdin_live()==0;
         bool hasNetWake=limits[17]!=0&&netWake!=0&&g3_set_net_wake(netWake)==1;
         var devs=new Virtio?[]{new ConsoleDevice(cinStream,coutStream,skipInput:skipIn),lo==0?null:new BlockDevice(new RemoteBlock(client,0,lo)),hi==0?null:new BlockDevice(new RemoteBlock(client,1,hi)),new VsockDevice(bytes=>client.Call(7,payload:bytes),limits[19]==0?null:bytes=>client.Call(12,payload:bytes),limits[20]==0?null:bytes=>client.Call(13,payload:bytes),limits[22]==0?null:bytes=>client.Call(17,payload:bytes)),limits[16]==0?null:new NinePDevice(bytes=>client.Call(6,payload:bytes)),limits[17]==0?null:new EthernetDevice(x=>client.Call(8,payload:x),()=>client.Call(9),()=>client.Call(14),null,s=>client.CallSpanBody(16,s),hasNetWake?g3_net_wake_seq:null,hasNetWake?g3_net_wake_poll:null)};
-        ((ConsoleDevice)devs[0]!).GetSize=()=>BinaryPrimitives.ReadUInt32LittleEndian(client.Call(10));return Boot(b,initSec,initSz,digest,cmdline,mib,mode,new DeviceBus(devs),devs,machine,limits[18]!=0?z=>client.Call(11,payload:z).AsSpan().SequenceEqual(new byte[]{1}):null,cpus);
+        ((ConsoleDevice)devs[0]!).GetSize=()=>BinaryPrimitives.ReadUInt32LittleEndian(client.Call(10));
+        return Boot(b,initSec,initSz,digest,cmdline,mib,mode,new DeviceBus(devs),devs,machine,limits[18]!=0?z=>client.Call(11,payload:z).AsSpan().SequenceEqual(new byte[]{1}):null,cpus,limits[23]==1?client:null);
     }
-    static int FromBroker(string[] a){if(!Guid.TryParseExact(a[5],"N",out var session)||a[4] is not ("interp" or "jit")||!uint.TryParse(a[3],out uint mib)||mib<48||mib>1536||a[2].Length>450||!IsPrintableAscii(a[2]))return 2;
+    static int FromBroker(string[] a){if(!Guid.TryParseExact(a[5],"N",out var session)||a[4] is not ("interp" or "jit")||!uint.TryParse(a[3],out uint mib)||mib<48||a[2].Length>450||!IsPrintableAscii(a[2]))return 2;
         if(!uint.TryParse(a[6],out uint machine))return 252;
+        if(mib>MaxMib(machine))return 2;
         nint ramSec=(a.Length>=10&&nuint.TryParse(a[9],out nuint sec)&&sec!=0)?(nint)sec:0;
         nint initSec=(a.Length==12&&nuint.TryParse(a[10],out nuint ih)&&ih!=0)?(nint)ih:0;
         uint initSz=(a.Length==12&&uint.TryParse(a[11],out uint isz))?isz:0u;
@@ -124,7 +139,7 @@ internal static class Program
         string reqH=root.GetProperty("req").GetUInt64().ToString(System.Globalization.CultureInfo.InvariantCulture);
         nint ramSec=(nint)root.GetProperty("ramSection").GetUInt64();
         nint netWake=root.TryGetProperty("netWake",out var nwEl)?(nint)nwEl.GetUInt64():0;
-        if(!Guid.TryParseExact(epochStr,"N",out var session)||mode is not ("interp" or "jit")||mib<48||mib>1536||cmdline.Length>450||cmdline.Any(c=>c<' '||c>'~')||cinH==0||coutH==0||initrdH==0)return 2;
+        if(!Guid.TryParseExact(epochStr,"N",out var session)||mode is not ("interp" or "jit")||mib<48||mib>MaxMib(machine)||cmdline.Length>450||cmdline.Any(c=>c<' '||c>'~')||cinH==0||coutH==0||initrdH==0)return 2;
         // Bind duplicated broker console pipes to both Win32 STD handles (for native kernel shim) and managed ConsoleDevice.
         SetStdHandle(-10,(nint)cinH);
         SetStdHandle(-11,(nint)coutH);
@@ -134,9 +149,9 @@ internal static class Program
         Console.SetError(new StreamWriter(coutFs,new System.Text.UTF8Encoding(false),4096,leaveOpen:true){AutoFlush=true});
         return RunActivated(digest,cmdline,mib,mode,session,machine,true,rspH,reqH,ramSec,cinFs,coutFs,(nint)initrdH,0,0,netWake);
     }
-    internal static int Boot(byte[] bytes,string cmd,uint mib,string mode,DeviceBus bus,Virtio?[] ds,uint machine,Func<byte[],bool>? observe,uint cpus=1)
-        =>Boot(bytes,0,0,"",cmd,mib,mode,bus,ds,machine,observe,cpus);
-    static int Boot(byte[]? bytes,nint initSec,uint initSz,string digest,string cmd,uint mib,string mode,DeviceBus bus,Virtio?[] ds,uint machine,Func<byte[],bool>? observe,uint cpus=1){
+    internal static int Boot(byte[] bytes,string cmd,uint mib,string mode,DeviceBus bus,Virtio?[] ds,uint machine,Func<byte[],bool>? observe,uint cpus=1,ResourceClient? live=null)
+        =>Boot(bytes,0,0,"",cmd,mib,mode,bus,ds,machine,observe,cpus,live);
+    static int Boot(byte[]? bytes,nint initSec,uint initSz,string digest,string cmd,uint mib,string mode,DeviceBus bus,Virtio?[] ds,uint machine,Func<byte[],bool>? observe,uint cpus=1,ResourceClient? live=null){
         if(g2_version()!=1)return 252;
         cpus=Math.Clamp(cpus,1U,8U);
         if(cpus>1U&&g3_set_cpus(cpus)!=1)return 252;
@@ -153,7 +168,19 @@ internal static class Program
         bool noAot=HasCmd(cmdParts,"chrix.x64-noaot=1");
         bool prefetchAot=mib>=256||HasCmd(cmdParts,"chrix.aot-prefetch=1");
         bool verifySec=HasCmd(cmdParts,"chrix.verify-sec=1");
-        var bs=new BootState(mib,cpus,jit,refMode,noAot,prefetchAot,stats,decodeDiag,syscallDiag,hotPages,aotTrace,auditMode,bus,observe);
+        var bs=new BootState(mib,cpus,jit,refMode,noAot,prefetchAot,stats,decodeDiag,syscallDiag,hotPages,aotTrace,auditMode,bus,observe,ds,machine);
+        using var liveStop=new CancellationTokenSource();
+        Thread? poller=null;
+        HotSnapshotData? image=null;
+        var runtime=new HotRuntime(bs);
+        if(live!=null){
+            byte[] init=live.Call(LiveWire.Prepare);
+            if(machine!=62||init.Length<16)return 252;
+            nint ram=(nint)BinaryPrimitives.ReadInt64LittleEndian(init),kernel=(nint)BinaryPrimitives.ReadInt64LittleEndian(init.AsSpan(8));
+            if((ram==0)!=(kernel==0)||(ram==0&&init.Length!=16))return 252;
+            if(ram!=0&&(!HotSnapshot.TryParse(init.AsSpan(16),out image,out _)||image.RamMib!=mib||image.Cpus!=cpus||image.Machine!=machine))return 252;
+            if(g3_live_prepare(ram,kernel)!=1)throw new IOException("live section mapping unavailable");
+        }
         int RunVcpuLoop(uint vcpuId,int rc)=>machine==62?RunX64Vcpu(bs,vcpuId,rc):RunArm64Vcpu(bs,vcpuId,rc);
         var secThreads=new List<Thread>((int)cpus-1);
         for(uint cid=1U;cid<cpus;cid++){
@@ -168,6 +195,17 @@ internal static class Program
             g3_prefer_perf_cores(); /* this thread becomes vCPU 0 */
             int rc0=initSec!=0?g3_boot_section(initSec,initSz,digest,cmd,mib,machine,verifySec?1:0):g2_boot(pin.AddrOfPinnedObject(),(uint)bytes!.Length,cmd,mib,0,0);
             if(stats)bs.KernelTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-tk;
+            if(live!=null){
+                if(image!=null){
+                    if(rc0!=258)throw new InvalidDataException("kernel rejected live image");
+                    runtime.RestoreDevices(image);
+                    rc0=g3_live_resume();
+                }
+                if(rc0 is not (256 or 257))return rc0==0?252:rc0;
+                live.Call(LiveWire.Ready,payload:[(byte)(image==null?0:1)]);
+                poller=new Thread(()=>runtime.Poll(live,liveStop.Token)){Name="chrix-live",IsBackground=true};
+                poller.Start();
+            }
             rc=RunVcpuLoop(0U,rc0);
             g3_quiesce_smp(rc);
             long joinDeadline=Environment.TickCount64+5000L;
@@ -180,6 +218,7 @@ internal static class Program
             if(!allSecJoined)Console.Error.WriteLine("[chrix-smp] secondary vCPU thread did not exit before quiesce deadline");
             if(bs.SecError!=null)Console.Error.WriteLine("[chrix-smp] secondary error: "+bs.SecError.Message);
             Console.Error.WriteLine("[devices] "+FormatDevicesJson(rc,machine,cpus,jit,g3_large_pages_active()!=0,(ulong)bs.TotalRetired,(ulong)bs.TotalCompiled,bs.AnyAot,(ulong)bs.TotalAotSteps,bs.AnyHostMath,(ulong)bs.TotalMathSteps,(ulong)bs.TotalHandoffs,bus.Accesses,ds));
+            if(allSecJoined && bs.SecError==null && rc==0 && flushOk && pendingQ==0)bs.Cpu0X64?.FinishMissPublication();
             if(bs.Audit!=null)Console.Error.WriteLine("[audit-summary] "+bs.Audit.ToJson());
             if(stats){double ms(long t)=>Math.Round(t*1000.0/System.Diagnostics.Stopwatch.Frequency,1);Console.Error.WriteLine($"[worker-stats] totalMs={ms(System.Diagnostics.Stopwatch.GetTimestamp()-bs.TBoot)} runMs={ms(bs.RunTicks)} kernelMs={ms(bs.KernelTicks)} ioMs={ms(bs.IoTicks)} copyMs={ms(bs.CopyTicks)} handoffs={bs.TotalHandoffs} csHandoffs={bs.TotalCsHandoffs}");}
             if(bs.Cpu0X64!=null&&stats){
@@ -192,14 +231,16 @@ internal static class Program
         }finally{
             g3_quiesce_smp(rc);
             foreach(var th in secThreads)if(th.IsAlive)th.Join(1000);
+            liveStop.Cancel();poller?.Join(2000);
             if(pin.IsAllocated)pin.Free();
         }
     }
     sealed class BootState
     {
-        internal readonly uint Mib,Cpus;
+        internal readonly uint Mib,Cpus,Machine;
         internal readonly bool Jit,RefMode,NoAot,PrefetchAot,Stats,DecodeDiag,SyscallDiag,HotPages,AotTrace,AuditMode;
         internal readonly DeviceBus Bus;
+        internal readonly Virtio?[] Devs;
         internal readonly AuditRecorder? Audit;
         internal Func<byte[],bool>? Observe;
         readonly object ramLock=new();
@@ -214,13 +255,13 @@ internal static class Program
         internal long KernelTicks,IoTicks,RunTicks;
         internal long CopyTicks=>0;
         internal Exception? SecError;
-        internal BootState(uint mib,uint cpus,bool jit,bool refMode,bool noAot,bool prefetchAot,bool stats,bool decodeDiag,bool syscallDiag,bool hotPages,bool aotTrace,bool auditMode,DeviceBus bus,Func<byte[],bool>? observe){
+        internal BootState(uint mib,uint cpus,bool jit,bool refMode,bool noAot,bool prefetchAot,bool stats,bool decodeDiag,bool syscallDiag,bool hotPages,bool aotTrace,bool auditMode,DeviceBus bus,Func<byte[],bool>? observe,Virtio?[] devs,uint machine){
             X64Cpus=new Chrix.X64.Cpu?[cpus];
-            Mib=mib;Cpus=cpus;Jit=jit;RefMode=refMode;NoAot=noAot;PrefetchAot=prefetchAot;
+            Mib=mib;Cpus=cpus;Machine=machine;Devs=devs;Jit=jit;RefMode=refMode;NoAot=noAot;PrefetchAot=prefetchAot;
             Stats=stats;DecodeDiag=decodeDiag;SyscallDiag=syscallDiag;HotPages=hotPages;AotTrace=aotTrace;AuditMode=auditMode;
             Bus=bus;Observe=observe;Audit=auditMode?new AuditRecorder():null;TBoot=stats?System.Diagnostics.Stopwatch.GetTimestamp():0;
         }
-        internal Physical GetRam(nint origin,uint first,uint end,uint zero){
+        internal Physical GetRam(nint origin,ulong first,ulong end,ulong zero){
             var r=Volatile.Read(ref sharedRam);if(r!=null)return r;
             lock(ramLock){
                 if(sharedRam==null){
@@ -230,6 +271,11 @@ internal static class Program
                 }
                 return sharedRam!;
             }
+        }
+        internal Dma RestoreDma(HotRamMeta r){
+            var memory=GetRam((nint)r.HeapOrigin,r.RamFirst,r.RamEnd,r.RamZero);
+            var dma=new Dma((nint)r.HeapOrigin,r.RamFirst,r.RamEnd){OnWrite=(p,n)=>memory.InvalidateCodeRange(p,n)};
+            dma.SetZeroPage(r.RamZero);Volatile.Write(ref sharedDma,dma);return dma;
         }
         internal Dma? TryGetDma()=>Volatile.Read(ref sharedDma);
         internal Dma EnsureDma(){
@@ -258,6 +304,139 @@ internal static class Program
             BinaryPrimitives.WriteUInt64LittleEndian(z.AsSpan(8),(ulong)Volatile.Read(ref syscalls));
             BinaryPrimitives.WriteUInt64LittleEndian(z.AsSpan(16),(ulong)Volatile.Read(ref faults));
             if(!obs(z))Observe=null;
+        }
+    }
+    const int HotQuiesceTimeoutMs=30000;
+    sealed class HotRuntime(BootState bs)
+    {
+        internal void Poll(ResourceClient client,CancellationToken stop){
+            while(!stop.WaitHandle.WaitOne(25)){
+                try{
+                    byte[] request=client.Call(LiveWire.Poll);
+                    if(request.Length==0)continue;
+                    if(request.Length!=4)throw new InvalidDataException("live poll frame");
+                    byte[] finish=new byte[5];request.CopyTo(finish,0);
+                    try{Checkpoint(client,request);finish[4]=1;}
+                    catch(Exception ex){Console.Error.WriteLine("[live] capture failed: "+ex.Message);}
+                    client.Call(LiveWire.Finish,payload:finish);
+                }catch(Exception ex){if(!stop.IsCancellationRequested)Console.Error.WriteLine("[live] control closed: "+ex.Message);return;}
+            }
+        }
+        void Checkpoint(ResourceClient client,byte[] request){
+            if(g3_hot_pause()!=1)throw new IOException("cannot pause worker");
+            bool sealedDisk=false;
+            try{
+                uint expect=(1u<<(int)bs.Cpus)-1u;
+                long deadline=Environment.TickCount64+HotQuiesceTimeoutMs;
+                uint mask;
+                while((mask=g3_hot_parked_mask())!=expect){
+                    if(mask==uint.MaxValue)throw new IOException("Linux refused to park all tasks");
+                    if(Environment.TickCount64>=deadline)throw new TimeoutException("vCPU rendezvous");
+                    Thread.Sleep(1);
+                }
+                var (pending,_,ok)=DmaQuiescent();
+                if(pending!=0||!ok)throw new IOException("device flush incomplete");
+                if(g3_live_seal()!=LiveWire.KernelBytes||!Capture(out var data))throw new IOException("incomplete native state");
+                byte[] snapshot=HotSnapshot.Serialize(data);
+                client.Call(LiveWire.Begin,payload:[..request,..snapshot]);
+                byte[] chunk=new byte[LiveWire.Block],frame=new byte[LiveWire.MaxFrame];request.CopyTo(frame,0);
+                for(uint bank=0;bank<2;bank++){
+                    BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(4),bank);
+                    ulong end=bank==0?data.Ram.RamBytes:LiveWire.KernelBytes;
+                    for(ulong offset=0;offset<end;offset+=LiveWire.Block){
+                        int n=(int)Math.Min((ulong)LiveWire.Block,end-offset);
+                        if(g3_live_chunk(bank,offset,chunk,(uint)n)!=n)throw new IOException("live section changed");
+                        BinaryPrimitives.WriteUInt64LittleEndian(frame.AsSpan(8),offset);
+                        int used=chunk.AsSpan(0,n).ContainsAnyExcept((byte)0)?n:0;
+                        chunk.AsSpan(0,used).CopyTo(frame.AsSpan(16));
+                        client.CallSpanBody(LiveWire.Chunk,frame.AsSpan(0,16+used));
+                    }
+                }
+                if(g3_hot_parked_mask()!=expect||(ulong)g3_hot_dma_epoch()!=data.Ram.DmaEpoch)throw new IOException("lost pause barrier");
+                client.Call(LiveWire.FreezeDisk,payload:request);sealedDisk=true;
+            }finally{
+                g3_hot_resume(sealedDisk?1:0);
+            }
+        }
+        (int pending,int flushed,bool ok) DmaQuiescent(){
+            var devs=bs.Devs;int pending=0,flushed=0;bool ok=true;int held=0;
+            try{
+                for(;held<devs.Length;held++)if(devs[held] is {} d)Monitor.Enter(d.Gate);
+                foreach(var d in devs){
+                    if(d==null||!d.Configured)continue;
+                    // Preposted RX buffers still belong to the driver. Only claimed heads are in flight.
+                    if(d.HasClaimedDma)pending++;
+                    if(d is BlockDevice b&&!b.Store.ReadOnly){
+                        try{b.Store.Flush();flushed++;}catch(Exception e)when(e is IOException or InvalidDataException or UnauthorizedAccessException){ok=false;}
+                    }
+                }
+            }finally{for(int i=held-1;i>=0;i--)if(devs[i] is {} d)Monitor.Exit(d.Gate);}
+            return(pending,flushed,ok);
+        }
+        bool Capture(out HotSnapshotData data){
+            data=new HotSnapshotData();
+            ulong[] meta=new ulong[16];
+            if(g3_hot_ram_meta(meta,16)!=1)return false;
+            uint cpus=bs.Cpus;uint mask=g3_hot_parked_mask();ulong epoch0=(ulong)g3_hot_dma_epoch();long accesses0=bs.Bus.Accesses;
+            if(meta[9]!=bs.Machine||meta[10]!=cpus||meta[11]!=HotSnapshot.AotStateBytes||meta[12]!=HotSnapshot.PacketBytes||meta[15]!=((ulong)bs.Mib<<20)||meta[14]+meta[4]!=meta[15])return false;
+            data.Flags=HotSnapshot.FlagBoundary;
+            data.Machine=bs.Machine;data.Cpus=cpus;data.RamMib=bs.Mib;data.AotStateBytes=HotSnapshot.AotStateBytes;data.PacketBytes=HotSnapshot.PacketBytes;
+            var r=data.Ram;
+            r.RamBytes=meta[4];r.HeapOrigin=meta[0];r.RamFirst=meta[14];r.RamEnd=meta[15];r.RamZero=meta[3];r.LargePageBytes=meta[6];r.ReservedSize=meta[8];r.DmaEpoch=meta[13];
+            r.LargePagesActive=(uint)meta[5];r.ReservedRam=(uint)meta[7];r.PageSize=HotSnapshot.PageSize;r.Machine=bs.Machine;r.Cpus=cpus;r.AotStateBytes=HotSnapshot.AotStateBytes;r.PacketBytes=HotSnapshot.PacketBytes;
+            for(uint v=0;v<cpus;v++){
+                var st=new HotVcpuState{VcpuId=v,AotState=new byte[HotSnapshot.AotStateBytes],Packet=new byte[HotSnapshot.PacketBytes]};
+                if(g3_hot_capture_aotstate(v,st.AotState,(uint)st.AotState.Length)!=1||g3_hot_copy_packet(v,st.Packet,(uint)st.Packet.Length)!=1)return false;
+                st.Flags=HotVcpuState.FlagValid|(((mask>>(int)v)&1)!=0?HotVcpuState.FlagParked:0);
+                data.Vcpus.Add(st);
+            }
+            var devs=bs.Devs;
+            for(int slot=0;slot<devs.Length;slot++){
+                if(devs[slot] is not {} d)continue;
+                var rec=new HotDeviceState{Slot=(uint)slot,DeviceId=d.Id,Status=d.Status,Irq=d.Irq,Completions=(ulong)d.Completions,Rejects=(ulong)d.Rejects,Resets=(ulong)d.Resets};
+                if(d is ConsoleDevice con){rec.Cols=con.Cols;rec.Rows=con.Rows;rec.Metrics[0]=con.Tx;rec.Metrics[1]=con.Rx;rec.Metrics[2]=(ulong)con.Resizes;rec.Metrics[3]=con.Generation;}
+                else if(d is BlockDevice blk){rec.Metrics[0]=(ulong)blk.Reads;rec.Metrics[1]=(ulong)blk.Writes;rec.Metrics[2]=(ulong)blk.Flushes;rec.Metrics[3]=(ulong)blk.Batches;rec.Metrics[4]=(ulong)blk.MaxBatched;rec.Metrics[5]=(ulong)blk.Pipelined;rec.Metrics[6]=(ulong)blk.PumpTicks;rec.Metrics[7]=(ulong)blk.WaitTicks;}
+                else if(d is EthernetDevice eth){rec.Metrics[0]=(ulong)eth.Sent;rec.Metrics[1]=(ulong)eth.Received;rec.Metrics[2]=(ulong)eth.TxBatches;rec.Metrics[3]=(ulong)eth.TxMaxBatch;}
+                else if(d is VsockDevice vs){rec.Metrics[0]=(ulong)vs.Frames;rec.Metrics[1]=(ulong)vs.Denials;rec.Metrics[2]=(ulong)vs.Messages;}
+                else if(d is NinePDevice np){rec.Metrics[0]=(ulong)np.Requests;}
+                d.ExportHotQueueState(rec);
+                data.Devices.Add(rec);
+            }
+            if((ulong)g3_hot_dma_epoch()!=epoch0||bs.Bus.Accesses!=accesses0)return false;
+            return true;
+        }
+        // Runs in a new worker before secondary vCPUs are released. User registers
+        // come from Linux task_struct and pt_regs. No stale JIT state is imported.
+        internal void RestoreDevices(HotSnapshotData snap){
+            ulong[] meta=new ulong[16];var r=snap.Ram;
+            if(g3_hot_ram_meta(meta,16)!=1||meta[0]!=r.HeapOrigin||meta[3]!=r.RamZero||meta[4]!=r.RamBytes||meta[14]!=r.RamFirst||meta[15]!=r.RamEnd||
+               snap.Devices.Count!=bs.Devs.Count(d=>d!=null)||snap.Vcpus.Any(v=>v.Flags!=(HotVcpuState.FlagValid|HotVcpuState.FlagParked)))throw new InvalidDataException("live machine mismatch");
+            var dma=bs.RestoreDma(r);
+            var tables=new List<(ulong p,ulong size)>();
+            foreach(var rec in snap.Devices){
+                if(rec.Slot>=bs.Devs.Length||bs.Devs[rec.Slot] is not {} d||!d.ImportHotQueueState(rec,dma,true))throw new InvalidDataException("incompatible device");
+                foreach(var ring in rec.Rings){
+                    if(ring.Next!=ring.Used)throw new InvalidDataException("pending DMA");
+                    if(ring.Ready==0)continue;
+                    var q=new VQueue{N=ring.N,Desc=ring.Desc,Avail=ring.Avail,Done=ring.Done};
+                    if(dma.U16(ring.Done+2)!=ring.Used||unchecked((ushort)(dma.U16(ring.Avail+2)-ring.Next))>ring.N)throw new InvalidDataException("invalid ring indices");
+                    foreach(var t in q.Tables()){
+                        if(tables.Any(p=>VQueue.Overlap(t.p,t.size,p.p,p.size)))throw new InvalidDataException("overlapping device rings");
+                        tables.Add(t);
+                    }
+                }
+            }
+            foreach(var rec in snap.Devices){
+                var d=bs.Devs[rec.Slot]!;
+                if(!d.ImportHotQueueState(rec,dma,false))throw new InvalidDataException("device restore rejected");
+                d.Completions=(long)rec.Completions;d.Rejects=(long)rec.Rejects;d.Resets=(long)rec.Resets;
+                switch(d){
+                    case ConsoleDevice con:con.Cols=(ushort)rec.Cols;con.Rows=(ushort)rec.Rows;con.Tx=rec.Metrics[0];con.Rx=rec.Metrics[1];con.RebindAfterFork();break;
+                    case BlockDevice b:b.Reads=(long)rec.Metrics[0];b.Writes=(long)rec.Metrics[1];b.Flushes=(long)rec.Metrics[2];break;
+                    case EthernetDevice eth:eth.RebindAfterFork();break;
+                    case VsockDevice vs:vs.RebindAfterFork();break;
+                }
+            }
         }
     }
     static bool SyscallMayTouchCode(Mmu m,long nr,ulong a0,ulong a1,ulong a2,ulong a3,ulong a4)=>nr switch{
@@ -302,16 +481,16 @@ internal static class Program
         nint box=g2_packet(),io=g3_io_packet();uint tid=GetCurrentThreadId();ulong localHandoffs=0,csHandoffs=0,prevRsp=ulong.MaxValue;bool needCodeBump=true,aotBumpKe=true,aotForceRecheck=false;long lastDmaEpoch=0;
         ulong Field(int off)=>(ulong)Marshal.ReadInt64(box,off); uint IO(int off)=>(uint)Marshal.ReadInt32(io,off);
         while(rc is 256 or 257){if(tid!=GetCurrentThreadId())throw new InvalidDataException("rendezvous thread");
-            if(rc==257){if(IO(0)!=1||IO(4)!=56||(ulong)Marshal.ReadInt64(io,48)!=(bs.Mib<<20))throw new InvalidDataException("device packet");
+            if(rc==257){if(IO(0)!=1||IO(4)!=56||(ulong)Marshal.ReadInt64(io,48)!=((ulong)bs.Mib<<20))throw new InvalidDataException("device packet");
                 long ti=bs.Stats&&vcpuId==0?System.Diagnostics.Stopwatch.GetTimestamp():0;
                 var dma=bs.EnsureDma();
                 (uint v,uint irq)=bs.Bus.Access(dma,IO(8),IO(12),(int)IO(16),IO(20)!=0,IO(24));
                 long tr=bs.Stats&&vcpuId==0?System.Diagnostics.Stopwatch.GetTimestamp():0;if(bs.Stats&&vcpuId==0)bs.IoTicks+=tr-ti;
                 rc=g3_io_resume(IO(28),v,irq);if(bs.Stats&&vcpuId==0)bs.KernelTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-tr;continue;}
             int pktSize=Marshal.ReadInt32(box,4);
-            if(Marshal.ReadInt32(box)!=1||(pktSize!=920&&pktSize!=1184&&pktSize!=1336)||Field(48)>uint.MaxValue||Field(56)==0||Field(72)!=(bs.Mib<<20))throw new InvalidDataException("CPU packet");
+            if(Marshal.ReadInt32(box)!=1||(pktSize!=920&&pktSize!=1184&&pktSize!=1336&&pktSize!=1624)||Field(48)>uint.MaxValue||Field(56)==0||Field(72)!=((ulong)bs.Mib<<20))throw new InvalidDataException("CPU packet");
             if(x64==null){
-                x64=new(bs.GetRam((nint)Field(56),checked((uint)Field(64)),bs.Mib<<20,checked((uint)Field(80)))){VcpuId=vcpuId,EnableIl=bs.Jit,ReportFirstUnknown=bs.DecodeDiag,DiagnoseSyscalls=bs.SyscallDiag,DiagnoseStats=bs.Stats&&vcpuId==0,DiagnoseHotPages=bs.HotPages&&vcpuId==0,DiagnoseAotTrace=bs.AotTrace&&vcpuId==0};
+                x64=new(bs.GetRam((nint)Field(56),(ulong)Field(64),(ulong)bs.Mib<<20,(ulong)Field(80))){VcpuId=vcpuId,EnableIl=bs.Jit,ReportFirstUnknown=bs.DecodeDiag,DiagnoseSyscalls=bs.SyscallDiag,DiagnoseStats=bs.Stats&&vcpuId==0,DiagnoseHotPages=bs.HotPages&&vcpuId==0,DiagnoseAotTrace=bs.AotTrace&&vcpuId==0};
                 if(bs.RefMode){x64.EnableBlocks=false;x64.EnableIl=false;}
                 else{x64.EnableHostMath();if(bs.Jit&&!bs.NoAot)x64.EnableAot(prefetch:bs.PrefetchAot);}
                 if(bs.Stats)x64.StartExecutionStats();
@@ -376,14 +555,14 @@ internal static class Program
         IArm64Vm? vm=null;
         nint box=g2_packet(),io=g3_io_packet();uint tid=GetCurrentThreadId();ulong localHandoffs=0;
         ulong Field(int off)=>(ulong)Marshal.ReadInt64(box,off); uint IO(int off)=>(uint)Marshal.ReadInt32(io,off);
-        Physical GetArm64Ram(nint origin,uint first,uint zero)=>bs.GetRam(origin,first,bs.Mib<<20,zero);
+        Physical GetArm64Ram(nint origin,ulong first,ulong zero)=>bs.GetRam(origin,first,(ulong)bs.Mib<<20,zero);
         while(rc is 256 or 257){if(tid!=GetCurrentThreadId())throw new InvalidDataException("rendezvous thread");
-            if(rc==257){if(IO(0)!=1||IO(4)!=56||(ulong)Marshal.ReadInt64(io,48)!=(bs.Mib<<20))throw new InvalidDataException("device packet");
+            if(rc==257){if(IO(0)!=1||IO(4)!=56||(ulong)Marshal.ReadInt64(io,48)!=((ulong)bs.Mib<<20))throw new InvalidDataException("device packet");
                 var dma=bs.EnsureDma();
                 (uint v,uint irq)=bs.Bus.Access(dma,IO(8),IO(12),(int)IO(16),IO(20)!=0,IO(24));
                 rc=g3_io_resume(IO(28),v,irq);continue;}
             int pktSize=Marshal.ReadInt32(box,4);
-            if(Marshal.ReadInt32(box)!=1||(pktSize!=920&&pktSize!=1184&&pktSize!=1336)||Field(48)>uint.MaxValue||Field(56)==0||Field(72)!=(bs.Mib<<20))throw new InvalidDataException("CPU packet");
+            if(Marshal.ReadInt32(box)!=1||(pktSize!=920&&pktSize!=1184&&pktSize!=1336&&pktSize!=1624)||Field(48)>uint.MaxValue||Field(56)==0||Field(72)!=((ulong)bs.Mib<<20))throw new InvalidDataException("CPU packet");
             vm??=CreateArm64Vm();
             var ev=vm.StepPacket(box,GetArm64Ram,bs.Mib,bs.Jit,Field(16),Field(24),Field(32),Field(48)!=0,Field(88),Field(40),out uint dir,out ulong addr,out ulong insn,out ulong left,out ulong cnt);
             localHandoffs++;if(bs.Observe!=null)bs.Sample(ev);
@@ -455,7 +634,7 @@ internal static class Program
             int n=0;
             try{
                 for(;n<dst.Length;n++){
-                    if(!m.TryTranslateRead(va+(ulong)n,out uint pa))break;
+                    if(!m.TryTranslateRead(va+(ulong)n,out ulong pa))break;
                     byte b=m.Ram.ReadByteFast(pa);
                     if(b==0)break;
                     dst[n]=b;
@@ -470,7 +649,7 @@ internal static class Program
             int n=0;
             try{
                 for(;n<tmp.Length;n++){
-                    if(!m.TryTranslateExec(va+(ulong)n,out uint pa)&&!m.TryTranslateRead(va+(ulong)n,out pa))break;
+                    if(!m.TryTranslateExec(va+(ulong)n,out ulong pa)&&!m.TryTranslateRead(va+(ulong)n,out pa))break;
                     tmp[n]=m.Ram.ReadByteFast(pa);
                 }
             }finally{m.Faulted=sf;m.FaultVa=sv;m.FaultAccess=sa;}

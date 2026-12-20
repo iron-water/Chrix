@@ -167,11 +167,12 @@ internal sealed class WarmWorkerPool : IDisposable
         return true;
     }
 
-    static bool ValidClaimLease(string epoch, string digest, uint ram, string mode, string cmdline)
+    // Instance method: the RAM ceiling depends on the pool machine (62 = amd64 up to 8 GiB, 183 = arm64 1536 MiB).
+    bool ValidClaimLease(string epoch, string digest, uint ram, string mode, string cmdline)
     {
         if (!IsHex(epoch, 32) || !IsHex(digest, 64)) return false;
         if (mode is not ("interp" or "jit")) return false;
-        if (ram is < 48 or > 1536) return false;
+        if (ram < Admission.MinGuestRamMiB || ram > Admission.MaxGuestRamMiBForMachine(machine)) return false;
         if (cmdline.Length > 450) return false;
         foreach (char c in cmdline)
             if (c < ' ' || c > '~' || c == '"' || c == '\\') return false;

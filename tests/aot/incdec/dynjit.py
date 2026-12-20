@@ -92,10 +92,11 @@ class State(C.Structure):
                 ('xmm', U64 * 32), ('ymmh', U64 * 32), ('budget', U64), ('poll_at', U64),
                 ('steps_done', U64), ('fault_va', U64), ('fault_access', U32),
                 ('misaligned', U32), ('pgd', U64), ('serial', U64), ('ram_origin', U64),
-                ('ram_first', U32), ('ram_end', U32), ('ram_zero', U32),
+                ('legacy_first', U32), ('legacy_end', U32), ('legacy_zero', U32),
                 ('smc_count', U32), ('new_code_frame', U32), ('v3_active', U32),
                 ('xmm_dirty', U32), ('vcpu_id', U32), ('aot_hits', U64),
-                ('aot_entries', U64), ('aot_fallbacks', U64), ('tlb_walks', U64)]
+                ('aot_entries', U64), ('aot_fallbacks', U64), ('tlb_walks', U64),
+                ('ram_first', U64), ('ram_end', U64), ('ram_zero', U64)]
 
 
 class Failure(Exception):
@@ -462,7 +463,7 @@ def check_identity(identity, info, expected_features, digest, *, unproven):
             expected=expected_features, actual=features)
     require(_HEX16_RE.fullmatch(str(info.get('buildId', ''))) is not None
             and build == int(info['buildId'], 16), 'DLL build identity mismatch')
-    require(info.get('abiVersion') == 1, 'DLL abiVersion must be 1')
+    require(info.get('abiVersion') in (1, 2), 'unsupported DLL abiVersion')
     if unproven:
         require(solver == 0, 'unproven DLL rule solver identity must be zero', solver=solver)
         require(manifest == bytes(32), 'unproven DLL rule identity digest must be all zero',
@@ -501,8 +502,10 @@ class Machine:
         self.lib = C.CDLL(str(self.path))
         try:
             self.call = self.bind('run', C.c_int, C.POINTER(State))
-            self.mark = self.bind('mark_code_frame', None, U32, U32)
-            self.invalidate = self.bind('invalidate_frame', None, U32)
+            self.abi = self.bind('abi_version', U32)()
+            frame_type = U64 if self.abi == 2 else U32
+            self.mark = self.bind('mark_code_frame', None, U32, frame_type)
+            self.invalidate = self.bind('invalidate_frame', None, frame_type)
             self.count = self.bind('incdec_stats', C.c_int, U32, PTR, PTR)
             self.rule_stats = self.bind('rule_stats', U32, U32, PTR, U32)
             self.jit_stats = self.bind('dynjit_stats', None, U32, PTR, PTR, PTR, PTR)
@@ -514,8 +517,8 @@ class Machine:
             enable = self.bind('enable_dynjit_ex', C.c_int, PTR, PTR, PTR, U32, PTR)
         except AttributeError as exc:
             raise ValueError(f'{self.path.name}: missing extended export ({exc})')
-        require(C.sizeof(State) == 808 and State.vcpu_id.offset == 772
-                and State.budget.offset == 680 and abi() == 1, 'AotState ABI mismatch')
+        require(C.sizeof(State) == 832 and State.ram_first.offset == 808 and State.vcpu_id.offset == 772
+                and State.budget.offset == 680 and abi() in (1, 2), 'AotState ABI mismatch')
         identity = (U8 * 48)()
         require(identity_fn(identity) == 1, 'invalid DLL rule identity')
         self.identity = bytes(identity)
@@ -539,7 +542,8 @@ class Machine:
             self.map(va, frame, rights)
         for n in range(8, 32):
             self.map(n, n, 0x5b)
-        self.base = State(pgd=PAGE, ram_origin=self.origin, ram_first=PAGE, ram_end=len(self.ram),
+        self.base = State(pgd=PAGE, ram_origin=self.origin, legacy_first=PAGE, legacy_end=len(self.ram),
+                          ram_first=PAGE, ram_end=len(self.ram),
                           ram_zero=0, mxcsr=0x1f80, fs=0x1100, gs=0x2200)
         self.base.r[:] = [0x5050505000000000 + i for i in range(16)]
         self.base.r[4] = 0x7800

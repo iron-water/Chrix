@@ -12,7 +12,7 @@
  *  - Every compiled guest 4 KiB page is marked in the shared g_is_code_frame[]
  *    registry. MARKCODE remains an ABI-compatible legacy exit but is not emitted
  *    by the current runtime. write_tlb NEVER caches code frames; any write
- *    to a code frame increments g_frame_gen[pg] + g_global_smc_epoch and exits
+ *    to a code frame increments its physical generation and exits
  *    cleanly at the exact next RIP (AOT_EXIT_SMC).
  *  - Zero CRT dependencies, zero callbacks into C#, SMP-safe per-vCPU code caches.
  */
@@ -147,25 +147,27 @@ typedef struct DynLinkSlot {
     uint64_t exec_gen;
     void    *target;
     uint64_t tgt_page_va;
-    uint32_t tgt_frame;
+    uint32_t tgt_frame;   /* physical page number (frame >> 12): page numbers stay 32-bit */
     uint32_t tgt_fg;
 } DynLinkSlot;
 _Static_assert(sizeof(DynLinkSlot) == 32, "DynLinkSlot must be 32 bytes");
 
 typedef struct DynBlockEnt {
-    uint32_t pa;        /* frame | (pc & 4095u) — ASLR-immune physical address */
+    uint64_t pa;        /* frame | (pc & 4095) — ASLR-immune 64-bit physical byte address */
     uint32_t frame_gen; /* (g_frame_gen[pg] << 2) | ((v3_active & 1u) << 1) | (ro & 1u) */
+    uint32_t pad;       /* keeps `code` 8-byte aligned behind the 64-bit pa */
     void    *code;
 } DynBlockEnt;
-_Static_assert(sizeof(DynBlockEnt) == 16, "DynBlockEnt must be 16 bytes");
+_Static_assert(sizeof(DynBlockEnt) == 24, "DynBlockEnt must be 24 bytes");
 
 typedef struct DynPartialEnt {
-    uint32_t pa;
+    uint64_t pa;
     uint32_t fg;
     uint32_t end_off;
     uint32_t pad;
     void    *code;
 } DynPartialEnt;
+_Static_assert(sizeof(DynPartialEnt) == 32, "DynPartialEnt must be 32 bytes");
 
 typedef struct __attribute__((aligned(64))) DynTabStripe {
     volatile uint32_t lock;
@@ -177,14 +179,15 @@ typedef struct __attribute__((aligned(64))) DynInflightSlot {
     volatile uint32_t lock;
     volatile uint32_t busy;
     volatile uint32_t waiters;
-    uint32_t          pa;
+    uint32_t          pad0;
+    uint64_t          pa;
     uint32_t          fg;
 } DynInflightSlot;
 
 typedef struct __attribute__((aligned(128))) DynShared {
     /* Read-mostly after dyn_init_shared_locked */
     uint8_t          *base;
-    DynBlockEnt      *tab;            /* shared PAGE_READWRITE 1M-entry 8-way block table (16 MiB) */
+    DynBlockEnt      *tab;            /* shared PAGE_READWRITE 1M-entry 8-way block table (24 MiB) */
     uint8_t           inited;
     uint8_t           failed;
     uint8_t           pad8[2];
@@ -273,15 +276,28 @@ static DynVcpuState    g_dyn_vcpus[AOT_MAX_VCPUS];
 static DynTabStripe    g_dyn_tab_stripes[DYN_TAB_STRIPES];
 static DynInflightSlot g_dyn_inflight[DYN_INFLIGHT_SLOTS];
 /* Per-physical-page 2-bit-per-offset Bloom filter of compiled trace start offsets (eliminates ~95% of 16 MiB ds->tab DRAM misses). */
-static uint64_t          g_page_off_bloom[AOT_MAX_PAGES];
+static uint64_t         *g_page_off_bloom;
 static volatile uint32_t g_jitc_page_busy[256];
 static __forceinline uint64_t dyn_bloom_mask(uint32_t off) {
     return (1ULL << (off & 63u)) | (1ULL << (((off * 0x9E3779B1u) >> 26) & 63u));
 }
-static __forceinline void dyn_bloom_mark(uint32_t pa) {
-    uint32_t pg = pa >> 12;
-    if (__builtin_expect(pg < AOT_MAX_PAGES, 1)) {
-        uint64_t m = dyn_bloom_mask(pa & 4095u);
+/* Set index of the 64-bit physical address `pa` in the shared block table. Both the
+ * writer and the reader must use this one function: the high 32 address bits are
+ * folded in, so RAM above 4 GiB never aliases the low 4 GiB. */
+static __forceinline uint32_t dyn_tab_set(uint64_t pa) {
+    uint64_t h = pa * 0x9E3779B97F4A7C15ULL;
+    return (uint32_t)((h >> 32) ^ (h >> 15)) & DYN_TAB_MASK;
+}
+/* Same 64-bit fold for the SMP in-flight compile slot of a physical address. */
+static __forceinline uint32_t dyn_inflight_set(uint64_t pa) {
+    uint64_t h = pa * 0x9E3779B97F4A7C15ULL;
+    return (uint32_t)((h >> 32) ^ (h >> 15)) & DYN_INFLIGHT_MASK;
+}
+static __forceinline void dyn_bloom_mark(uint64_t pa) {
+    uint64_t pg64 = pa >> 12;
+    if (__builtin_expect(pg64 < (uint64_t)g_registry_pages, 1)) {
+        uint32_t pg = (uint32_t)pg64;
+        uint64_t m = dyn_bloom_mask((uint32_t)pa & 4095u);
         if ((__atomic_load_n(&g_page_off_bloom[pg], __ATOMIC_RELAXED) & m) != m)
             __atomic_fetch_or(&g_page_off_bloom[pg], m, __ATOMIC_RELEASE);
     }
@@ -312,7 +328,7 @@ static uint64_t      *g_miss_ent_tab = NULL; /* 65536-slot open-addressed dedup 
 static void dyn_lock(volatile uint32_t *lk);
 static void dyn_unlock(volatile uint32_t *lk);
 static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv, const uint8_t *page_in,
-                                     uint64_t start_pc, uint32_t frame, uint32_t fg, int allow_flush,
+                                     uint64_t start_pc, uint64_t frame, uint32_t fg, int allow_flush,
                                      uint8_t *tpl_out, uint32_t tpl_cap, uint32_t *tpl_bytes_out, void **code_out);
 
 static __forceinline void dyn_lock(volatile uint32_t *lk) {
@@ -2312,16 +2328,16 @@ static __attribute__((noinline)) int dyn_vex_helper_impl(AotState *st, AotCtx *c
 
 /* ---------- Strict W^X Slab Allocator & Shared Stubs ---------- */
 
-static void *aot_dynjit_get_or_compile_ex(AotState *st, AotCtx *ctx, uint64_t pc, uint32_t frame, int allow_flush);
+static void *aot_dynjit_get_or_compile_ex(AotState *st, AotCtx *ctx, uint64_t pc, uint64_t frame, int allow_flush);
 static int aot_dynjit_run_trampoline(AotState *st, AotCtx *ctx, uint64_t code_addr, uint32_t entry_id);
-static __forceinline void *dyn_tab_lookup(DynVcpuState *dv, uint32_t pa, uint32_t fg);
+static __forceinline void *dyn_tab_lookup(DynVcpuState *dv, uint64_t pa, uint32_t fg);
 static __forceinline uint32_t dyn_make_fg(uint32_t pg, uint32_t v3, uint8_t ro) {
     return (__atomic_load_n(&g_frame_gen[pg], __ATOMIC_ACQUIRE) << 2) | ((v3 & 1u) << 1) | ((uint32_t)ro & 1u);
 }
 
-static __forceinline void dyn_tab_put_one(DynShared *ds, uint32_t pa, uint32_t fg, void *code) {
+static __forceinline void dyn_tab_put_one(DynShared *ds, uint64_t pa, uint32_t fg, void *code) {
     if (!ds->tab) return;
-    uint32_t s = ((pa * 0x9E3779B1u) >> 15) & DYN_TAB_MASK;
+    uint32_t s = dyn_tab_set(pa);
     DynBlockEnt *way = ds->tab + ((size_t)s * DYN_TAB_WAYS);
     DynTabStripe *ts = &g_dyn_tab_stripes[s & DYN_TAB_STRIPE_MASK];
     dyn_lock(&ts->lock);
@@ -2337,8 +2353,9 @@ static __forceinline void dyn_tab_put_one(DynShared *ds, uint32_t pa, uint32_t f
         if (empty < 0) {
             if (way[i].code == NULL) empty = (int)i;
             else {
-                uint32_t wpg = way[i].pa >> 12;
-                if (wpg >= AOT_MAX_PAGES || (way[i].frame_gen >> 2) != __atomic_load_n(&g_frame_gen[wpg], __ATOMIC_RELAXED))
+                uint64_t wpg64 = way[i].pa >> 12;
+                if (wpg64 >= (uint64_t)g_registry_pages ||
+                    (way[i].frame_gen >> 2) != __atomic_load_n(&g_frame_gen[(uint32_t)wpg64], __ATOMIC_RELAXED))
                     empty = (int)i;
             }
         }
@@ -2360,7 +2377,7 @@ static void dyn_publish_partials(DynVcpuState *dv, uint32_t seal_limit) {
     for (uint32_t i = 0u; i < dv->n_partial; i++) {
         DynPartialEnt pe = dv->partial[i];
         uint32_t pe_end_page = (pe.end_off + 4095u) & ~4095u;
-        if (seal_limit == 0xFFFFFFFFu || pe_end_page <= seal_limit) {
+        if (seal_limit == UINT32_MAX || pe_end_page <= seal_limit) {
             dyn_tab_put_one(ds, pe.pa, pe.fg, pe.code);
         } else {
             dv->partial[keep++] = pe;
@@ -2491,7 +2508,7 @@ static void dyn_try_quiescent_flush(void) {
         }
         __atomic_thread_fence(__ATOMIC_RELEASE);
         if (ds->tab) aot_zero_fast(ds->tab, (size_t)DYN_TAB_SETS * DYN_TAB_WAYS * sizeof(DynBlockEnt));
-        aot_zero_fast(g_page_off_bloom, sizeof(g_page_off_bloom));
+        if (g_page_off_bloom) aot_zero_fast(g_page_off_bloom, (size_t)g_registry_pages * sizeof(*g_page_off_bloom));
         for (uint32_t i = 0u; i < DYN_TAB_STRIPES; i++) {
             uint32_t s = __atomic_load_n(&g_dyn_tab_stripes[i].seq, __ATOMIC_RELAXED);
             __atomic_store_n(&g_dyn_tab_stripes[i].seq, s + 1u, __ATOMIC_RELEASE);
@@ -2526,19 +2543,23 @@ static __forceinline void dyn_sync_vcpu_on_entry(AotCtx *ctx) {
     }
 }
 
-static int dyn_verify_cross_page(AotState *st, AotCtx *ctx, uint64_t next_page_va, uint64_t exp_fg_frame) {
-    uint32_t exp_frame = (uint32_t)exp_fg_frame;
-    uint32_t exp_fg = (uint32_t)(exp_fg_frame >> 32);
-    uint32_t nf = 0u;
-    if (aot_translate_exec(st, ctx, next_page_va, &nf) &&
-        nf == exp_frame &&
+static int dyn_verify_cross_page(AotState *st, AotCtx *ctx, uint64_t next_page_va, uint64_t exp_fg_pg) {
+    /* exp_fg_pg packs ((uint64_t)fg << 32) | (frame >> 12): the page number, never the
+     * 64-bit byte frame, so no address bit is lost in the cold-trampoline handoff. */
+    uint32_t exp_pg = (uint32_t)exp_fg_pg;
+    uint32_t exp_fg = (uint32_t)(exp_fg_pg >> 32);
+    uint64_t nf = 0u;
+    if (exp_pg < g_registry_pages &&
+        aot_translate_exec(st, ctx, next_page_va, &nf) &&
+        (nf >> 12) == (uint64_t)exp_pg &&
         aot_is_code_frame(nf) &&
-        __atomic_load_n(&g_frame_gen[nf >> 12], __ATOMIC_ACQUIRE) == exp_fg) {
+        __atomic_load_n(&g_frame_gen[exp_pg], __ATOMIC_ACQUIRE) == exp_fg) {
         return 1;
     }
     /* Next page mapping/generation changed: invalidate current page's stale trace so it recompiles cleanly! */
-    uint32_t cf = 0u;
-    if (aot_translate_exec(st, ctx, next_page_va - 4096ULL, &cf) && cf != st->ram_zero && (cf >> 12) < AOT_MAX_PAGES) {
+    uint64_t cf = 0u;
+    if (aot_translate_exec(st, ctx, next_page_va - 4096ULL, &cf) && cf != st->ram_zero &&
+        (cf >> 12) < (uint64_t)g_registry_pages) {
         __atomic_fetch_add(&g_frame_gen[cf >> 12], 1u, __ATOMIC_RELEASE);
         __atomic_fetch_add(&g_page_write_epoch, 1ULL, __ATOMIC_RELEASE);
         aot_bump_exec_gen(ctx);
@@ -2559,12 +2580,12 @@ static __forceinline int dyn_vprotect(void *addr, size_t sz, uint32_t prot, uint
 }
 
 /* Zero-alloc, zero-VirtualProtect lookup in dv->tab: populates pc_cache and chains directly without exiting dyn_enter! */
-static void *dyn_dispatch_resolve_ex(AotState *st, AotCtx *ctx, uint64_t target_pc, uint8_t *out_ro, uint32_t *out_frame) {
+static void *dyn_dispatch_resolve_ex(AotState *st, AotCtx *ctx, uint64_t target_pc, uint8_t *out_ro, uint64_t *out_frame) {
     AOT_PROF_START(_t);
-    uint32_t frame = 0u;
+    uint64_t frame = 0u;
     uint8_t ro = 0u;
     if (!aot_translate_exec_ro(st, ctx, target_pc, &frame, &ro)) { AOT_PROF_END(_t, 10, 11); return NULL; }
-    if (frame == st->ram_zero || (frame >> 12) >= AOT_MAX_PAGES) { AOT_PROF_END(_t, 10, 11); return NULL; }
+    if (frame == st->ram_zero || (frame >> 12) >= (uint64_t)g_registry_pages) { AOT_PROF_END(_t, 10, 11); return NULL; }
     if (!aot_is_code_frame(frame)) { AOT_PROF_END(_t, 10, 11); return NULL; }
     if (g_aot_page_count != 0u) {
         int need_mark = 0;
@@ -2575,9 +2596,10 @@ static void *dyn_dispatch_resolve_ex(AotState *st, AotCtx *ctx, uint64_t target_
     uint32_t vid = st->vcpu_id < AOT_MAX_VCPUS ? st->vcpu_id : 0u;
     DynVcpuState *dv = &g_dyn_vcpus[vid];
     if (__builtin_expect(!dv->inited || dv->seen_epoch != __atomic_load_n(&ds->cache_epoch, __ATOMIC_ACQUIRE), 0)) { AOT_PROF_END(_t, 10, 11); return NULL; }
-    uint32_t pg = frame >> 12;
+    uint32_t pg = (uint32_t)(frame >> 12);
     uint32_t fg = dyn_make_fg(pg, st->v3_active, ro);
-    uint64_t ffg = ((uint64_t)fg << 32) | (uint64_t)frame;
+    /* AotPcCache.frame_fg packs ((uint64_t)fg << 32) | page number; the byte frame is 64-bit. */
+    uint64_t ffg = ((uint64_t)fg << 32) | (uint64_t)pg;
     /* Fast path: pc_cache already holds this PC with exact matching (frame, fg) -> skip 16 MiB ds->tab DRAM lookup! */
     AotPcCache *pset = &ctx->pc_cache[aot_pc_set_idx(target_pc)];
     for (int w = 0; w < 2; w++) {
@@ -2598,7 +2620,7 @@ static void *dyn_dispatch_resolve_ex(AotState *st, AotCtx *ctx, uint64_t target_
             return (void *)(uintptr_t)pset[w].base_va;
         }
     }
-    uint32_t pa = frame | (uint32_t)(target_pc & 4095u);
+    uint64_t pa = frame | (target_pc & 4095u);
     void *code = dyn_tab_lookup(dv, pa, fg);
     if (code == NULL || !dyn_ensure_vcpu_links(dv)) { AOT_PROF_END(_t, 10, 11); return NULL; }
     if (ro) aot_set_ro_code_frame(frame);
@@ -2624,13 +2646,13 @@ static void *dyn_link_resolve_common(AotState *st, AotCtx *ctx, DynLinkSlot *slo
     uint64_t page_va = target_pc & ~4095ULL;
     /* Fast path: slot was previously resolved to this exact page_va -> verify PTE + frame_gen only (ZERO pc_cache / ds->tab!) */
     if (__builtin_expect(slot->target != NULL && slot->tgt_page_va == page_va, 1)) {
-        uint32_t frame = 0u;
+        uint64_t frame = 0u;
         uint8_t is_ro = 0u;
         if (aot_translate_exec_ro(st, ctx, target_pc, &frame, &is_ro) &&
-            frame == slot->tgt_frame &&
+            (frame >> 12) == (uint64_t)slot->tgt_frame &&
             (!is_ro_site || is_ro) &&
             aot_is_code_frame(frame) &&
-            dyn_make_fg(frame >> 12, st->v3_active, is_ro) == slot->tgt_fg) {
+            dyn_make_fg((uint32_t)(frame >> 12), st->v3_active, is_ro) == slot->tgt_fg) {
             if (!dyn_ensure_vcpu_links(dv)) { AOT_PROF_END(_t, 10, 11); return NULL; }
             if (!ctx->dual_va_alias) {
                 if (is_ro_site) aot_set_ro_code_frame(frame);
@@ -2645,7 +2667,7 @@ static void *dyn_link_resolve_common(AotState *st, AotCtx *ctx, DynLinkSlot *slo
     AOT_PROF_END(_t, 10, 11);
     const AotPcCache *c = aot_pc_lookup(ctx, target_pc);
     void *code = NULL;
-    uint32_t frame = 0u;
+    uint64_t frame = 0u;
     uint8_t is_ro = 0u;
     if (__builtin_expect(c != NULL && c->base_va != 0ULL &&
         (is_ro_site ? (c->entry_id == AOT_DYNJIT_RO_ENTRY_ID)
@@ -2657,11 +2679,12 @@ static void *dyn_link_resolve_common(AotState *st, AotCtx *ctx, DynLinkSlot *slo
         code = dyn_dispatch_resolve_ex(st, ctx, target_pc, &is_ro, &frame);
     }
     if (code == NULL) return NULL;
-    if ((!is_ro_site || is_ro) && !ctx->dual_va_alias && frame != st->ram_zero && (frame >> 12) < AOT_MAX_PAGES) {
+    if ((!is_ro_site || is_ro) && !ctx->dual_va_alias && frame != st->ram_zero &&
+        (frame >> 12) < (uint64_t)g_registry_pages) {
         if (is_ro_site) aot_set_ro_code_frame(frame);
         slot->tgt_page_va = page_va;
-        slot->tgt_frame   = frame;
-        slot->tgt_fg      = dyn_make_fg(frame >> 12, st->v3_active, is_ro);
+        slot->tgt_frame   = (uint32_t)(frame >> 12);
+        slot->tgt_fg      = dyn_make_fg((uint32_t)(frame >> 12), st->v3_active, is_ro);
         slot->target      = code;
         slot->exec_gen    = is_ro_site ? ctx->ro_gen : ctx->exec_gen;
     }
@@ -2694,6 +2717,10 @@ static void *dyn_ind_resolve(AotState *st, AotCtx *ctx, DynLinkSlot *slot, uint6
         code = dyn_dispatch_resolve(st, ctx, target_pc);
     }
     if (code == NULL) return NULL;
+    c = aot_pc_lookup(ctx, target_pc);
+    if (!c || c->entry_id < AOT_DYNJIT_RO_ENTRY_ID || c->base_va != (uint64_t)(uintptr_t)code) return NULL;
+    slot->tgt_frame = (uint32_t)c->frame_fg;
+    slot->tgt_fg = (uint32_t)(c->frame_fg >> 32);
     slot->tgt_page_va = target_pc;
     slot->target      = code;
     slot->exec_gen    = ctx->exec_gen;
@@ -2795,7 +2822,7 @@ static int dyn_ensure_slab_rw(DynVcpuState *dv, uint32_t need, int allow_flush, 
     if (dv->slab_start == 0u || aligned_pos + need > slab_end) {
         if (dv->slab_start != 0u) {
             if (!dyn_seal_slab_rx(dv)) return 0;
-            dyn_publish_partials(dv, 0xFFFFFFFFu);
+            dyn_publish_partials(dv, UINT32_MAX);
         }
         dyn_lock(&ds->compile_lock);
         if (__atomic_load_n(&ds->flush_requested, __ATOMIC_ACQUIRE) != 0u ||
@@ -2981,33 +3008,13 @@ static int dyn_init_shared_locked(void) {
     em_alu_ri(&eb, 0, 4, HR_RAX, (int32_t)AOT_PC_SET_MASK);
     em_shift_ri(&eb, 0, 4, HR_RAX, 6);
     em_lea64_sib(&eb, HR_RCX, HR_RBX, HR_RAX, 0, (int32_t)offsetof(AotCtx, pc_cache) - AOT_CTX_RBX_BIAS);
-    /* Precomputed 64-bit generation tags in hot [rbx - disp8] prefix (zero movabs/or!) */
-    em_ld64(&eb, HR_RDX, HR_RBX, AOT_OFF_RO_GEN_TAG);
-    em_ld64(&eb, HR_R9, HR_RBX, AOT_OFF_EXEC_GEN_TAG);
-    /* Way 0: [rcx + 0..31] */
+    /* Both ways converge on the existing exec-tag and physical generation
+     * test. A hit in the vCPU-local mapping cache alone cannot validate code. */
     em_rex(&eb, 1, HR_R8, 0, HR_RCX); eb_u8(&eb, 0x39); em_mem_disp(&eb, HR_R8, HR_RCX, 0);
-    uint32_t j_w0a = em_jcc_rel8(&eb, 5);   /* jne try_w1 */
-    em_rex(&eb, 1, HR_RDX, 0, HR_RCX); eb_u8(&eb, 0x39); em_mem_disp(&eb, HR_RDX, HR_RCX, 24);
-    uint32_t j_w0hit = em_jcc_rel8(&eb, 4); /* je w0_hit */
-    em_rex(&eb, 1, HR_R9, 0, HR_RCX); eb_u8(&eb, 0x39); em_mem_disp(&eb, HR_R9, HR_RCX, 24);
-    uint32_t j_w0reval = em_jcc_rel8(&eb, 5); /* jne pc_reval (c[0].pc == r8, gen stale!) */
-    eb_patch_rel8_here(&eb, j_w0hit);
-    em_jmp_mem(&eb, HR_RCX, 8);
-    /* Way 1: [rcx + 32..63] (same 64B cache line!) */
-    eb_patch_rel8_here(&eb, j_w0a);
-    em_rex(&eb, 1, HR_R8, 0, HR_RCX); eb_u8(&eb, 0x39); em_mem_disp(&eb, HR_R8, HR_RCX, 32);
-    uint32_t j_w1a = em_jcc_rel32(&eb, 5);  /* jne try_resolve */
-    em_rex(&eb, 1, HR_RDX, 0, HR_RCX); eb_u8(&eb, 0x39); em_mem_disp(&eb, HR_RDX, HR_RCX, 56);
-    uint32_t j_w1hit = em_jcc_rel8(&eb, 4); /* je w1_hit */
-    em_rex(&eb, 1, HR_R9, 0, HR_RCX); eb_u8(&eb, 0x39); em_mem_disp(&eb, HR_R9, HR_RCX, 56);
-    uint32_t j_w1reval = em_jcc_rel8(&eb, 5); /* jne w1_reval (c[1].pc == r8, gen stale!) */
-    eb_patch_rel8_here(&eb, j_w1hit);
-    em_jmp_mem(&eb, HR_RCX, 40);
-    /* w1_reval: advance rcx to &c[1] and fall through into Slab-0 pc_reval! */
-    eb_patch_rel8_here(&eb, j_w1reval);
+    uint32_t j_w0reval = em_jcc_rel8(&eb, 4);
     em_alu_ri(&eb, 1, 0, HR_RCX, 32);
-    /* pc_reval: rcx = &pc_cache[way] (c->pc == r8, stale gen), r8 = target_pc (preserved on miss!).
-     * 12-cycle exec_tag + g_frame_gen re-validation: ZERO C call, ZERO spill, ZERO 16 MiB dv->tab miss! */
+    em_rex(&eb, 1, HR_R8, 0, HR_RCX); eb_u8(&eb, 0x39); em_mem_disp(&eb, HR_R8, HR_RCX, 0);
+    uint32_t j_w1a = em_jcc_rel32(&eb, 5);
     eb_patch_rel8_here(&eb, j_w0reval);
     eb_u8(&eb, 0x81); em_mem_disp(&eb, 7, HR_RCX, 28); eb_u32(&eb, AOT_DYNJIT_RO_ENTRY_ID);
     uint32_t jr1 = em_jcc_rel32(&eb, 2); /* jb try_resolve */
@@ -3021,13 +3028,15 @@ static int dyn_init_shared_locked(void) {
     em_rex(&eb, 1, HR_RAX, HR_RDX, HR_RBX); eb_u8(&eb, 0x39);
     em_mem_sib(&eb, HR_RAX, HR_RBX, HR_RDX, 3, (int32_t)offsetof(AotCtx, exec_tag) - AOT_CTX_RBX_BIAS);
     uint32_t jr3 = em_jcc_rel32(&eb, 5); /* jne try_resolve */
-    em_rex(&eb, 0, HR_RAX, HR_RDX, HR_RBX); eb_u8(&eb, 0x8B);
-    em_mem_sib(&eb, HR_RAX, HR_RBX, HR_RDX, 2, (int32_t)offsetof(AotCtx, exec_frame) - AOT_CTX_RBX_BIAS);
+    /* exec_frame[] is 64-bit: load the qword, fold it to its page number, then compare it with
+     * the low dword of pc_cache.frame_fg == ((uint64_t)fg << 32) | (frame >> 12). */
+    em_rex(&eb, 1, HR_RAX, HR_RDX, HR_RBX); eb_u8(&eb, 0x8B);
+    em_mem_sib(&eb, HR_RAX, HR_RBX, HR_RDX, 3, (int32_t)offsetof(AotCtx, exec_frame) - AOT_CTX_RBX_BIAS);
+    em_shift_ri(&eb, 1, 5, HR_RAX, 12);
     em_rex(&eb, 0, HR_RAX, 0, HR_RCX); eb_u8(&eb, 0x3B); em_mem_disp(&eb, HR_RAX, HR_RCX, 16);
     uint32_t jr4 = em_jcc_rel32(&eb, 5); /* jne try_resolve */
     em_rex(&eb, 0, HR_R9, HR_RDX, HR_RBX); eb_u8(&eb, 0x0F); eb_u8(&eb, 0xB6);
     em_mem_sib(&eb, HR_R9, HR_RBX, HR_RDX, 0, (int32_t)offsetof(AotCtx, exec_ro) - AOT_CTX_RBX_BIAS);
-    em_shift_ri(&eb, 0, 5, HR_RAX, 12);
     em_ld64(&eb, HR_RDX, HR_RBX, AOT_OFF_FRAME_GEN_PTR);
     em_rex(&eb, 0, HR_RAX, HR_RAX, HR_RDX); eb_u8(&eb, 0x8B); em_mem_sib(&eb, HR_RAX, HR_RDX, HR_RAX, 2, 0);
     em_shift_ri(&eb, 0, 4, HR_RAX, 2);
@@ -3097,9 +3106,10 @@ static int dyn_init_shared_locked(void) {
         em_rex(&eb, 1, HR_RCX, HR_RDX, HR_RBX); eb_u8(&eb, 0x39);
         em_mem_sib(&eb, HR_RCX, HR_RBX, HR_RDX, 3, (int32_t)offsetof(AotCtx, exec_tag) - AOT_CTX_RBX_BIAS);
         uint32_t j_s4 = em_jcc_rel32(&eb, 5); /* jne slow_c */
-        /* 5. exec_frame[idx] == slot->tgt_frame */
-        em_rex(&eb, 0, HR_RCX, HR_RDX, HR_RBX); eb_u8(&eb, 0x8B);
-        em_mem_sib(&eb, HR_RCX, HR_RBX, HR_RDX, 2, (int32_t)offsetof(AotCtx, exec_frame) - AOT_CTX_RBX_BIAS);
+        /* 5. (exec_frame[idx] >> 12) == slot->tgt_frame (page number; the frame is 64-bit) */
+        em_rex(&eb, 1, HR_RCX, HR_RDX, HR_RBX); eb_u8(&eb, 0x8B);
+        em_mem_sib(&eb, HR_RCX, HR_RBX, HR_RDX, 3, (int32_t)offsetof(AotCtx, exec_frame) - AOT_CTX_RBX_BIAS);
+        em_shift_ri(&eb, 1, 5, HR_RCX, 12);
         em_rex(&eb, 0, HR_RCX, 0, HR_RAX); eb_u8(&eb, 0x3B); em_mem_disp(&eb, HR_RCX, HR_RAX, 24);
         uint32_t j_s5 = em_jcc_rel32(&eb, 5); /* jne slow_c */
         /* 6. r8d = exec_ro[idx]; if (ro_stub && !r8d) goto slow_c */
@@ -3110,8 +3120,7 @@ static int dyn_init_shared_locked(void) {
             em_test_rr(&eb, 4, HR_R8, HR_R8);
             j_s6 = em_jcc_rel32(&eb, 4); /* jz slow_c */
         }
-        /* 7. (g_frame_gen[frame>>12] << 2) | ((st->v3_active & 1) << 1) | r8d == slot->tgt_fg */
-        em_shift_ri(&eb, 0, 5, HR_RCX, 12);
+        /* 7. (g_frame_gen[pg] << 2) | ((st->v3_active & 1) << 1) | r8d == slot->tgt_fg */
         em_ld64(&eb, HR_RDX, HR_RBX, AOT_OFF_FRAME_GEN_PTR);
         em_rex(&eb, 0, HR_RCX, HR_RCX, HR_RDX); eb_u8(&eb, 0x8B); em_mem_sib(&eb, HR_RCX, HR_RDX, HR_RCX, 2, 0);
         em_shift_ri(&eb, 0, 4, HR_RCX, 2);
@@ -3496,7 +3505,7 @@ static int dyn_init_vcpu(DynVcpuState *dv, AotCtx *ctx) {
         dv->links = NULL; dv->failed = 1; return 0;
     }
     dv->links_committed = 65536u;
-    dv->frame_va = (uint64_t *)g_dyn_valloc(NULL, (size_t)AOT_MAX_PAGES * sizeof(uint64_t), DYN_MEM_COMMIT | DYN_MEM_RESERVE, DYN_PAGE_READWRITE);
+    dv->frame_va = (uint64_t *)g_dyn_valloc(NULL, (size_t)g_registry_pages * sizeof(uint64_t), DYN_MEM_COMMIT | DYN_MEM_RESERVE, DYN_PAGE_READWRITE);
     dv->scratch  = g_dyn_valloc(NULL, 65536u, DYN_MEM_COMMIT | DYN_MEM_RESERVE, DYN_PAGE_READWRITE);
     if (!dv->frame_va || !dv->scratch) {
         if (dv->scratch && g_dyn_vfree) g_dyn_vfree(dv->scratch, 0, DYN_MEM_RELEASE);
@@ -5977,6 +5986,21 @@ static void dyn_emit_dispatch_r8(EmitBuf *e, DynVcpuState *dv, uint16_t steps) {
 
 /* Emit strict-W^X per-vCPU-slot 1-branch PIC direct-chained cross-trace jump!
  * [rsp+0x38] holds ctx->dyn_helpers[DYN_H_LINKS] (this vCPU's private DynLinkSlot array), making code slabs 100% SMP-shareable! */
+/* RAX is the resolved slot. Keep ZF clear on a mapping mismatch, otherwise
+ * compare the generation bits of slot->tgt_fg with the current physical page.
+ * The R8 indirect target and all pinned guest registers survive the guard. */
+static void dyn_emit_slot_generation(EmitBuf *e) {
+    uint32_t stale = em_jcc_rel8(e, 5);
+    em_ld32(e, HR_RCX, HR_RAX, 24);
+    em_ld64(e, HR_RDX, HR_RBX, AOT_OFF_FRAME_GEN_PTR);
+    em_rex(e, 0, HR_RCX, HR_RCX, HR_RDX); eb_u8(e, 0x8B);
+    em_mem_sib(e, HR_RCX, HR_RDX, HR_RCX, 2, 0);
+    em_shift_ri(e, 0, 4, HR_RCX, 2);
+    em_rex(e, 0, HR_RCX, 0, HR_RAX); eb_u8(e, 0x33); em_mem_disp(e, HR_RCX, HR_RAX, 28);
+    em_alu_ri(e, 0, 4, HR_RCX, -4);
+    eb_patch_rel8_here(e, stale);
+}
+
 static int dyn_emit_link_chain(EmitBuf *e, DynVcpuState *dv, DynColdFixup *colds, int *ncold, int64_t tgt_rel, uint16_t steps, int is_ro_site) {
     uint32_t slot_idx = 0u;
     if (e->tpl_relocs) {
@@ -5999,7 +6023,8 @@ static int dyn_emit_link_chain(EmitBuf *e, DynVcpuState *dv, DynColdFixup *colds
             }
             em_ld64(e, HR_RCX, HR_RBX, is_ro_site ? AOT_OFF_RO_GEN : AOT_OFF_EXEC_GEN);
             em_rex(e, 1, HR_RCX, 0, HR_RAX); eb_u8(e, 0x39); em_mem_disp(e, HR_RCX, HR_RAX, 0);
-            uint32_t jres = em_jcc_rel32(e, 5);
+            dyn_emit_slot_generation(e);
+        uint32_t jres = em_jcc_rel32(e, 5);
             if ((tgt_rel & ~4095LL) != 0) {
                 em_ld64(e, HR_RCX, HR_RAX, 16);
                 em_st64(e, HR_RBX, AOT_OFF_CUR_PAGE_VA, HR_RCX);
@@ -6031,6 +6056,7 @@ static int dyn_emit_link_chain(EmitBuf *e, DynVcpuState *dv, DynColdFixup *colds
         em_ld64(e, HR_RCX, HR_RBX, is_ro_site ? AOT_OFF_RO_GEN : AOT_OFF_EXEC_GEN);
         /* cmp [rax], rcx */
         em_rex(e, 1, HR_RCX, 0, HR_RAX); eb_u8(e, 0x39); em_mem_disp(e, HR_RCX, HR_RAX, 0);
+        dyn_emit_slot_generation(e);
         uint32_t jres = em_jcc_rel32(e, 5); /* jne cold_link_resolve (rax STILL holds slot!) */
         if ((tgt_rel & ~4095LL) != 0) {
             em_ld64(e, HR_RCX, HR_RAX, 16);
@@ -6063,6 +6089,7 @@ static int dyn_emit_ind_chain(EmitBuf *e, DynVcpuState *dv, DynColdFixup *colds,
         em_ld64(e, HR_RCX, HR_RBX, AOT_OFF_EXEC_GEN);
         /* cmp [rax + 0], rcx */
         em_rex(e, 1, HR_RCX, 0, HR_RAX); eb_u8(e, 0x39); em_mem_disp(e, HR_RCX, HR_RAX, 0);
+        dyn_emit_slot_generation(e);
         uint32_t jm2 = em_jcc_rel32(e, 5);
         em_mov64_rr(e, HR_RDX, HR_R8);
         em_alu_ri(e, 1, 4, HR_RDX, -4096);
@@ -6097,20 +6124,21 @@ static void dyn_emit_mark_xmm_dirty(EmitBuf *e) {
     eb_u8(e, 0x83); em_mem_disp(e, 1, HR_RBP, (int32_t)offsetof(AotState, xmm_dirty)); eb_u8(e, 1);
 }
 
-static __forceinline void *dyn_tab_lookup(DynVcpuState *dv, uint32_t pa, uint32_t fg) {
+static __forceinline void *dyn_tab_lookup(DynVcpuState *dv, uint64_t pa, uint32_t fg) {
     if (!dv) return NULL;
     for (uint32_t i = dv->n_partial; i > 0u; i--) {
         const DynPartialEnt *pe = &dv->partial[i - 1u];
         if (pe->pa == pa && pe->fg == fg) return pe->code;
     }
-    uint32_t bpg = pa >> 12;
-    if (__builtin_expect(bpg < AOT_MAX_PAGES, 1)) {
-        uint64_t bm = dyn_bloom_mask(pa & 4095u);
+    uint64_t bpg64 = pa >> 12;
+    if (__builtin_expect(bpg64 < (uint64_t)g_registry_pages, 1)) {
+        uint32_t bpg = (uint32_t)bpg64;
+        uint64_t bm = dyn_bloom_mask((uint32_t)pa & 4095u);
         if ((__atomic_load_n(&g_page_off_bloom[bpg], __ATOMIC_ACQUIRE) & bm) != bm) return NULL;
     }
     DynShared *ds = &g_dyn_shared;
     if (!ds->tab) return NULL;
-    uint32_t s = ((pa * 0x9E3779B1u) >> 15) & DYN_TAB_MASK;
+    uint32_t s = dyn_tab_set(pa);
     const DynBlockEnt *way = ds->tab + ((size_t)s * DYN_TAB_WAYS);
     const DynTabStripe *ts = &g_dyn_tab_stripes[s & DYN_TAB_STRIPE_MASK];
     for (;;) {
@@ -6118,7 +6146,7 @@ static __forceinline void *dyn_tab_lookup(DynVcpuState *dv, uint32_t pa, uint32_
         if (__builtin_expect(s0 & 1u, 0)) { __builtin_ia32_pause(); continue; }
         void *res = NULL;
         for (uint32_t i = 0; i < DYN_TAB_WAYS; i++) {
-            uint32_t wpa = __atomic_load_n(&way[i].pa, __ATOMIC_RELAXED);
+            uint64_t wpa = __atomic_load_n(&way[i].pa, __ATOMIC_RELAXED);
             uint32_t wfg = __atomic_load_n(&way[i].frame_gen, __ATOMIC_RELAXED);
             void    *wc  = __atomic_load_n(&way[i].code, __ATOMIC_RELAXED);
             if (wpa == pa && wfg == fg && wc != NULL) {
@@ -6132,7 +6160,7 @@ static __forceinline void *dyn_tab_lookup(DynVcpuState *dv, uint32_t pa, uint32_
     }
 }
 
-static __forceinline void dyn_tab_put(DynVcpuState *dv, uint32_t pa, uint32_t fg, void *code) {
+static __forceinline void dyn_tab_put(DynVcpuState *dv, uint64_t pa, uint32_t fg, void *code) {
     (void)dv;
     dyn_tab_put_one(&g_dyn_shared, pa, fg, code);
 }
@@ -6324,7 +6352,7 @@ static int dyn_emit_fused_cmp_test(EmitBuf *e, DynColdFixup *colds, int *ncold, 
 /* ---------- Profile-build-only RIP sampler (never compiled into release DLLs) ----------
  * A sampler thread suspends the vCPU-0 thread every ~100 us, reads its RIP and attributes it to
  * compiled traces / guest instructions; chrix_aot_prof() dumps the hottest traces to stderr. */
-typedef struct DynProfTrace { uint32_t code_start, code_len, main_len, ipos; uint64_t pc; uint32_t frame; uint16_t nins; uint16_t pad; uint64_t samples; } DynProfTrace;
+typedef struct DynProfTrace { uint32_t code_start, code_len, main_len, ipos; uint64_t pc; uint64_t frame; uint16_t nins; uint16_t pad; uint64_t samples; } DynProfTrace;
 typedef struct DynProfIns { uint16_t goff, gend; uint8_t op, w, flags, pad; uint32_t hoff; } DynProfIns;
 #define DYN_PROF_MAX_TRACES  (1u << 18)
 #define DYN_PROF_MAX_INS     (1u << 22)
@@ -6393,7 +6421,7 @@ static uint32_t dyn_prof_thread(void *arg) {
         uint64_t t0 = __builtin_ia32_rdtsc();
         while (__builtin_ia32_rdtsc() - t0 < 250000ULL) __builtin_ia32_pause();
         if (g_ps_stop) return 0;
-        if (g_pf_suspend(h) == 0xFFFFFFFFu) continue;
+        if (g_pf_suspend(h) == UINT32_MAX) continue;
         uint8_t *cb = g_pf_ctxbuf;
         __builtin_memset(cb, 0, 1232);
         *(uint32_t *)(cb + 0x30) = 0x00100001u; /* CONTEXT_AMD64 | CONTEXT_CONTROL */
@@ -6404,7 +6432,7 @@ static uint32_t dyn_prof_thread(void *arg) {
         g_pf_resume(h);
         if (g_pv) for (uint32_t v = 0; v < AOT_MAX_VCPUS; v++) {
             void *vh = g_pv_th[v];
-            if (!vh || g_pf_suspend(vh) == 0xFFFFFFFFu) continue;
+            if (!vh || g_pf_suspend(vh) == UINT32_MAX) continue;
             __builtin_memset(cb, 0, 1232);
             *(uint32_t *)(cb + 0x30) = 0x00100001u;
             if (g_pf_getctx(vh, cb)) {
@@ -6498,14 +6526,14 @@ static void dyn_prof_start(DynShared *ds) {
     if (!dup(gcp(), gct(), gcp(), &th, 0u, 0, 2u /* DUPLICATE_SAME_ACCESS */)) return;
     g_prof_thread_h = ct(NULL, 65536u, dyn_prof_thread, th, 0u, NULL);
 }
-static void dyn_prof_record(DynVcpuState *dv, AotState *st, uint32_t code_start, uint32_t main_len, uint64_t pc, uint32_t frame, const DynInsn *insns, int n_ins) {
+static void dyn_prof_record(DynVcpuState *dv, AotState *st, uint32_t code_start, uint32_t main_len, uint64_t pc, uint64_t frame, const DynInsn *insns, int n_ins) {
     if (!g_pt || !g_prof_ds || st->vcpu_id != 0u || g_pt_n >= DYN_PROF_MAX_TRACES || g_pi_n + (uint32_t)n_ins > DYN_PROF_MAX_INS) return;
     g_prof_ram = (const uint8_t *)(uintptr_t)st->ram_origin;
     DynProfTrace *t = &g_pt[g_pt_n++];
     t->code_start = code_start; t->code_len = dv->pos - code_start; t->main_len = main_len;
     t->ipos = g_pi_n; t->pc = pc; t->frame = frame; t->samples = 0; t->nins = 0;
     for (int i = 0; i < n_ins; i++) {
-        if (g_ph_hoff[i] == 0xFFFFFFFFu) continue;
+        if (g_ph_hoff[i] == UINT32_MAX) continue;
         DynProfIns *pi = &g_pi[g_pi_n++];
         pi->goff = insns[i].off; pi->gend = insns[i].end; pi->op = insns[i].op; pi->w = insns[i].w;
         pi->flags = insns[i].flags; pi->pad = insns[i].pad; pi->hoff = g_ph_hoff[i];
@@ -6715,14 +6743,15 @@ static DynCompileScratch g_tpl_scratch;
 static uint8_t           g_tpl_code_buf[DYN_SLAB_BYTES];
 static JitTplReloc       g_tpl_relocs[512];
 
-static int jitc_ensure_tables(uint32_t ram_end) {
+static int jitc_ensure_tables(uint64_t ram_end) {
     if (__atomic_load_n(&g_frame_miss_pidx, __ATOMIC_ACQUIRE) != NULL) return 1;
     if (g_jitc_tab_failed || !g_dyn_valloc) return 0;
     dyn_lock(&g_jitc_lock);
     if (!g_frame_miss_pidx && !g_jitc_tab_failed) {
-        uint32_t pages = (ram_end + 4095u) >> 12;
+        uint64_t pages64 = (ram_end + 4095ULL) >> 12;
+        if (pages64 > (uint64_t)AOT_MAX_PAGES) pages64 = (uint64_t)AOT_MAX_PAGES;
+        uint32_t pages = (uint32_t)pages64;
         if (pages < 16384u) pages = 16384u;
-        if (pages > AOT_MAX_PAGES) pages = AOT_MAX_PAGES;
         size_t sz_sha_fg = (size_t)pages * 4u;
         size_t sz_sha_by = (size_t)pages * 32u;
         size_t sz_mfg    = (size_t)pages * 4u;
@@ -6747,8 +6776,8 @@ static int jitc_ensure_tables(uint32_t ram_end) {
     return __atomic_load_n(&g_frame_miss_pidx, __ATOMIC_ACQUIRE) != NULL;
 }
 
-static int jitc_get_ro_sha(uint32_t ram_end, uint32_t frame, const uint8_t *page, uint32_t fg, uint8_t sha_out[32]) {
-    uint32_t pg = frame >> 12;
+static int jitc_get_ro_sha(uint64_t ram_end, uint64_t frame, const uint8_t *page, uint32_t fg, uint8_t sha_out[32]) {
+    uint32_t pg = (uint32_t)(frame >> 12);
     if (!jitc_ensure_tables(ram_end) || pg >= g_jitc_arena_pages) { aot_sha256_4k(page, sha_out); return 1; }
     uint32_t tag = aot_hash_tag(fg & ~3u);
     if (__atomic_load_n(&g_frame_sha_fg[pg], __ATOMIC_ACQUIRE) == tag) {
@@ -6765,17 +6794,22 @@ static int jitc_get_ro_sha(uint32_t ram_end, uint32_t frame, const uint8_t *page
     return 1;
 }
 
-static void jitmiss_record_trace(uint32_t ram_end, const uint8_t *page, const uint8_t sha[32], uint16_t off, uint16_t kflags, uint32_t frame, uint32_t fg) {
+static uint16_t jitc_isa_flags(uint32_t v3_on) {
+    return (uint16_t)((v3_on ? 1u : 0u) | ((g_host_has_shani & 1u) << 1) |
+                      ((g_host_has_f16c & 1u) << 2) | ((g_host_has_aes & 1u) << 3));
+}
+static int jitmiss_record_trace(uint64_t ram_end, const uint8_t *page, const uint8_t sha[32], uint16_t off, uint16_t kflags, uint64_t frame, uint32_t fg, int remember_frame) {
+    int submitted = 0;
     JitMissHdr *mh = g_jitmiss_hdr;
-    uint32_t pg = frame >> 12;
-    if (!mh || mh->magic != CHRIX_JITMISS_MAGIC || mh->version != CHRIX_JITCACHE_VER || !jitc_ensure_tables(ram_end) || pg >= g_jitc_arena_pages) return;
+    uint32_t pg = (uint32_t)(frame >> 12);
+    if (!mh || mh->magic != CHRIX_JITMISS_MAGIC || mh->version != CHRIX_JITCACHE_VER || !jitc_ensure_tables(ram_end) || pg >= g_jitc_arena_pages) return 0;
     uint32_t tag = aot_hash_tag(fg & ~3u);
     uint64_t h0, h1;
     jitc_copy(&h0, sha, 8u);
     jitc_copy(&h1, sha + 8u, 8u);
     dyn_lock(&g_jitc_lock);
-    uint32_t pidx = 0xFFFFFFFFu;
-    if (g_frame_miss_fg[pg] == tag) {
+    uint32_t pidx = UINT32_MAX;
+    if (remember_frame && g_frame_miss_fg[pg] == tag) {
         pidx = g_frame_miss_pidx[pg];
     } else {
         uint32_t slot = (uint32_t)(h0 ^ (h1 * 0x9E3779B97F4A7C15ULL)) & (JITMISS_SHA_SLOTS - 1u);
@@ -6794,14 +6828,14 @@ static void jitmiss_record_trace(uint32_t ram_end, const uint8_t *page, const ui
             }
             if (e->h0 == h0 && e->h1 == h1) { pidx = e->page_idx; break; }
         }
-        if (pidx != 0xFFFFFFFFu) {
-            g_frame_miss_pidx[pg] = pidx;
-            __atomic_store_n(&g_frame_miss_fg[pg], tag, __ATOMIC_RELEASE);
+        if (pidx != UINT32_MAX) {
+            if (remember_frame) g_frame_miss_pidx[pg] = pidx;
+            if (remember_frame) __atomic_store_n(&g_frame_miss_fg[pg], tag, __ATOMIC_RELEASE);
         } else {
             mh->overflow = 1u;
         }
     }
-    if (pidx != 0xFFFFFFFFu) {
+    if (pidx != UINT32_MAX) {
         int dup = 0;
         if (g_miss_ent_tab) {
             uint64_t ekey = (((uint64_t)pidx + 1ULL) << 32) | ((uint64_t)off << 16) | (uint64_t)kflags;
@@ -6817,16 +6851,18 @@ static void jitmiss_record_trace(uint32_t ram_end, const uint8_t *page, const ui
             if (cur_e < mh->max_entries && cur_e < CHRIX_JITMISS_MAX_ENTRIES) {
                 mh->entries[cur_e] = (JitMissEntry){ pidx, off, kflags };
                 __atomic_store_n(&mh->n_entries, cur_e + 1u, __ATOMIC_RELEASE);
+                submitted = 1;
             } else {
                 mh->overflow = 1u;
             }
         }
     }
     dyn_unlock(&g_jitc_lock);
+    return submitted;
 }
 
 static int dynjit_materialize_cached_trace(AotState *st, AotCtx *ctx, DynVcpuState *dv, uint64_t start_pc,
-                                           uint32_t frame, uint32_t fg, const JitTplHdr *th, int allow_flush, void **out_ptr) {
+                                           uint64_t frame, uint32_t fg, const JitTplHdr *th, int allow_flush, void **out_ptr) {
     (void)st;
     *out_ptr = NULL;
     DynShared *ds = &g_dyn_shared;
@@ -6834,7 +6870,7 @@ static int dynjit_materialize_cached_trace(AotState *st, AotCtx *ctx, DynVcpuSta
         th->code_len == 0u || th->code_len >= DYN_SLAB_BYTES - 256u ||
         th->n_links > DYN_LINK_BATCH || th->n_entries == 0u || th->n_entries > DYN_MAX_BBS) return 0;
 
-    uint32_t pg = frame >> 12;
+    uint32_t pg = (uint32_t)(frame >> 12);
     uint32_t start_off = (uint32_t)(start_pc & 4095u);
     int claimed_page = 0;
     uint32_t page_slot = pg & 255u;
@@ -6850,7 +6886,8 @@ static int dynjit_materialize_cached_trace(AotState *st, AotCtx *ctx, DynVcpuSta
     uint32_t total_code = th->code_len;
     uint32_t total_links = th->n_links;
 
-    if (th->page_next_off != 0u && g_jitcache_ro != NULL && g_jitcache_ro_bytes >= (uint32_t)sizeof(JitCacheHdr) && pg < AOT_MAX_PAGES &&
+    if (th->page_next_off != 0u && g_jitcache_ro != NULL && g_jitcache_ro_bytes >= (uint32_t)sizeof(JitCacheHdr) &&
+        (uint64_t)pg < (uint64_t)g_registry_pages &&
         __atomic_load_n(&ds->n_vcpus_inited, __ATOMIC_RELAXED) > 1u) {
         uint32_t exp0 = 0u;
         if (__atomic_compare_exchange_n(&g_jitc_page_busy[page_slot], &exp0, page_tok, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
@@ -7003,7 +7040,7 @@ static int dynjit_materialize_cached_trace(AotState *st, AotCtx *ctx, DynVcpuSta
             uint8_t *dst = ds->base + code_start + batch_off[k];
             for (int bi = (int)tk->n_entries - 1; bi >= 0; bi--) {
                 if (ents[bi].start_off < 4096u && ents[bi].code_off < tk->code_len) {
-                    uint32_t bpa = frame | (uint32_t)ents[bi].start_off;
+                    uint64_t bpa = frame | ents[bi].start_off;
                     if ((k > 0u || bi != 0) && dyn_tab_lookup(dv, bpa, fg) != NULL) continue;
                     void *bptr = (void *)(dst + ents[bi].code_off);
                     dyn_tab_put_one(ds, bpa, fg, bptr);
@@ -7017,7 +7054,7 @@ static int dynjit_materialize_cached_trace(AotState *st, AotCtx *ctx, DynVcpuSta
         uint8_t *dst = ds->base + code_start;
         for (int bi = (int)th->n_entries - 1; bi >= 0; bi--) {
             if (ents[bi].start_off < 4096u && ents[bi].code_off < th->code_len) {
-                uint32_t bpa = frame | (uint32_t)ents[bi].start_off;
+                uint64_t bpa = frame | ents[bi].start_off;
                 if (bi != 0 && dyn_tab_lookup(dv, bpa, fg) != NULL) continue;
                 uint64_t bpc = init_page_va + ents[bi].start_off;
                 void *bptr = (void *)(dst + ents[bi].code_off);
@@ -7048,7 +7085,7 @@ bad_tpl:
 /* Compile an ASLR-immune PIC intra-page trace starting at `start_pc` on verified physical `frame`.
  * Returns executable code pointer (inside strict-W^X RX slab) or NULL if first insn is unsupported. */
 static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv, const uint8_t *page_in,
-                                     uint64_t start_pc, uint32_t frame, uint32_t fg, int allow_flush,
+                                     uint64_t start_pc, uint64_t frame, uint32_t fg, int allow_flush,
                                      uint8_t *tpl_out, uint32_t tpl_cap, uint32_t *tpl_bytes_out, void **code_out) {
     if (code_out) *code_out = NULL;
     if (tpl_bytes_out) *tpl_bytes_out = 0u;
@@ -7057,8 +7094,7 @@ static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv
     uint32_t start_off = (uint32_t)(start_pc & 4095u);
     int v3_on = (fg & 2u) != 0u;
     int page_is_ro = (fg & 1u) != 0u;
-    uint16_t kflags = (uint16_t)((v3_on ? 1u : 0u) | ((g_host_has_shani & 1u) << 1) |
-                                 ((g_host_has_f16c & 1u) << 2) | ((g_host_has_aes & 1u) << 3));
+    uint16_t kflags = jitc_isa_flags((uint32_t)v3_on);
     uint8_t ro_sha[32];
     int has_ro_sha = 0;
     if (page_is_ro && !tpl_out && (g_jitcache_ro != NULL || g_jitmiss_hdr != NULL)) {
@@ -7092,10 +7128,11 @@ static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv
     uint16_t bb_len[DYN_MAX_BBS];
     int n_bb = 0, n_ins = 0;
     DynInsn *insns = sc->insns;
-    uint32_t cross_next_frame = 0u, cross_next_fg = 0u;
+    uint64_t cross_next_frame = 0ULL;
+    uint32_t cross_next_fg = 0u;
     int has_cross = 0;
 
-    uint64_t pg_bloom = (!tpl_out && (frame >> 12) < AOT_MAX_PAGES) ? __atomic_load_n(&g_page_off_bloom[frame >> 12], __ATOMIC_ACQUIRE) : 0ULL;
+    uint64_t pg_bloom = (!tpl_out && (frame >> 12) < (uint64_t)g_registry_pages) ? __atomic_load_n(&g_page_off_bloom[frame >> 12], __ATOMIC_ACQUIRE) : 0ULL;
     #define DYN_TAB_HAS(OFF_V) (!tpl_out && ((pg_bloom & dyn_bloom_mask((uint32_t)(OFF_V))) == dyn_bloom_mask((uint32_t)(OFF_V))) && dyn_tab_lookup(dv, frame | (uint32_t)(OFF_V), fg) != NULL)
     bb_off[n_bb++] = (uint16_t)start_off;
     for (int bi = 0; bi < n_bb; bi++) {
@@ -7114,9 +7151,9 @@ static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv
             dyn_decode_one(page, cur, di);
             /* Cross-page instruction bridge (straddling offset 4095 -> 4096) with airtight pgd+serial+fg guard */
             if (di->op == DOP_FALLBACK && cur >= 4081u) {
-                uint32_t nf = 0u;
+                uint64_t nf = 0u;
                 if (st && aot_translate_exec(st, ctx, init_page_va + 4096ULL, &nf) &&
-                    nf != st->ram_zero && (nf >> 12) < AOT_MAX_PAGES) {
+                    nf != st->ram_zero && (nf >> 12) < (uint64_t)g_registry_pages) {
                     if (!aot_is_code_frame(nf)) {
                         aot_set_code_frame(nf);
                         aot_record_code_frame_hash(st, nf);
@@ -7564,9 +7601,10 @@ retry_emit:
                 em_rex(&eb, 1, HR_RAX, HR_RCX, HR_RBX); eb_u8(&eb, 0x39);
                 em_mem_sib(&eb, HR_RAX, HR_RBX, HR_RCX, 3, (int32_t)offsetof(AotCtx, exec_tag) - AOT_CTX_RBX_BIAS);
                 uint32_t j1 = em_jcc_rel32(&eb, 5);
-                em_rex(&eb, 0, 0, HR_RCX, HR_RBX); eb_u8(&eb, 0x81);
-                em_mem_sib(&eb, 7, HR_RBX, HR_RCX, 2, (int32_t)offsetof(AotCtx, exec_frame) - AOT_CTX_RBX_BIAS);
-                eb_u32(&eb, cross_next_frame);
+                /* exec_frame[] is 64-bit: compare the full 64-bit frame, never an imm32. */
+                em_mov_ri64(&eb, HR_RAX, cross_next_frame);
+                em_rex(&eb, 1, HR_RAX, HR_RCX, HR_RBX); eb_u8(&eb, 0x39);
+                em_mem_sib(&eb, HR_RAX, HR_RBX, HR_RCX, 3, (int32_t)offsetof(AotCtx, exec_frame) - AOT_CTX_RBX_BIAS);
                 uint32_t j2 = em_jcc_rel32(&eb, 5);
                 em_mov_ri64(&eb, HR_RAX, (uint64_t)(uintptr_t)&g_frame_gen[cross_next_frame >> 12]);
                 eb_u8(&eb, 0x81); em_mem_disp(&eb, 7, HR_RAX, 0);
@@ -7576,7 +7614,7 @@ retry_emit:
                 DynColdFixup *c1 = &colds[ncold++]; __builtin_memset(c1, 0, sizeof(*c1));
                 c1->kind = 9; c1->steps_pre = idx; c1->jcc_off = j1; c1->resume_off = xres;
                 c1->ins_va = ins_va; c1->next_va = 4096ULL;
-                c1->smc_va = ((uint64_t)cross_next_fg << 32) | (uint64_t)cross_next_frame;
+                c1->smc_va = ((uint64_t)cross_next_fg << 32) | (uint64_t)(cross_next_frame >> 12);
                 DynColdFixup *c2 = &colds[ncold++]; __builtin_memset(c2, 0, sizeof(*c2));
                 c2->kind = 10; c2->jcc_off = j2;
                 DynColdFixup *c3 = &colds[ncold++]; __builtin_memset(c3, 0, sizeof(*c3));
@@ -11555,13 +11593,13 @@ retry_emit:
     if (page_is_ro) {
         aot_set_ro_code_frame(frame);
         if (!has_cross && has_ro_sha && g_jitmiss_hdr != NULL) {
-            jitmiss_record_trace(st->ram_end, page, ro_sha, (uint16_t)start_off, kflags, frame, fg);
+            jitmiss_record_trace(st->ram_end, page, ro_sha, (uint16_t)start_off, kflags, frame, fg, 1);
         }
     }
     /* Register blocks into 2-way private ctx->pc_cache and private partial list (flushed to shared ds->tab as pages become permanently RX)! */
     for (int bi = n_bb - 1; bi >= 0; bi--) {
         if (bb_len[bi] > 0u) {
-            uint32_t bpa = frame | (uint32_t)bb_off[bi];
+            uint64_t bpa = frame | bb_off[bi];
             uint64_t bpc = init_page_va + bb_off[bi];
             void *bptr = (void *)(ds->base + code_start + bb_code_off[bi]);
             if (dv->n_partial < DYN_MAX_PARTIAL) {
@@ -11587,7 +11625,7 @@ fail_emit:
     return 0;
 }
 
-static void *dynjit_compile_trace(AotState *st, AotCtx *ctx, DynVcpuState *dv, uint64_t start_pc, uint32_t frame, uint32_t fg, int allow_flush) {
+static void *dynjit_compile_trace(AotState *st, AotCtx *ctx, DynVcpuState *dv, uint64_t start_pc, uint64_t frame, uint32_t fg, int allow_flush) {
     void *res = NULL;
     if (!dynjit_compile_trace_impl(st, ctx, dv, NULL, start_pc, frame, fg, allow_flush, NULL, 0u, NULL, &res)) return NULL;
     return res;
@@ -11632,7 +11670,7 @@ static int aot_dynjit_run_trampoline(AotState *st, AotCtx *ctx, uint64_t code_ad
 }
 
 /* Lookup or compile checked native trace for (pc, verified frame) on this vCPU */
-static void *aot_dynjit_get_or_compile_ex(AotState *st, AotCtx *ctx, uint64_t pc, uint32_t frame, int allow_flush) {
+static void *aot_dynjit_get_or_compile_ex(AotState *st, AotCtx *ctx, uint64_t pc, uint64_t frame, int allow_flush) {
     if (!g_dyn_enabled) return NULL;
     DynShared *ds = &g_dyn_shared;
     uint32_t vid = st->vcpu_id < AOT_MAX_VCPUS ? st->vcpu_id : 0u;
@@ -11645,18 +11683,19 @@ static void *aot_dynjit_get_or_compile_ex(AotState *st, AotCtx *ctx, uint64_t pc
     dyn_sync_vcpu_on_entry(ctx);
     if (__builtin_expect(__atomic_load_n(&ds->flush_requested, __ATOMIC_ACQUIRE) != 0u, 0)) return NULL;
     if (__builtin_expect(!dyn_ensure_vcpu_links(dv), 0)) return NULL;
-    uint32_t pg = frame >> 12;
-    if (pg >= AOT_MAX_PAGES) return NULL;
+    uint64_t pg64 = frame >> 12;
+    if (pg64 >= (uint64_t)g_registry_pages) return NULL;
+    uint32_t pg = (uint32_t)pg64;
     uint32_t tidx = (uint32_t)((pc >> 12) & AOT_TLB_MASK);
     uint8_t ro = 0u;
     if (ctx->exec_tag[tidx] == ((pc >> 12) | ctx->gen_shift)) {
         ro = ctx->exec_ro[tidx];
     } else {
-        uint32_t ftmp = 0u;
+        uint64_t ftmp = 0u;
         if (aot_translate_exec_ro(st, ctx, pc, &ftmp, &ro) && ftmp != frame) ro = 0u;
     }
     uint32_t fg = dyn_make_fg(pg, st->v3_active, ro);
-    uint32_t pa = frame | (uint32_t)(pc & 4095u);
+    uint64_t pa = frame | (pc & 4095u);
 
     void *hit = dyn_tab_lookup(dv, pa, fg);
     if (hit != NULL) return hit;
@@ -11667,7 +11706,7 @@ static void *aot_dynjit_get_or_compile_ex(AotState *st, AotCtx *ctx, uint64_t pc
      * Waiters never hold dv->active_compile or any lock, and check flush_requested, making deadlock impossible. */
     DynInflightSlot *claimed_isl = NULL;
     if (__atomic_load_n(&ds->n_vcpus_inited, __ATOMIC_RELAXED) > 1u) {
-        uint32_t ih = ((pa * 0x9E3779B1u) >> 15) & DYN_INFLIGHT_MASK;
+        uint32_t ih = dyn_inflight_set(pa);
         DynInflightSlot *isl = &g_dyn_inflight[ih];
         for (int attempt = 0; attempt < 2; attempt++) {
             dyn_lock(&isl->lock);
@@ -11730,7 +11769,7 @@ static void *aot_dynjit_get_or_compile_ex(AotState *st, AotCtx *ctx, uint64_t pc
     return res;
 }
 
-static void *aot_dynjit_get_or_compile(AotState *st, AotCtx *ctx, uint64_t pc, uint32_t frame) {
+static void *aot_dynjit_get_or_compile(AotState *st, AotCtx *ctx, uint64_t pc, uint64_t frame) {
     return aot_dynjit_get_or_compile_ex(st, ctx, pc, frame, 1);
 }
 

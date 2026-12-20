@@ -10,9 +10,9 @@ internal sealed partial class Cpu
     bool diagnoseStats;
     internal bool DiagnoseStats{get=>diagnoseStats;set{diagnoseStats=value;M.TrackStats=value;}}
     internal bool DiagnoseHotPages{get;set;}
-    readonly Dictionary<uint,(uint Gen,string Hash)> hotFrameHash=[];
+    readonly Dictionary<ulong,(uint Gen,string Hash)> hotFrameHash=[];
     readonly Dictionary<string,long> hotPageSteps=[];
-    void RecordHotPage(uint frame,uint fgen,uint steps){
+    void RecordHotPage(ulong frame,uint fgen,uint steps){
         if(!hotFrameHash.TryGetValue(frame,out var cur)||cur.Gen!=fgen){
             M.Ram.ReadPage(frame,pageBuf);
             string h=Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(pageBuf));
@@ -201,7 +201,7 @@ internal sealed partial class Cpu
     Func<Cpu,int,int> CompileBlock(Block b){
         long t0=System.Diagnostics.Stopwatch.GetTimestamp();
         const int DiscoverNodes=6,DiscoverOps=48,MaxKeptNodes=4,MaxKeptOps=32;
-        uint frame=b.Paddr&~4095U;
+        ulong frame=b.Paddr&~4095UL;
         int rootOff=(int)(b.Paddr&4095);
         M.Ram.ReadPage(frame,pageBuf);
         int winLo=Math.Max(0,rootOff-64);

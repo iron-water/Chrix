@@ -53,7 +53,7 @@ RULE = 'chrix.dynjit.v2'
 SCOPE = 'dynjit-register-flags-single-page-memory-and-runtime-lifecycle'
 RULE_IDS = ('x64.incdec-reg.jcc.dead.v1', 'x64.alu-reg.jcc.v1',
             'x64.memory.single-page.v1', 'runtime.lifecycle.v1')
-SOURCES = ('tools/aot/aot_dynjit.h', 'tools/aot/aot_runtime.h', 'tools/aot/aot_jitcache.h',
+SOURCES = ('tools/aot/aot_dynjit.h', 'tools/aot/aot_runtime.h', 'tools/aot/aot_jitcache.h', 'tools/aot/aot_exec_hints.h',
            'tools/aot/chrix_aot.py', 'tools/aot/formal/run.py', 'tools/aot/formal/solver_cli.py',
            'native/x64/Engine.cs')
 SEED = {'id': 'inc64.seed.v1', 'file': 'model/inc64_seed.smt2',

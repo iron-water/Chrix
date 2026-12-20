@@ -27,7 +27,9 @@ def patch_current(rel: str, *pairs: tuple[str, str]) -> None:
     p = k / rel
     s = p.read_text(encoding="utf-8")
     for a, b in pairs:
-        if a not in s and b in s:
+        # Idempotent for rebuilds on a persistent builder tree: every replacement
+        # text is distinctive, so its presence means this patch is already in.
+        if b in s:
             continue
         assert a in s, f"missing anchor in {rel}: {a!r}"
         s = s.replace(a, b)
@@ -82,6 +84,7 @@ platform_c = r"""// SPDX-License-Identifier: GPL-2.0-only
 #include <linux/smp.h>
 #include <crypto/sha2.h>
 #include <linux/start_kernel.h>
+#include <asm/park.h>
 #include <asm/entry.h>
 #include <asm/irq.h>
 #include <asm/smp.h>
@@ -91,14 +94,14 @@ platform_c = r"""// SPDX-License-Identifier: GPL-2.0-only
 
 extern char chrix_image_start[];
 static struct chrix_vcpu_tls boot_fallback_tls;
-static const struct g1_host_ops *host;
+static const struct g1_host_ops *chrix_host;
 unsigned long chrix_ram_base, chrix_image_base;
 unsigned long chrix_reserved;
 s64 chrix_fallback_timer_expiry = -1;
 
 struct chrix_vcpu_tls *chrix_vcpu_tls(void)
 {
-    return host && host->vcpu_tls ? host->vcpu_tls() : &boot_fallback_tls;
+    return chrix_host && chrix_host->vcpu_tls ? chrix_host->vcpu_tls() : &boot_fallback_tls;
 }
 EXPORT_SYMBOL(chrix_vcpu_tls);
 
@@ -116,13 +119,13 @@ void chrix_bind_timer(s64 *timer_ptr)
 
 int chrix_atomic_wait32(volatile unsigned int *addr, unsigned int expected, long long timeout_ns)
 {
-    return host && host->atomic_wait32 ? host->atomic_wait32(addr, expected, timeout_ns) : 0;
+    return chrix_host && chrix_host->atomic_wait32 ? chrix_host->atomic_wait32(addr, expected, timeout_ns) : 0;
 }
 EXPORT_SYMBOL(chrix_atomic_wait32);
 
 unsigned int chrix_atomic_notify(volatile unsigned int *addr, unsigned int count)
 {
-    return host && host->atomic_notify ? host->atomic_notify(addr, count) : 0;
+    return chrix_host && chrix_host->atomic_notify ? chrix_host->atomic_notify(addr, count) : 0;
 }
 EXPORT_SYMBOL(chrix_atomic_notify);
 
@@ -131,7 +134,7 @@ void free_initmem(void) { }
 __init G1_WIN void chrix_start(const struct g1_host_ops *ops)
 {
     struct chrix_vcpu_tls *t;
-    host = ops;
+    chrix_host = ops;
     t = chrix_vcpu_tls();
     t->current_task = &init_task;
     t->last_task = NULL;
@@ -153,39 +156,63 @@ __init G1_WIN void chrix_start(const struct g1_host_ops *ops)
 
 unsigned long wasm_memory_size(void) { return memory_end >> 16; }
 unsigned long wasm_memory_grow(unsigned long pages) { return -1UL; }
-u64 wasm_cpu_clock_get_monotonic(void) { return host->clock(1); }
-u64 wasm_clock_get_realtime(void) { return host->clock(0); }
-void __noreturn wasm_halt(int code) { host->halt(code); __builtin_unreachable(); }
-void __noreturn wasm_panic(const char *msg) { host->write(msg, strlen(msg)); host->write("\n", 1); wasm_halt(253); }
-ssize_t wasm_console_write(const u8 *buf, size_t count) { host->write(buf, count); return count; }
-ssize_t wasm_console_read(u8 *buf, size_t count) { return host->read(buf, count); }
-void wasm_idle(long long ns) { host->idle(ns); }
-void wasm_yield(void) { host->idle(0); }
+u64 wasm_cpu_clock_get_monotonic(void) { return chrix_host->clock(1); }
+u64 wasm_clock_get_realtime(void) { return chrix_host->clock(0); }
+void __noreturn wasm_halt(int code) { chrix_host->halt(code); __builtin_unreachable(); }
+void __noreturn wasm_panic(const char *msg) { chrix_host->write(msg, strlen(msg)); chrix_host->write("\n", 1); wasm_halt(253); }
+ssize_t wasm_console_write(const u8 *buf, size_t count) { chrix_host->write(buf, count); return count; }
+ssize_t wasm_console_read(u8 *buf, size_t count) { return chrix_host->read(buf, count); }
+void wasm_idle(long long ns) { chrix_host->idle(ns); }
+void wasm_yield(void) { chrix_host->idle(0); }
 u32 wasm_driver_console_size(void) { return (24U << 16) | 80; }
 void wasm_dump_stacktrace(char *buf, unsigned long size) { if (size) buf[0] = 0; }
-int wasm_snapshot_point(int r, const char *p, const unsigned long *m, unsigned long n) { return -EOPNOTSUPP; }
-void __init wasm_setup_cmdline(void) { strscpy(boot_command_line, host->cmdline, COMMAND_LINE_SIZE); }
+/* The host fills this leaf only for an explicitly live machine. */
+int (G1_WIN *chrix_snapshot_hook)(int, const char *, const unsigned long *, unsigned long);
+int wasm_snapshot_point(int r, const char *p, const unsigned long *m, unsigned long n)
+{
+    return chrix_snapshot_hook ? chrix_snapshot_hook(r, p, m, n) : -EOPNOTSUPP;
+}
+
+#ifdef CONFIG_KW_PARK
+/* Enter the saved idle context on a fresh Windows fiber. No pointers to the
+ * old worker, its Fiber stacks, or its handles participate in the restart. */
+void G1_WIN chrix_resume(const struct g1_host_ops *ops);
+void G1_WIN chrix_resume(const struct g1_host_ops *ops)
+{
+    struct chrix_vcpu_tls *t;
+    chrix_host = ops;
+    t = chrix_vcpu_tls();
+    t->current_task = &init_task;
+    t->irq_word = &wasm_host_irqs;
+    t->irq_flags = 0;
+    t->cpu_id = 0;
+    t->timer_expiry_ptr = &chrix_fallback_timer_expiry;
+    WRITE_ONCE(wasm_host_irqs, 0);
+    __kw_resume();
+}
+#endif
+void __init wasm_setup_cmdline(void) { strscpy(boot_command_line, chrix_host->cmdline, COMMAND_LINE_SIZE); }
 
 void __init wasm_load_initrd(void)
 {
-    if (!host->cpio_size) return;
-    void *p = memblock_alloc(host->cpio_size, PAGE_SIZE);
+    if (!chrix_host->cpio_size) return;
+    void *p = memblock_alloc(chrix_host->cpio_size, PAGE_SIZE);
     if (!p) panic("chrix: initramfs too large");
-    memcpy(p, host->cpio, host->cpio_size);
+    memcpy(p, chrix_host->cpio, chrix_host->cpio_size);
     initrd_start = (unsigned long)p;
-    initrd_end = initrd_start + host->cpio_size;
+    initrd_end = initrd_start + chrix_host->cpio_size;
     initrd_below_start_ok = 1;
 }
 
 void __init setup_boot_rng(void)
 {
     u8 seed[32];
-    host->entropy(seed, sizeof(seed));
+    chrix_host->entropy(seed, sizeof(seed));
     add_bootloader_randomness(seed, sizeof(seed));
     memzero_explicit(seed, sizeof(seed));
 }
 
-int chrix_reseed(void *p, unsigned int n) { host->entropy(p, n); return 0; }
+int chrix_reseed(void *p, unsigned int n) { chrix_host->entropy(p, n); return 0; }
 
 static void G1_WIN chrix_new_task(void *unused)
 {
@@ -198,7 +225,7 @@ struct task_struct *wasm_arch_switch(struct task_struct *prev, struct task_struc
     struct chrix_vcpu_tls *t = chrix_vcpu_tls();
     t->last_task = prev;
     t->current_task = next;
-    host->switch_to_task(prev, next, fresh, dead, chrix_new_task);
+    chrix_host->switch_to_task(prev, next, fresh, dead, chrix_new_task);
     return (struct task_struct *)chrix_vcpu_tls()->last_task;
 }
 
@@ -224,21 +251,41 @@ unsigned long wasm_init_flag(void) { return 0; }
 
 int wasm_cpu_count(void)
 {
-    unsigned int n = host && host->cpu_count ? host->cpu_count() : 1U;
+    unsigned int n = chrix_host && chrix_host->cpu_count ? chrix_host->cpu_count() : 1U;
     return n < 1U ? 1 : (int)n;
 }
 
 int wasm_cpu_start(int cpu, struct task_struct *idle)
 {
-    if (!host || !host->cpu_start)
+    if (!chrix_host || !chrix_host->cpu_start)
         return -EOPNOTSUPP;
-    return host->cpu_start((unsigned int)cpu, idle, chrix_secondary_trampoline);
+    return chrix_host->cpu_start((unsigned int)cpu, idle, chrix_secondary_trampoline);
 }
+
+#ifdef CONFIG_KW_PARK
+extern void __noreturn kw_secondary_restart(void);
+static void G1_WIN chrix_secondary_resume(void *idle_ptr)
+{
+    struct task_struct *idle = idle_ptr;
+    struct chrix_vcpu_tls *t = chrix_vcpu_tls();
+    t->current_task = idle;
+    t->cpu_id = idle->thread_info.cpu;
+    t->irq_flags = 0;
+    t->irq_word = kw_irq_word_of(t->cpu_id);
+    t->timer_expiry_ptr = &chrix_fallback_timer_expiry;
+    kw_secondary_restart();
+}
+int chrix_cpu_restart(int cpu, struct task_struct *idle);
+int chrix_cpu_restart(int cpu, struct task_struct *idle)
+{
+    return chrix_host->cpu_start(cpu, idle, chrix_secondary_resume);
+}
+#endif
 
 void wasm_stack_drop(struct task_struct *task)
 {
-    if (host && host->stack_drop)
-        host->stack_drop(task);
+    if (chrix_host && chrix_host->stack_drop)
+        chrix_host->stack_drop(task);
 }
 #endif
 
@@ -792,4 +839,390 @@ new_p9_map = """\tif (!iov_iter_is_kvec(data)) {
 assert old_p9_map in p9_tv_c, "trans_virtio.c p9_get_mapped_pages anchor mismatch"
 put("net/9p/trans_virtio.c", p9_tv_c.replace(old_p9_map, new_p9_map, 1))
 
-print("[smp-kernel] applied native TLS + SMP + XFP4 + P5.4b per-MM tlb_gen + 9P bvec gather cleanly")
+# 12. W2: exec-permission hints for the native JIT from the real kernel's mmap(PROT_EXEC) / munmap /
+#     mprotect. The record {mm_id, lo, hi, old_access, new_access} is appended synchronously to the
+#     vCPU-private log in the CPU adapter (adapter.c chrix_hint_emit) and carried to the host in the
+#     g2_packet tail. mm_id is the upper 32 bits of mm->context.chrix_tlb_gen (the published
+#     mm_tlb_gen); access bits are Linux VM_READ=1, VM_WRITE=2, VM_EXEC=4. Advisory only: anything
+#     uncertain is dropped, and correctness stays with the per-page frame_gen / SMC path.
+put(
+    "arch/wasm/include/asm/chrix_hint.h",
+    r"""/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef _ASM_WASM_CHRIX_HINT_H
+#define _ASM_WASM_CHRIX_HINT_H
+
+#include <linux/types.h>
+
+struct kw_cpu;
+struct mm_struct;
+
+/* W2: report a user mapping's access change to the vCPU-private hint log owned by
+ * the native CPU adapter (chrix_hint_emit). mm_id is the high 32 bits of the mm's
+ * chrix_tlb_gen (the published mm_tlb_gen); access bits are Linux VM_READ=1,
+ * VM_WRITE=2, VM_EXEC=4. Only executable-mapping changes are reported. Delivery is
+ * best effort (bounded log, dropped when full or uncertain): never load-bearing. */
+void chrix_hint_emit(struct kw_cpu *cpu, u64 mm_id, u64 lo, u64 hi,
+		     u32 old_access, u32 new_access);
+void chrix_hint_mm(struct mm_struct *mm, unsigned long lo, unsigned long hi,
+		   unsigned int old_access, unsigned int new_access);
+
+#endif /* _ASM_WASM_CHRIX_HINT_H */
+""",
+)
+
+put(
+    "arch/wasm/mm/chrix_hint.c",
+    r"""// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * W2 kernel-side hints: report executable-mapping permission changes
+ * (mmap(PROT_EXEC), munmap, mprotect) to the vCPU-private hint log owned by
+ * the native CPU adapter (chrix_hint_emit). The record carries the mm's
+ * chrix_tlb_gen upper-32 id (the same value published as mm_tlb_gen) and
+ * Linux VM_READ/VM_WRITE/VM_EXEC access bits. The log is advisory: anything
+ * uncertain is dropped, and correctness never depends on a hint arriving.
+ */
+#include <linux/atomic.h>
+#include <linux/mm.h>
+#include <linux/preempt.h>
+#include <linux/sched.h>
+#include <asm/chrix_hint.h>
+#include <asm/kwcpu.h>
+#include <asm/mmu.h>
+#include <asm/processor.h>
+
+void chrix_hint_mm(struct mm_struct *mm, unsigned long lo, unsigned long hi,
+		   unsigned int old_access, unsigned int new_access)
+{
+	struct kw_cpu *cpu;
+	u64 gen, mm_id;
+
+	if (!mm || mm == &init_mm)
+		return;
+	old_access &= VM_ACCESS_FLAGS;
+	new_access &= VM_ACCESS_FLAGS;
+	if (old_access == new_access || !((old_access | new_access) & VM_EXEC))
+		return;
+	if ((lo | hi) & ~PAGE_MASK)
+		return;
+	if (hi <= lo || hi > TASK_SIZE)
+		return;
+	gen = (u64)atomic64_read(&mm->context.chrix_tlb_gen);
+	mm_id = gen >> 32;
+	if (!mm_id)
+		return;
+	preempt_disable();
+	cpu = wasm_kw_cpu;
+	if (cpu)
+		chrix_hint_emit(cpu, mm_id, (u64)lo, (u64)hi,
+				(u32)old_access, (u32)new_access);
+	preempt_enable();
+}
+""",
+)
+
+
+def patch_orig(rel: str, *pairs: tuple[str, str]) -> None:
+    s = orig(rel)
+    for a, b in pairs:
+        assert s.count(a) == 1, f"{rel}: expected one anchor, found {s.count(a)}: {a[:60]!r}"
+        s = s.replace(a, b, 1)
+    put(rel, s)
+
+
+patch_orig(
+    "arch/wasm/mm/Makefile",
+    ("obj-y += tlb.o\n", "obj-y += tlb.o\nobj-y += chrix_hint.o\n"),
+)
+
+# do_mmap(): a successful mapping that ended up with VM_EXEC (PROT_EXEC, including
+# the ELF loader's vm_mmap) reports 0 -> new_access for the mapped range.
+patch_orig(
+    "mm/mmap.c",
+    (
+        "#include <asm/mmu_context.h>\n",
+        "#include <asm/mmu_context.h>\n#include <asm/chrix_hint.h>\n",
+    ),
+    (
+        """\taddr = mmap_region(file, addr, len, vma_flags, pgoff, uf);
+\tif (!IS_ERR_VALUE(addr) &&
+\t    (vma_flags_test(&vma_flags, VMA_LOCKED_BIT) ||
+\t     (flags & (MAP_POPULATE | MAP_NONBLOCK)) == MAP_POPULATE))
+\t\t*populate = len;
+\treturn addr;
+""",
+        """\taddr = mmap_region(file, addr, len, vma_flags, pgoff, uf);
+\tif (!IS_ERR_VALUE(addr)) {
+\t\tvm_flags_t chrix_access = vma_flags_to_legacy(vma_flags);
+
+\t\tif (chrix_access & VM_EXEC)
+\t\t\tchrix_hint_mm(mm, addr, addr + len, 0,
+\t\t\t\t      chrix_access & VM_ACCESS_FLAGS);
+\t}
+\tif (!IS_ERR_VALUE(addr) &&
+\t    (vma_flags_test(&vma_flags, VMA_LOCKED_BIT) ||
+\t     (flags & (MAP_POPULATE | MAP_NONBLOCK)) == MAP_POPULATE))
+\t\t*populate = len;
+\treturn addr;
+""",
+    ),
+)
+
+# munmap: every VMA that is actually removed (point of no return already passed)
+# reports old_access -> 0; chrix_hint_mm keeps only executable mappings.
+patch_orig(
+    "mm/vma.c",
+    (
+        '#include "vma.h"\n',
+        '#include "vma.h"\n#include <asm/chrix_hint.h>\n',
+    ),
+    (
+        """\t/* Remove and clean up vmas */
+\tmas_set(mas_detach, 0);
+\tmas_for_each(mas_detach, vma, ULONG_MAX)
+\t\tremove_vma(vma);
+""",
+        """\t/* Remove and clean up vmas */
+\tmas_set(mas_detach, 0);
+\tmas_for_each(mas_detach, vma, ULONG_MAX)
+\t\tchrix_hint_mm(mm, vma->vm_start, vma->vm_end,
+\t\t\t      vma->vm_flags & VM_ACCESS_FLAGS, 0);
+\tmas_set(mas_detach, 0);
+\tmas_for_each(mas_detach, vma, ULONG_MAX)
+\t\tremove_vma(vma);
+""",
+    ),
+)
+
+# mprotect: mprotect_fixup() reports old_access -> new_access after the flags and
+# PTEs were changed for [start, end).
+patch_orig(
+    "mm/mprotect.c",
+    (
+        "#include <asm/mmu_context.h>\n",
+        "#include <asm/mmu_context.h>\n#include <asm/chrix_hint.h>\n",
+    ),
+    (
+        """\tvm_stat_account(mm, vma_flags_to_legacy(old_vma_flags), -nrpages);
+\tnewflags = vma_flags_to_legacy(new_vma_flags);
+\tvm_stat_account(mm, newflags, nrpages);
+\tperf_event_mmap(vma);
+\treturn 0;
+""",
+        """\tvm_stat_account(mm, vma_flags_to_legacy(old_vma_flags), -nrpages);
+\tnewflags = vma_flags_to_legacy(new_vma_flags);
+\tvm_stat_account(mm, newflags, nrpages);
+\tchrix_hint_mm(mm, start, end,
+\t\t      vma_flags_to_legacy(old_vma_flags) & VM_ACCESS_FLAGS,
+\t\t      vma_flags_to_legacy(new_vma_flags) & VM_ACCESS_FLAGS);
+\tperf_event_mmap(vma);
+\treturn 0;
+""",
+    ),
+)
+
+# KWEMU= builds without the adapter: keep the kernel linkable, no hints recorded.
+stub = orig("arch/wasm/kernel/kwemu_stub.c")
+if "chrix_hint_emit" not in stub:
+    put(
+        "arch/wasm/kernel/kwemu_stub.c",
+        stub
+        + """
+#include <asm/chrix_hint.h>
+
+void chrix_hint_emit(struct kw_cpu *cpu, u64 mm_id, u64 lo, u64 hi,
+\t\t     u32 old_access, u32 new_access)
+{
+\t(void)cpu; (void)mm_id; (void)lo; (void)hi;
+\t(void)old_access; (void)new_access;
+}
+""",
+    )
+
+# 13. Once per restored guest, while kwparkd still owns the park barrier.
+# No return-to-user callbacks and no additional vCPU synchronization are needed.
+put(
+    "arch/wasm/include/asm/chrix_restore.h",
+    r"""/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef _ASM_WASM_CHRIX_RESTORE_H
+#define _ASM_WASM_CHRIX_RESTORE_H
+struct task_struct;
+int chrix_cpu_restart(int cpu, struct task_struct *idle);
+void chrix_restore_rebind(void);
+/* drivers/char/random.c: replace /proc/sys/kernel/random/boot_id with a fresh UUID. */
+void chrix_rotate_boot_id(void);
+
+#endif /* _ASM_WASM_CHRIX_RESTORE_H */
+""",
+)
+
+put(
+    "arch/wasm/kernel/chrix_restore.c",
+    r"""// SPDX-License-Identifier: GPL-2.0-only
+/* kwparkd refreshes the boot ID and closes inherited streams before unpark. */
+#include <linux/errno.h>
+#include <linux/jiffies.h>
+#include <linux/kernel.h>
+#include <linux/mm.h>
+#include <linux/random.h>
+#include <linux/rtnetlink.h>
+#include <linux/sched.h>
+#include <linux/string.h>
+#if IS_ENABLED(CONFIG_INET)
+#include <net/inet_hashtables.h>
+#include <net/net_namespace.h>
+#include <net/tcp.h>
+#endif
+#include <asm/chrix_restore.h>
+#if IS_ENABLED(CONFIG_INET)
+extern struct inet_hashinfo tcp_hashinfo;
+#endif
+
+#define CHRIX_ABORT_BUCKET_GUARD (1u << 16)
+
+#if IS_ENABLED(CONFIG_INET)
+/* One non-listening TCP socket hashed in @hinfo (any netns), or NULL. Mirrors
+ * __inet_lookup_established(): RCU walk, refcount_inc_not_zero, recheck under
+ * the reference. Listeners live in lhash2 and are never returned. */
+static struct sock *chrix_next_tcp_victim(struct inet_hashinfo *hinfo, unsigned int slot)
+{
+	struct hlist_nulls_node *node;
+	struct sock *sk;
+
+	rcu_read_lock();
+restart:
+	sk_nulls_for_each_rcu(sk, node, &hinfo->ehash[slot].chain) {
+		int state = inet_sk_state_load(sk);
+
+		if (state == TCP_LISTEN || state == TCP_CLOSE)
+			continue;
+		if (!refcount_inc_not_zero(&sk->sk_refcnt))
+			continue;
+		if (unlikely(hlist_nulls_unhashed_lockless(&sk->sk_nulls_node))) {
+			sock_gen_put(sk);
+			goto restart;
+		}
+		rcu_read_unlock();
+		return sk;
+	}
+	if (get_nulls_value(node) != slot)
+		goto restart;
+	rcu_read_unlock();
+	return NULL;
+}
+
+static void chrix_abort_tcp_hashinfo(struct inet_hashinfo *hinfo)
+{
+	unsigned int slot;
+
+	if (!hinfo || !hinfo->ehash)
+		return;
+	for (slot = 0; slot <= hinfo->ehash_mask; slot++) {
+		struct sock *sk;
+		unsigned int guard = 0;
+
+		if (hlist_nulls_empty(&hinfo->ehash[slot].chain))
+			continue;
+		while ((sk = chrix_next_tcp_victim(hinfo, slot))) {
+			tcp_abort(sk, ECONNRESET);
+			sock_gen_put(sk);
+			if (++guard >= CHRIX_ABORT_BUCKET_GUARD)
+				break;
+			cond_resched();
+		}
+	}
+}
+
+static void chrix_restore_tcp(void)
+{
+	struct net *net;
+
+	down_read(&net_rwsem);
+	for_each_net(net) {
+		struct inet_hashinfo *hinfo = net->ipv4.tcp_death_row.hashinfo;
+
+		if (!hinfo || hinfo == &tcp_hashinfo)
+			continue;
+		chrix_abort_tcp_hashinfo(hinfo);
+	}
+	up_read(&net_rwsem);
+	/* init_net and every netns that uses the global table. */
+	chrix_abort_tcp_hashinfo(&tcp_hashinfo);
+}
+#else
+static void chrix_restore_tcp(void) { }
+#endif
+
+void chrix_restore_rebind(void)
+{
+	chrix_rotate_boot_id();
+	chrix_restore_tcp();
+}
+""",
+)
+
+# After the native CPU restart and the in-tree entropy reseed, before any user
+# task can run. Only this path is reached by __kw_resume, never by the parent.
+patch_current(
+    "arch/wasm/kernel/park.c",
+    ("#include <linux/kw_park.h>", "#include <linux/kw_park.h>\n#include <asm/chrix_restore.h>"),
+    ("err = wasm_cpu_start(cpu, idle_task(cpu));", "err = chrix_cpu_restart(cpu, idle_task(cpu));"),
+    ("blocking_notifier_call_chain(&kw_park_restore_chain, 0, NULL);",
+     "chrix_restore_rebind();\n\tblocking_notifier_call_chain(&kw_park_restore_chain, 0, NULL);"),
+)
+
+# arch/wasm/kernel/Makefile was already rewritten by prepare.py and extended by build-linux.sh
+# (chrix_mmio.o), so patch its current content, guarded for idempotence.
+km = (k / "arch/wasm/kernel/Makefile").read_text(encoding="utf-8")
+if "chrix_restore.o" not in km:
+    km_anchor = "obj-y += chrix_mmio.o\n"
+    if km_anchor in km:
+        km = km.replace(km_anchor, km_anchor + "obj-y += chrix_restore.o\n", 1)
+    else:
+        km = km + "obj-y += chrix_restore.o\n"
+    put("arch/wasm/kernel/Makefile", km)
+
+# drivers/char/random.c: file-scope boot_id lock + a way to rotate boot_id for a restored child.
+patch_orig(
+    "drivers/char/random.c",
+    (
+        "#include <asm/archrandom.h>\n",
+        "#include <asm/archrandom.h>\n#include <asm/chrix_restore.h>\n",
+    ),
+    (
+        "static u8 sysctl_bootid[UUID_SIZE];\n",
+        "static u8 sysctl_bootid[UUID_SIZE];\nstatic DEFINE_SPINLOCK(bootid_spinlock);\n",
+    ),
+    (
+        """\t} else {
+\t\tstatic DEFINE_SPINLOCK(bootid_spinlock);
+
+\t\tspin_lock(&bootid_spinlock);
+""",
+        """\t} else {
+\t\tspin_lock(&bootid_spinlock);
+""",
+    ),
+    (
+        "device_initcall(random_sysctls_init);\n#endif\n",
+        """device_initcall(random_sysctls_init);
+
+/* W5: a restored child machine gets a fresh boot_id before its first user
+ * boundary (chrix_restore.c calls this in process context). */
+void chrix_rotate_boot_id(void)
+{
+\tu8 uuid[UUID_SIZE];
+
+\tgenerate_random_uuid(uuid);
+\tspin_lock(&bootid_spinlock);
+\tmemcpy(sysctl_bootid, uuid, UUID_SIZE);
+\tspin_unlock(&bootid_spinlock);
+\tmemzero_explicit(uuid, UUID_SIZE);
+}
+#else
+void chrix_rotate_boot_id(void) { }
+#endif
+""",
+    ),
+)
+
+print("[smp-kernel] applied native TLS + SMP + XFP4 + P5.4b per-MM tlb_gen + 9P bvec gather + W2 exec hints + W5 restore rebind cleanly")

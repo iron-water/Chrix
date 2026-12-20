@@ -10,6 +10,9 @@ param(
     [switch]$RuleStats,
     [string[]]$Elf,
     [string]$LlvmPrefix,
+    [string]$Clang,
+    [string]$LldLink,
+    [string]$WindowsToolchain,
     [string]$Kernel,
     [string]$Arm64Kernel,
     [string[]]$Assets,
@@ -308,7 +311,7 @@ if(-not (Test-Path -LiteralPath (Join-Path $out 'assets/manifest.json') -PathTyp
     Add-Missing 'assets/manifest.json' 'missing ARM64 asset manifest (optional for native amd64 runtime)' 'pass the ARM64 assets manifest with -Assets when assembling a dual-arch runtime' $false
 }
 
-# ---- 7. AOT / DynJIT DLL (prebuilt or chrix_aot.py --release, proof metadata optional) ----
+# ---- 7. AOT / DynJIT DLL (prebuilt, native Windows DynJIT default, or WSL offline AOT) ----
 $destAot=Join-Path $out 'x64/chrix-aot.dll'
 $destWorkerAot=Join-Path $out 'worker/chrix-aot.dll'
 if($AotDll){
@@ -316,7 +319,7 @@ if($AotDll){
     if(-not (Test-Path -LiteralPath $aotSrc -PathType Leaf)){
         Add-Missing 'x64/chrix-aot.dll' "prebuilt DLL not found: $AotDll" 'pass an existing chrix-aot.dll to -AotDll/-PrebuiltAotDll' $true
     }elseif(-not (Test-PeImage $aotSrc)){
-        Add-Missing 'x64/chrix-aot.dll' "not a PE DLL: $aotSrc" 'pass a valid chrix-aot.dll built for ABI 1' $true
+        Add-Missing 'x64/chrix-aot.dll' "not a PE DLL: $aotSrc" 'pass a valid chrix-aot.dll built for ABI 2' $true
     }else{
         Copy-AotArtifacts $aotSrc $out
         Write-Host "[chrix-build] aot dll <- prebuilt $aotSrc (sha256=$(Get-Sha256 $aotSrc))"
@@ -346,44 +349,105 @@ if($AotDll){
             if($unsupported.Count -gt 0){
                 Add-Missing 'x64/chrix-aot.dll' ("chrix_aot.py does not implement: "+($unsupported -join ', ')) 'wait for the rule flag implementation or drop the flag / pass -AotDll <prebuilt>' $true
             }else{
+                $hasElf=($Elf -and $Elf.Count -gt 0)
                 $prefix=$LlvmPrefix
                 if(-not $prefix -and $env:CHRIX_AOT_LLVM_PREFIX){$prefix=$env:CHRIX_AOT_LLVM_PREFIX}
-                if(-not $prefix){
-                    try{
-                        $probe='for d in "$HOME/.cache"/chrix-*/prefix; do [ -x "$d/usr/lib/llvm-22/bin/clang" ] && [ -x "$d/usr/lib/llvm-22/bin/lld-link" ] && printf "%s\n" "$d"; done | sort | tail -n 1'
-                        $detected=(& wsl -d Ubuntu-26.04 -- bash -lc $probe 2>$null | Select-Object -Last 1)
-                        if($detected){$prefix=$detected.Trim()}
-                    }catch{$prefix=''}
-                }else{$prefix=$prefix.Trim()}
+                if($prefix){$prefix=$prefix.Trim()}
+                $rootfs=if($env:CHRIX_AOT_ROOTFS){$env:CHRIX_AOT_ROOTFS.Trim()}else{''}
+                # Offline ELF AOT, explicit rootfs/llvm-prefix and formal proof replay keep the WSL LLVM-22 path.
+                # The default DynJIT-only package build uses the native Windows clang + lld-link toolchain (no WSL, no Z3, no profile).
+                $useWsl=$hasElf -or [bool]$proof -or [bool]$prefix -or [bool]$rootfs
                 $toolchainOk=$false
-                if(-not $prefix){
-                    Add-Missing 'x64/chrix-aot.dll' 'CHRIX_AOT_LLVM_PREFIX is not set and no WSL Ubuntu-26.04 LLVM-22 prefix was found' "set `$env:CHRIX_AOT_LLVM_PREFIX='/home/sushi/.cache/chrix-p60-llvm22/prefix' (unpacked LLVM 22 prefix in WSL Ubuntu-26.04) or pass -LlvmPrefix" $true
-                }elseif(-not $prefix.StartsWith('/')){
-                    Add-Missing 'x64/chrix-aot.dll' "toolchain prefix must be an absolute WSL path: $prefix" 'set CHRIX_AOT_LLVM_PREFIX to an absolute /... path inside WSL Ubuntu-26.04' $true
-                }elseif($prefix.Contains("'")){
-                    Add-Missing 'x64/chrix-aot.dll' "toolchain prefix contains an unsupported quote: $prefix" 'use a plain absolute WSL path' $true
-                }else{
-                    $defaultDistro=''
-                    try{$defaultDistro=((& wsl -- bash -lc 'printf %s "$WSL_DISTRO_NAME"' 2>$null) -join '').Trim()}catch{$defaultDistro=''}
-                    if($defaultDistro -ne 'Ubuntu-26.04'){
-                        Add-Missing 'x64/chrix-aot.dll' "default WSL distro is '$defaultDistro' but chrix_aot.py invokes 'wsl --exec' (Ubuntu-26.04 required)" 'run: wsl --set-default Ubuntu-26.04' $true
-                    }else{
-                        $prefixRc=1
+                $clangExe=''
+                $lldExe=''
+                $winToolchain=''
+                if($useWsl -and ($Clang -or $LldLink -or $WindowsToolchain)){
+                    Add-Missing 'x64/chrix-aot.dll' 'cannot combine -Clang/-LldLink/-WindowsToolchain with -Elf, -ProofManifest, -LlvmPrefix or CHRIX_AOT_ROOTFS' 'native Windows paths select the default DynJIT toolchain; omit them for the WSL LLVM-22 path' $true
+                }elseif($useWsl){
+                    if(-not $prefix -and -not $rootfs){
                         try{
-                            & wsl -d Ubuntu-26.04 -- bash -lc "test -x '$prefix/usr/lib/llvm-22/bin/clang' && test -x '$prefix/usr/lib/llvm-22/bin/lld-link'"
-                            $prefixRc=$LASTEXITCODE
-                        }catch{$prefixRc=1}
-                        if($prefixRc){
-                            Add-Missing 'x64/chrix-aot.dll' "LLVM 22 toolchain not found at $prefix (need usr/lib/llvm-22/bin/clang and lld-link)" 'unpack Ubuntu LLVM 22 into WSL Ubuntu-26.04 and set $env:CHRIX_AOT_LLVM_PREFIX' $true
-                        }else{$toolchainOk=$true}
+                            $probe='for d in "$HOME/.cache"/chrix-*/prefix; do [ -x "$d/usr/lib/llvm-22/bin/clang" ] && [ -x "$d/usr/lib/llvm-22/bin/lld-link" ] && printf "%s\n" "$d"; done | sort | tail -n 1'
+                            $detected=(& wsl -d Ubuntu-26.04 -- bash -lc $probe 2>$null | Select-Object -Last 1)
+                            if($detected){$prefix=$detected.Trim()}
+                        }catch{$prefix=''}
                     }
+                    $wslPath=if($prefix){$prefix}else{$rootfs}
+                    if(-not $wslPath){
+                        Add-Missing 'x64/chrix-aot.dll' 'CHRIX_AOT_LLVM_PREFIX is not set and no WSL Ubuntu-26.04 LLVM-22 prefix was found' "set `$env:CHRIX_AOT_LLVM_PREFIX='/home/sushi/.cache/chrix-p60-llvm22/prefix' (unpacked LLVM 22 prefix in WSL Ubuntu-26.04) or pass -LlvmPrefix; offline ELF AOT keeps the WSL path" $true
+                    }elseif(-not $wslPath.StartsWith('/')){
+                        Add-Missing 'x64/chrix-aot.dll' "WSL toolchain path must be absolute: $wslPath" 'set CHRIX_AOT_LLVM_PREFIX/CHRIX_AOT_ROOTFS to an absolute /... path inside WSL Ubuntu-26.04' $true
+                    }elseif($wslPath.Contains("'")){
+                        Add-Missing 'x64/chrix-aot.dll' "WSL toolchain path contains an unsupported quote: $wslPath" 'use a plain absolute WSL path' $true
+                    }else{
+                        $defaultDistro=''
+                        try{$defaultDistro=((& wsl -- bash -lc 'printf %s "$WSL_DISTRO_NAME"' 2>$null) -join '').Trim()}catch{$defaultDistro=''}
+                        if($defaultDistro -ne 'Ubuntu-26.04'){
+                            Add-Missing 'x64/chrix-aot.dll' "default WSL distro is '$defaultDistro' but chrix_aot.py invokes 'wsl --exec' (Ubuntu-26.04 required)" 'run: wsl --set-default Ubuntu-26.04' $true
+                        }else{
+                            $prefixRc=1
+                            try{
+                                & wsl -d Ubuntu-26.04 -- bash -lc "test -x '$wslPath/usr/lib/llvm-22/bin/clang' && test -x '$wslPath/usr/lib/llvm-22/bin/lld-link'"
+                                $prefixRc=$LASTEXITCODE
+                            }catch{$prefixRc=1}
+                            if($prefixRc){
+                                $kind=if($prefix){'LLVM 22 toolchain prefix'}else{'WSL LLVM-22 rootfs'}
+                                Add-Missing 'x64/chrix-aot.dll' "$kind not found at $wslPath (need usr/lib/llvm-22/bin/clang and lld-link)" 'unpack Ubuntu LLVM 22 into WSL Ubuntu-26.04 and set CHRIX_AOT_LLVM_PREFIX/CHRIX_AOT_ROOTFS' $true
+                            }else{$toolchainOk=$true}
+                        }
+                    }
+                }else{
+                    $tcCand=$WindowsToolchain
+                    if(-not $tcCand -and $env:CHRIX_AOT_WINDOWS_TOOLCHAIN){$tcCand=$env:CHRIX_AOT_WINDOWS_TOOLCHAIN}
+                    $winToolchainBin=''
+                    if($tcCand){
+                        $winToolchain=(Resolve-InputPath $tcCand.Trim() $root)
+                        if(Test-Path -LiteralPath (Join-Path $winToolchain 'clang.exe') -PathType Leaf -and (Test-Path -LiteralPath (Join-Path $winToolchain 'lld-link.exe') -PathType Leaf)){
+                            $winToolchainBin=$winToolchain
+                        }elseif(Test-Path -LiteralPath (Join-Path $winToolchain 'bin/clang.exe') -PathType Leaf -and (Test-Path -LiteralPath (Join-Path $winToolchain 'bin/lld-link.exe') -PathType Leaf)){
+                            $winToolchainBin=Join-Path $winToolchain 'bin'
+                        }
+                    }
+                    $clangCand=$Clang
+                    if(-not $clangCand -and $env:CHRIX_AOT_CLANG){$clangCand=$env:CHRIX_AOT_CLANG}
+                    $lldCand=$LldLink
+                    if(-not $lldCand -and $env:CHRIX_AOT_LLD_LINK){$lldCand=$env:CHRIX_AOT_LLD_LINK}
+                    $clangExe=if($clangCand){$clangCand.Trim()}elseif($winToolchainBin){Join-Path $winToolchainBin 'clang.exe'}else{''}
+                    $lldExe=if($lldCand){$lldCand.Trim()}elseif($winToolchainBin){Join-Path $winToolchainBin 'lld-link.exe'}else{''}
+                    if(-not $clangExe){
+                        $found=Get-Command clang.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+                        if(-not $found){$found=Get-Command clang -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1}
+                        if($found){$clangExe=$found.Source}
+                    }
+                    if(-not $lldExe){
+                        $found=Get-Command lld-link.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+                        if(-not $found){$found=Get-Command lld-link -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1}
+                        if($found){$lldExe=$found.Source}
+                    }
+                    $badTool=''
+                    $badKind=''
+                    if($tcCand -and -not $winToolchainBin){$badTool='windows-toolchain';$badKind='missing'}
+                    elseif(-not $clangExe){$badTool='clang';$badKind='missing'}
+                    elseif(-not [IO.Path]::IsPathRooted($clangExe)){$badTool='clang';$badKind='relative'}
+                    elseif(-not (Test-Path -LiteralPath $clangExe -PathType Leaf)){$badTool='clang';$badKind='missing'}
+                    elseif(-not $lldExe){$badTool='lld-link';$badKind='missing'}
+                    elseif(-not [IO.Path]::IsPathRooted($lldExe)){$badTool='lld-link';$badKind='relative'}
+                    elseif(-not (Test-Path -LiteralPath $lldExe -PathType Leaf)){$badTool='lld-link';$badKind='missing'}
+                    if($badTool){
+                        if($badTool -eq 'windows-toolchain'){
+                            Add-Missing 'x64/chrix-aot.dll' "Windows toolchain directory not found or missing clang.exe/lld-link.exe: $winToolchain" 'pass -WindowsToolchain <dir containing clang.exe and lld-link.exe, or its prefix with bin/>, or -Clang/-LldLink full paths (LLVM 22)' $true
+                        }else{
+                            $badValue=if($badTool -eq 'clang'){$clangExe}else{$lldExe}
+                            $detail=if($badKind -eq 'relative'){"Windows $badTool path must be an absolute full path: $badValue"}else{"Windows $badTool not found (default DynJIT build uses native clang + lld-link, not WSL)"}
+                            Add-Missing 'x64/chrix-aot.dll' $detail "pass -WindowsToolchain <LLVM 22 dir>, -Clang/-LldLink or set `$env:CHRIX_AOT_CLANG/`$env:CHRIX_AOT_LLD_LINK to the full path of clang.exe / lld-link.exe (LLVM 22), or add the LLVM bin directory to PATH" $true
+                        }
+                    }else{$toolchainOk=$true}
                 }
                 if($toolchainOk){
                     $workDir=if($AotWork){[IO.Path]::GetFullPath($AotWork)}else{Join-Path $root '.work/product/obj/aot'}
                     $null=[IO.Directory]::CreateDirectory($workDir)
                     $aotArgs=@("$root/tools/aot/chrix_aot.py")
                     $elfMissing=$false
-                    if($Elf -and $Elf.Count -gt 0){
+                    if($hasElf){
                         foreach($e in $Elf){
                             $ep=Resolve-InputPath $e $root
                             if(-not (Test-Path -LiteralPath $ep -PathType Leaf)){
@@ -397,19 +461,31 @@ if($AotDll){
                     }
                     if(-not $elfMissing){
                         $aotArgs+=@('--release','--work',$workDir,'--out',$destAot)
-                        if($proof){$aotArgs+=@('--proof-manifest',$proof)}
+                        if($proof){
+                            $aotArgs+=@('--proof-manifest',$proof)
+                        }else{
+                            # Package-level builds never run Z3 proof replay or profile instrumentation.
+                            $aotArgs+='--no-proof'
+                        }
                         if($IncdecJcc){$aotArgs+='--incdec-jcc'}
                         if($AluJcc){$aotArgs+='--alu-jcc'}
                         if($SinglePage){$aotArgs+='--single-page'}
                         if($RuleStats){$aotArgs+='--rule-stats'}
                         $prevPrefix=$env:CHRIX_AOT_LLVM_PREFIX
-                        $env:CHRIX_AOT_LLVM_PREFIX=$prefix
+                        if($useWsl -and $prefix){$env:CHRIX_AOT_LLVM_PREFIX=$prefix}
+                        if($useWsl -and -not $prefix -and $rootfs){$aotArgs+=@('--rootfs',$rootfs)}
+                        if(-not $useWsl){
+                            if($winToolchain){$aotArgs+=@('--windows-toolchain',$winToolchain)}
+                            $aotArgs+=@('--clang',$clangExe,'--lld-link',$lldExe)
+                        }
                         $aotRc=1
                         try{
                             & python @aotArgs
                             $aotRc=$LASTEXITCODE
                         }finally{
-                            if($null -eq $prevPrefix){Remove-Item Env:CHRIX_AOT_LLVM_PREFIX -ErrorAction SilentlyContinue}else{$env:CHRIX_AOT_LLVM_PREFIX=$prevPrefix}
+                            if($useWsl -and $prefix){
+                                if($null -eq $prevPrefix){Remove-Item Env:CHRIX_AOT_LLVM_PREFIX -ErrorAction SilentlyContinue}else{$env:CHRIX_AOT_LLVM_PREFIX=$prevPrefix}
+                            }
                         }
                         if($aotRc){
                             Add-Missing 'x64/chrix-aot.dll' "chrix_aot.py failed (exit $aotRc)" 'see AOT output above; fix proof/toolchain or pass -AotDll <prebuilt>' $true

@@ -24,7 +24,7 @@ Chrix 在普通 Windows x64 进程中运行 Linux 内核。内核编译为 x64 �
 .\chrix.exe stop demo
 ```
 
-Ubuntu 镜像会返回 `/usr/lib/systemd/systemd`。`restricted` 默认没有网卡，也不会共享宿主目录。`snapshot` 只保存**已停机的磁盘**，不恢复运行中的进程。文件复制、端口转发和本地 MCP 的用法见 `chrix.exe --help`。
+Ubuntu 镜像会返回 `/usr/lib/systemd/systemd`。`restricted` 默认没有网卡，也不会共享宿主目录。`snapshot` 仍是已停机磁盘格式。amd64 另提供 `live checkpoint`、`live fork` 和 `live restore`，保存 RAM、Linux 内核状态与设备队列，在新 Worker 中重新绑定宿主资源。恢复时已有 TCP 流会重置，监听 socket 会保留。文件复制、端口转发和本地 MCP 的用法见 `chrix.exe --help`。
 
 ## 开发版已能做什么
 
@@ -33,7 +33,7 @@ Ubuntu 镜像会返回 `/usr/lib/systemd/systemd`。`restricted` 默认没有网
 - [发行版、包管理和服务手册](tests/software/)：Windows 原生支持创建 ARM64 或 `--arch amd64` 的 Ubuntu 26.04 具名环境，也可注册固定 Alpine/Debian、离线装包、管理客体服务；可选的 ARM64 客体内兼容套件仍保留对照。
 - [Python](sdk/python/) 和 [Windows Node SDK](sdk/js/) 走原生 broker。另有[浏览器本地运行时](sdk/browser/)和[便携 Node 后端](sdk/js/portable.mjs)：Chrix 的 Wasm 软件 CPU 已在桌面浏览器里运行 Alpine 和 Debian，验证了四个虚拟 CPU 和热恢复。浏览器用自己的私有存储，不连远程 Linux；手机浏览器实机未认证。
 - [ARM64 容器测试](tests/oci/) 运行客体自己的 `runc`、`containerd` 和 Docker Engine 29.1.3。离线镜像中的进程确实是 PID 1，在 daemon 重启前后都返回 37。另已实测 `overlay2` 和命名卷持久化；可选容器内核能限制进程数、CPU 和内存。Windows 的显式回环端口经 Docker 抵达容器，撤权后拒绝新连接。此结果不涵盖 Docker Desktop、公网 NAT 或 VPN。
-- Windows 原生内核**不是** UP-only：支持 1–8 个 vCPU（`--cpus`，`CONFIG_NR_CPUS=8`），带真实 secondary vCPU 线程、quiesce 与每 vCPU 代码缓存；创建环境仍保留 1 核的向后兼容默认值。它仍只支持**同实例**暂停和继续，不在宿主新进程里恢复原生 Fiber 栈；**跨宿主进程热恢复是便携 Wasm 后端的能力**。[Ubuntu 原生 amd64 glibc 动态加载门禁](tests/x64/XMM.md)已通过配对 XFP3 内核与受检同 ISA 算术叶函数走通，并完成空缓存冻结 Preact/Vite/TypeScript/ESLint/esbuild `npm install` 与 `verify.mjs` 实跑；但 G5 性能验收（npm 相对 WSL2 暂按 29×、10×、5×、2× 分档，同时检查 agent `geomeanP50Ratio` 和非 npm 场景回归）、干净无虚拟化机器验证、独立安全审查及分发许可审查仍未闭合。
+- Windows 原生内核**不是** UP-only：支持 1–8 个 vCPU（`--cpus`，`CONFIG_NR_CPUS=8`），带真实 secondary vCPU 线程、quiesce 与每 vCPU 代码缓存，创建环境仍保留 1 核默认值。amd64 已支持 `live checkpoint`、`live fork` 和 `live restore`，在新 Worker 中恢复客体 RAM、内核状态、设备队列与运行中进程，并重新绑定宿主资源。已有 TCP 流会在恢复时重置，监听 socket 保留。[Ubuntu 原生 amd64 glibc 动态加载门禁](tests/x64/XMM.md)已通过配对 XFP3 内核与受检同 ISA 算术叶函数，并完成空缓存冻结 Preact/Vite/TypeScript/ESLint/esbuild `npm install` 与 `verify.mjs` 实跑。G5 性能验收、干净无虚拟化机器验证、独立安全审查及分发许可审查仍未闭合。
 - [双基线对照](tests/parity/)在 Chrix 与参照环境之间运行同一份 Linux ELF 工作负载（含 AMD64 对照 WSL2），持续验证功能覆盖与性能表现。目前清单还在补全，两项实测不能换算成整体百分比。Android 是后续方向，不是 Windows 运行时的依赖。
 
 ## 编译命令行工具

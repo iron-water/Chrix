@@ -6,19 +6,21 @@ namespace Chrix.Devices;
 internal sealed class Dma
 {
     readonly nint origin;readonly byte[]? test;readonly ulong first,end;ulong zero=ulong.MaxValue;
-    internal Action<uint,int>? OnWrite{get;set;}
-    internal Dma(nint origin,ulong first,ulong end,ulong zero=ulong.MaxValue){if(origin==0||first>=end||first%4096!=0||end%4096!=0||end>1536UL<<20)throw new InvalidDataException("DMA aperture");this.origin=origin;this.first=first;this.end=end;if(zero!=ulong.MaxValue)SetZeroPage(zero);}
+    internal Action<ulong,int>? OnWrite{get;set;}
+    // W4: physical byte addresses are 64-bit; host pointers use 64-bit offset arithmetic.
+    nint Addr(ulong p)=>unchecked((nint)((nuint)origin+(nuint)p));
+    internal Dma(nint origin,ulong first,ulong end,ulong zero=ulong.MaxValue){if(origin==0||first>=end||first%4096!=0||end%4096!=0||end>8192UL<<20)throw new InvalidDataException("DMA aperture");this.origin=origin;this.first=first;this.end=end;if(zero!=ulong.MaxValue)SetZeroPage(zero);}
     internal Dma(byte[] bytes,ulong first=0,ulong zero=ulong.MaxValue){test=bytes;this.first=first;end=(ulong)bytes.Length;if(zero!=ulong.MaxValue)SetZeroPage(zero);}
     internal void SetZeroPage(ulong z){if(z%4096!=0||z>=first)throw new InvalidDataException("DMA zero page");Volatile.Write(ref zero,z);}
     internal bool IsZeroRead(ulong p,ulong len){ulong z=Volatile.Read(ref zero);return z!=ulong.MaxValue&&p>=z&&p<=z+4096&&len<=z+4096-p;}
     internal void Range(ulong p,ulong len){if(p<first||p>end||len>end-p)throw new InvalidDataException("DMA outside guest RAM");}
     internal void Range(ulong p,ulong len,bool writable){if(!writable&&IsZeroRead(p,len))return;Range(p,len);}
-    internal ushort U16(ulong p){Range(p,2);return test!=null?BinaryPrimitives.ReadUInt16LittleEndian(test.AsSpan((int)p)):(ushort)Marshal.ReadInt16(origin,(int)p);}
-    internal uint U32(ulong p){Range(p,4);return test!=null?BinaryPrimitives.ReadUInt32LittleEndian(test.AsSpan((int)p)):(uint)Marshal.ReadInt32(origin,(int)p);}
-    internal ulong U64(ulong p){Range(p,8);return test!=null?BinaryPrimitives.ReadUInt64LittleEndian(test.AsSpan((int)p)):(ulong)Marshal.ReadInt64(origin,(int)p);}
-    internal void W16(ulong p,ushort v){Range(p,2);if(test!=null)BinaryPrimitives.WriteUInt16LittleEndian(test.AsSpan((int)p),v);else Marshal.WriteInt16(origin,(int)p,(short)v);}
-    internal void W32(ulong p,uint v){Range(p,4);if(test!=null)BinaryPrimitives.WriteUInt32LittleEndian(test.AsSpan((int)p),v);else Marshal.WriteInt32(origin,(int)p,(int)v);}
-    internal void Copy(ulong p,byte[] b,int off,int n,bool toGuest){if(!toGuest&&IsZeroRead(p,(uint)n)){Array.Clear(b,off,n);return;}Range(p,(uint)n);if(test!=null){if(toGuest)Buffer.BlockCopy(b,off,test,(int)p,n);else Buffer.BlockCopy(test,(int)p,b,off,n);}else if(toGuest)Marshal.Copy(b,off,origin+(int)p,n);else Marshal.Copy(origin+(int)p,b,off,n);if(toGuest&&n>0)OnWrite?.Invoke((uint)p,n);}
+    internal ushort U16(ulong p){Range(p,2);return test!=null?BinaryPrimitives.ReadUInt16LittleEndian(test.AsSpan((int)p)):(ushort)Marshal.ReadInt16(Addr(p));}
+    internal uint U32(ulong p){Range(p,4);return test!=null?BinaryPrimitives.ReadUInt32LittleEndian(test.AsSpan((int)p)):(uint)Marshal.ReadInt32(Addr(p));}
+    internal ulong U64(ulong p){Range(p,8);return test!=null?BinaryPrimitives.ReadUInt64LittleEndian(test.AsSpan((int)p)):(ulong)Marshal.ReadInt64(Addr(p));}
+    internal void W16(ulong p,ushort v){Range(p,2);if(test!=null)BinaryPrimitives.WriteUInt16LittleEndian(test.AsSpan((int)p),v);else Marshal.WriteInt16(Addr(p),(short)v);}
+    internal void W32(ulong p,uint v){Range(p,4);if(test!=null)BinaryPrimitives.WriteUInt32LittleEndian(test.AsSpan((int)p),v);else Marshal.WriteInt32(Addr(p),(int)v);}
+    internal void Copy(ulong p,byte[] b,int off,int n,bool toGuest){if(!toGuest&&IsZeroRead(p,(uint)n)){Array.Clear(b,off,n);return;}Range(p,(uint)n);if(test!=null){if(toGuest)Buffer.BlockCopy(b,off,test,(int)p,n);else Buffer.BlockCopy(test,(int)p,b,off,n);}else if(toGuest)Marshal.Copy(b,off,Addr(p),n);else Marshal.Copy(Addr(p),b,off,n);if(toGuest&&n>0)OnWrite?.Invoke(p,n);}
 }
 internal readonly record struct Segment(ulong Address,int Size,bool Write);
 internal sealed class Chain(Dma ram,List<Segment> segments,ushort head)
@@ -63,6 +65,45 @@ internal abstract class Virtio(uint deviceId,int queues,uint optionalFeatures)
     internal uint Status,Irq;uint fs,ds,sel,low,high;internal long Completions,Rejects,Resets;internal bool Configured=> (Status&15)==15 && (Status&0xc0)==0;
     internal bool QueueSettled(Dma ram,int queueIndex)=>!Configured||queueIndex<0||queueIndex>=Q.Length||!Q[queueIndex].Ready||ram.U16(Q[queueIndex].Avail+2)==Q[queueIndex].Next;
     internal void AppendActiveRings(List<(ulong p,ulong size)> dst){for(int i=0;i<Q.Length;i++){var q=Q[i];if(q.Ready){dst.Add((q.Desc,q.N*16));dst.Add((q.Avail,6+q.N*2));dst.Add((q.Done,6+q.N*8));}}}
+    // W5 hot snapshot: full virtio config + per-queue state (index/Next/Used/N/Desc/Avail/Done/Ready).
+    // A queue with Next != Used has claimed-but-uncompleted DMA and must be drained before capture.
+    internal bool HasClaimedDma{get{for(int i=0;i<Q.Length;i++)if(Q[i].Next!=Q[i].Used)return true;return false;}}
+    internal void ExportHotQueueState(HotDeviceState rec){
+        lock(Gate){
+            rec.DeviceId=Id;rec.Status=Status;rec.Irq=Irq;
+            rec.Fs=fs;rec.Ds=ds;rec.Sel=sel;rec.Low=low;rec.High=high;
+            rec.Rings.Clear();
+            for(int i=0;i<Q.Length;i++){
+                var q=Q[i];
+                rec.Rings.Add(new HotRing{Index=(uint)i,Next=q.Next,Used=q.Used,N=q.N,Desc=q.Desc,Avail=q.Avail,Done=q.Done,Ready=q.Ready?1u:0u});
+            }
+        }
+    }
+    static bool HotRingValid(HotRing r,int index,Dma? mem){
+        if(r.Index!=(uint)index||r.Ready>1u||r.Flags!=0||r.N>128u)return false;
+        if(r.Ready==0u)return true;
+        if(r.N==0u||(r.N&(r.N-1))!=0u||r.Desc%16!=0||r.Avail%2!=0||r.Done%4!=0)return false;
+        if(mem==null)return false;
+        ulong dn=r.N*16UL,an=6UL+r.N*2UL,wn=6UL+r.N*8UL;
+        try{mem.Range(r.Desc,dn);mem.Range(r.Avail,an);mem.Range(r.Done,wn);}catch(InvalidDataException){return false;}
+        return !(VQueue.Overlap(r.Desc,dn,r.Avail,an)||VQueue.Overlap(r.Desc,dn,r.Done,wn)||VQueue.Overlap(r.Avail,an,r.Done,wn));
+    }
+    // Strict all-or-nothing import: the whole record is validated first (no side effects, including
+    // when validateOnly is set or any bound fails), then the queue array and config swap under Gate.
+    internal bool ImportHotQueueState(HotDeviceState rec,Dma mem,bool validateOnly){
+        if(rec==null||rec.DeviceId!=Id)return false;
+        if((rec.Status&~0xcful)!=0||(rec.Status&2)!=0&&(rec.Status&1)==0||(rec.Status&4)!=0&&(rec.Status&8)==0||(rec.Irq&~3u)!=0)return false;
+        if(rec.Rings.Count!=Q.Length)return false;
+        for(int i=0;i<rec.Rings.Count;i++)if(!HotRingValid(rec.Rings[i],i,mem))return false;
+        if(validateOnly)return true;
+        var nq=MakeQueues(queues);
+        for(int i=0;i<rec.Rings.Count;i++){
+            var r=rec.Rings[i];
+            nq[i]=new VQueue{Next=r.Next,Used=r.Used,N=r.N,Desc=r.Desc,Avail=r.Avail,Done=r.Done,Ready=r.Ready==1u};
+        }
+        lock(Gate){fs=rec.Fs;ds=rec.Ds;sel=rec.Sel;low=rec.Low;high=rec.High;Status=rec.Status;Irq=rec.Irq;Q=nq;}
+        return true;
+    }
     protected virtual uint Config(uint off,int size)=>0;internal virtual uint Generation=>0;internal virtual void ResetDevice(){}
     internal uint Register(Dma mem,uint off,int width,bool wr,uint v){
         if(off>=0x100){if(width is not (1 or 2 or 4)||(off%(uint)width)!=0)throw new InvalidDataException("config alignment");return wr?0:Config(off-0x100,width);}

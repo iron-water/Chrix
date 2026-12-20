@@ -45,8 +45,8 @@ MEMORY_PINS = (
     'Interlocked.Increment(ref GlobalSmcEpoch);',
     'if(RamOrigin!=IntPtr.Zero&&(Volatile.Read(ref isCodeFrame[pg>>6])'
     '&(1L<<(int)(pg&63)))==0){WriteTag[idx]=key;WriteFrame[idx]=f;}',
-    'if(!TryTranslateWrite(va,out uint p1)||'
-    '!TryTranslateWrite((va|4095UL)+1,out uint p2))return 2;',
+    'if(!TryTranslateWrite(va,out ulong p1)||'
+    '!TryTranslateWrite((va|4095UL)+1,out ulong p2))return 2;',
     'return Modified(p)?1:0;',
 )
 

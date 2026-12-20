@@ -481,55 +481,163 @@ static inline void cleanup_handles(PreparedCache &jc) {
     jc.roBytes = 0;
 }
 
-static inline void commit(PreparedCache &jc) {
-    if (!jc.missView || jc.cacheDir.empty() || jc.aotPath.empty() || jc.buildTag == 0) {
-        cleanup_handles(jc);
-        return;
-    }
-    const auto *mh = static_cast<const JitMissHdr *>(jc.missView);
-    if (mh->magic != CHRIX_JITMISS_MAGIC || mh->version != CHRIX_JITCACHE_VER) {
-        jc.commitReason = JITC_R_DISCARD_LAYOUT;
-        jitc_note(JITC_R_DISCARD_LAYOUT);
-        cleanup_handles(jc);
-        return;
-    }
-    uint32_t nPages = mh->n_pages;
-    uint32_t nEntries = mh->n_entries;
+/* ---------------------------------------------------------------------------------------
+ * W3 background compile/persist state and helpers.
+ *
+ * The Worker and Broker share only the miss section (JitMissHdr); its layout is frozen.
+ * Completion markers are the existing fields (no shared header change):
+ *   - n_pages   : page p is complete and immutable once an acquire load sees n_pages > p.
+ *                 The Worker must write pages[p].bytes (and any optional sha256) first, then
+ *                 release-store n_pages = p + 1.
+ *   - n_entries : entry e is complete once an acquire load sees n_entries > e, and the
+ *                 referenced page_idx must already be published (page release precedes the
+ *                 entry release). The Worker writes entries[e] first, then release-stores
+ *                 n_entries = e + 1, and never mutates a published page/entry afterwards.
+ *   - lock      : bit 0 (JITMISS_LOCK_PUBLISH_DONE) is the optional Worker publish-done bit,
+ *                 set with a release store after the last n_pages/n_entries publication when
+ *                 the Worker will publish no more misses. The Broker reads it with acquire as
+ *                 an early-drain hint only; correctness never depends on it (the Broker also
+ *                 drains on worker exit/close when the bit is never set).
+ * Nothing read from the shared miss section is trusted: every pass re-snapshots the raw
+ * 4 KiB guest page bytes into Broker memory, recomputes SHA-256 itself, re-validates every
+ * miss entry and every compiled record against the loaded chrix-aot.dll identity/key, and
+ * merges with the latest cache blob under the per-tag mutex (concurrent merge). W^X is
+ * unchanged: the Broker only writes the regular cache file and never maps or executes the
+ * compiled bytes. A fatal background error disables the background state; the synchronous
+ * drain at worker exit/close still runs the same validated path and fails closed.
+ * ------------------------------------------------------------------------------------- */
+static constexpr uint32_t JITMISS_LOCK_PUBLISH_DONE = 1u;
+
+struct BackgroundState {
+    uint32_t pagesHashed = 0;       /* pages [0, pagesHashed) snapshotted + SHA-256'd by Broker */
+    uint32_t entriesConsumed = 0;   /* entries [0, entriesConsumed) already handled */
+    std::vector<uint64_t> pageSha;  /* trusted digests: 4 x uint64 per page */
+    std::vector<uint8_t> pageBytes; /* trusted 4096-byte snapshot of raw guest bytes per page */
+    uint64_t passes = 0;            /* background passes attempted */
+    uint32_t lastReason = JITC_R_NONE;
+    bool publishDone = false;       /* observed Worker publish-done hint */
+    bool disabled = false;          /* fatal background error: stop background, final drain runs */
+};
+
+/* Acquire load for the Worker-published volatile counters/bit (MSVC: fence + volatile read). */
+static inline uint32_t jitmiss_load_acquire(const volatile uint32_t *p) {
     MemoryBarrier();
-    if (nPages > CHRIX_JITMISS_MAX_PAGES) nPages = CHRIX_JITMISS_MAX_PAGES;
+    uint32_t v = *p;
+    MemoryBarrier();
+    return v;
+}
+
+static inline bool jitmiss_publish_done(const JitMissHdr *mh) {
+    return mh && (jitmiss_load_acquire(&mh->lock) & JITMISS_LOCK_PUBLISH_DONE) != 0u;
+}
+
+static inline bool background_publish_done(const PreparedCache &jc) {
+    if (!jc.missView || jc.buildTag == 0) return false;
+    const auto *mh = static_cast<const JitMissHdr *>(jc.missView);
+    if (mh->magic != CHRIX_JITMISS_MAGIC || mh->version != CHRIX_JITCACHE_VER) return false;
+    return jitmiss_publish_done(mh);
+}
+
+/* Number of published-but-not-yet-consumed miss entries (acquire on the completion counter). */
+static inline uint32_t background_pending(const PreparedCache &jc, const BackgroundState &bg) {
+    if (!jc.missView || jc.buildTag == 0) return 0;
+    const auto *mh = static_cast<const JitMissHdr *>(jc.missView);
+    if (mh->magic != CHRIX_JITMISS_MAGIC || mh->version != CHRIX_JITCACHE_VER) return 0;
+    uint32_t nEntries = jitmiss_load_acquire(&mh->n_entries);
     if (nEntries > CHRIX_JITMISS_MAX_ENTRIES) nEntries = CHRIX_JITMISS_MAX_ENTRIES;
+    return nEntries > bg.entriesConsumed ? nEntries - bg.entriesConsumed : 0u;
+}
+
+/* Shared consume/merge/persist routine.
+ * final == false: bounded background pass (<= maxEntries new entries), never cleans session
+ *                 handles, backs off on transient mutex contention and disables itself on a
+ *                 fatal error so the remaining misses stay for the final drain.
+ * final == true : legacy commit() semantics (unbounded drain, 5 s mutex wait, cleanup handles,
+ *                 commitReason/telemetry identical to before when no background pass ran). */
+static inline bool consume_misses(PreparedCache &jc, BackgroundState &bg, bool final, uint32_t maxEntries) {
+    if (!jc.missView || jc.cacheDir.empty() || jc.aotPath.empty() || jc.buildTag == 0) {
+        if (final) cleanup_handles(jc);
+        return false;
+    }
+    auto *mh = static_cast<JitMissHdr *>(jc.missView);
+    if (mh->magic != CHRIX_JITMISS_MAGIC || mh->version != CHRIX_JITCACHE_VER) {
+        if (final) {
+            jc.commitReason = JITC_R_DISCARD_LAYOUT;
+            jitc_note(JITC_R_DISCARD_LAYOUT);
+            cleanup_handles(jc);
+        } else {
+            bg.disabled = true;
+        }
+        return false;
+    }
+    /* Completion markers: n_entries first, then n_pages, both acquire. The Worker publishes a
+     * page (release n_pages) before any entry referencing it (release n_entries), so the
+     * n_pages snapshot covers every entry observed through n_entries. Clamp to Broker-owned
+     * compile-time caps; never trust Worker-writable max_pages/max_entries or payload sha256. */
+    uint32_t nEntries = jitmiss_load_acquire(&mh->n_entries);
+    uint32_t nPages = jitmiss_load_acquire(&mh->n_pages);
+    if (nEntries > CHRIX_JITMISS_MAX_ENTRIES) nEntries = CHRIX_JITMISS_MAX_ENTRIES;
+    if (nPages > CHRIX_JITMISS_MAX_PAGES) nPages = CHRIX_JITMISS_MAX_PAGES;
+    if (!bg.publishDone && jitmiss_publish_done(mh)) bg.publishDone = true;
+    if (bg.entriesConsumed > nEntries) bg.entriesConsumed = nEntries;
     if (nPages == 0 || nEntries == 0) {
-        jc.commitReason = JITC_R_NO_MISS;
-        jitc_note(JITC_R_NO_MISS);
-        cleanup_handles(jc);
-        return;
+        if (final) {
+            if (jc.commitReason == JITC_R_NONE) {
+                jc.commitReason = JITC_R_NO_MISS;
+                jitc_note(JITC_R_NO_MISS);
+            }
+            cleanup_handles(jc);
+        }
+        return false;
+    }
+    const uint32_t pagesAvail = nPages > bg.pagesHashed ? nPages : bg.pagesHashed;
+    if (bg.entriesConsumed >= nEntries) {
+        if (final) {
+            if (jc.commitReason == JITC_R_NONE) {
+                jc.commitReason = JITC_R_NO_CHANGE;
+                jitc_note(JITC_R_NO_CHANGE);
+            }
+            cleanup_handles(jc);
+        }
+        return false;
     }
 
+    const uint32_t startConsumed = bg.entriesConsumed;
     std::wstring mtxName = L"Local\\ChrixJitCache-" + hex64(jc.buildTag);
     HANDLE hMtx = CreateMutexW(nullptr, FALSE, mtxName.c_str());
     if (!hMtx) {
         /* Fail closed: merging without the per-tag mutex could interleave two writers. */
-        jc.commitReason = JITC_R_WRITE_FAILED;
-        jitc_note(JITC_R_WRITE_FAILED);
-        cleanup_handles(jc);
-        return;
-    }
-    {
-        DWORD wr = WaitForSingleObject(hMtx, 5000);
-        if (wr != WAIT_OBJECT_0 && wr != WAIT_ABANDONED) {
+        if (final) {
             jc.commitReason = JITC_R_WRITE_FAILED;
             jitc_note(JITC_R_WRITE_FAILED);
-            CloseHandle(hMtx);
             cleanup_handles(jc);
-            return;
+        } else {
+            bg.disabled = true;
+        }
+        return false;
+    }
+    {
+        DWORD wr = WaitForSingleObject(hMtx, final ? 5000u : 250u);
+        if (wr != WAIT_OBJECT_0 && wr != WAIT_ABANDONED) {
+            if (final) {
+                jc.commitReason = JITC_R_WRITE_FAILED;
+                jitc_note(JITC_R_WRITE_FAILED);
+                CloseHandle(hMtx);
+                cleanup_handles(jc);
+            } else {
+                CloseHandle(hMtx); /* another writer holds the tag mutex; retry on the next poll */
+            }
+            return false;
         }
     }
 
+    bool progressed = false;
     HMODULE hAot = LoadLibraryExW(jc.aotPath.c_str(), nullptr,
                                   LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!hAot) {
         jc.commitReason = JITC_R_DISCARD_AOT;
         jitc_note(JITC_R_DISCARD_AOT);
+        if (!final) bg.disabled = true;
     }
     if (hAot) {
         /* Re-hash the image we actually mapped (not just the path prepared earlier): the cache is keyed
@@ -571,6 +679,7 @@ static inline void commit(PreparedCache &jc) {
                 jitc_note(JITC_R_DISCARD_IDENTITY);
             }
         }
+        if (!idOk && !final) bg.disabled = true;
         if (idOk) {
             std::unordered_map<Key, uint32_t, KeyHash> keyToRecOff;
             std::vector<Key> keysOrdered;
@@ -661,35 +770,77 @@ static inline void commit(PreparedCache &jc) {
                 keyToRecOff.reserve(nEntries * 2u + 64u);
             }
 
-            /* Recompute cryptographic SHA-256 over every missed 4 KiB page inside trusted Broker. */
-            std::vector<uint64_t> pageShas(static_cast<size_t>(nPages) * 4u, 0ULL);
-            for (uint32_t p = 0; p < nPages; ++p) {
-                uint8_t digest[32];
-                pSha(mh->pages[p].bytes, digest);
-                std::memcpy(&pageShas[static_cast<size_t>(p) * 4u], digest, 32u);
+            /* Snapshot the raw 4 KiB guest page bytes once into trusted Broker memory and
+             * recompute SHA-256 over the snapshot. pages[].sha256 in shared memory is never
+             * trusted, and compiling from the snapshot removes any shared-memory TOCTOU. */
+            if (pagesAvail > bg.pagesHashed) {
+                const size_t needSha = static_cast<size_t>(pagesAvail) * 4u;
+                const size_t needBytes = static_cast<size_t>(pagesAvail) * 4096u;
+                if (bg.pageSha.capacity() < needSha) {
+                    size_t cap = bg.pageSha.capacity() ? bg.pageSha.capacity() * 2u : 256u;
+                    if (cap < needSha) cap = needSha;
+                    bg.pageSha.reserve(cap);
+                }
+                if (bg.pageBytes.capacity() < needBytes) {
+                    size_t cap = bg.pageBytes.capacity() ? bg.pageBytes.capacity() * 2u : 4096u;
+                    if (cap < needBytes) cap = needBytes;
+                    bg.pageBytes.reserve(cap);
+                }
+                bg.pageSha.resize(needSha);
+                bg.pageBytes.resize(needBytes);
+                for (uint32_t p = bg.pagesHashed; p < pagesAvail; ++p) {
+                    uint8_t digest[32];
+                    uint8_t *dst = bg.pageBytes.data() + static_cast<size_t>(p) * 4096u;
+                    std::memcpy(dst, mh->pages[p].bytes, 4096u);
+                    pSha(dst, digest);
+                    std::memcpy(bg.pageSha.data() + static_cast<size_t>(p) * 4u, digest, 32u);
+                }
+                bg.pagesHashed = pagesAvail;
             }
 
             std::vector<uint8_t> tplScratch(65536u);
             uint32_t added = 0;
-            for (uint32_t ei = 0; ei < nEntries; ++ei) {
-                JitMissEntry me = mh->entries[ei];
-                if (me.page_idx >= nPages || me.off >= 4096u) {
+            uint32_t consumed = bg.entriesConsumed;
+            uint32_t limit = nEntries;
+            if (!final) {
+                uint64_t capLimit = static_cast<uint64_t>(consumed) + static_cast<uint64_t>(maxEntries ? maxEntries : 1u);
+                if (capLimit < static_cast<uint64_t>(limit)) limit = static_cast<uint32_t>(capLimit);
+            }
+            bool capHit = false;
+            for (uint32_t ei = consumed; ei < limit; ++ei) {
+                JitMissEntry me;
+                std::memcpy(&me, &mh->entries[ei], sizeof(me));
+                if (me.page_idx >= pagesAvail) {
+                    if (!final && me.page_idx < CHRIX_JITMISS_MAX_PAGES) {
+                        /* Referenced page is not published yet: leave this entry and everything
+                         * after it for the next pass / final drain (no telemetry noise). */
+                        break;
+                    }
                     jc.discarded++;
                     jitc_note(JITC_R_DISCARD_ENTRY);
+                    consumed = ei + 1u;
+                    continue;
+                }
+                if (me.off >= 4096u) {
+                    jc.discarded++;
+                    jitc_note(JITC_R_DISCARD_ENTRY);
+                    consumed = ei + 1u;
                     continue;
                 }
                 if ((me.flags & ~15u) != 0u) {
                     /* Unknown ISA capability bits are discarded, never masked onto a valid key. */
                     jc.discarded++;
                     jitc_note(JITC_R_DISCARD_FLAGS);
+                    consumed = ei + 1u;
                     continue;
                 }
                 uint16_t cleanFlags = me.flags;
-                const uint64_t *sh = &pageShas[static_cast<size_t>(me.page_idx) * 4u];
+                const uint64_t *sh = &bg.pageSha[static_cast<size_t>(me.page_idx) * 4u];
                 Key k{{sh[0], sh[1], sh[2], sh[3]}, me.off, cleanFlags};
                 if (keyToRecOff.find(k) != keyToRecOff.end()) {
                     jc.discarded++;
                     jitc_note(JITC_R_DISCARD_DUPLICATE);
+                    consumed = ei + 1u;
                     continue;
                 }
                 /* Reserve room for the slot table the merged blob will need, or the final total64 check
@@ -698,16 +849,18 @@ static inline void commit(PreparedCache &jc) {
                 while (projSlots < (static_cast<uint64_t>(keysOrdered.size()) + 1u) * 2u + 16u && projSlots < (1u << 22)) projSlots <<= 1u;
                 if (sizeof(JitCacheHdr) + projSlots * sizeof(JitCacheSlot) + 8u + recStream.size() + 65536u > CHRIX_JITCACHE_MAX_BYTES) {
                     jitc_note(JITC_R_DISCARD_CAP);
+                    capHit = true;
                     break;
                 }
 
                 uint32_t recBytes = 0;
-                if (!(pCompile(mh->pages[me.page_idx].bytes, me.off, cleanFlags,
+                if (!(pCompile(bg.pageBytes.data() + static_cast<size_t>(me.page_idx) * 4096u, me.off, cleanFlags,
                                tplScratch.data(), static_cast<uint32_t>(tplScratch.size()), &recBytes) &&
                       recBytes >= sizeof(JitTplHdr) && recBytes <= tplScratch.size())) {
                     jc.discarded++;
                     jc.compiledRejected++;
                     jitc_note(JITC_R_COMPILE_REJECTED);
+                    consumed = ei + 1u;
                     continue;
                 }
                 /* Validate the freshly compiled record exactly like a cached one: structure + checksum
@@ -718,24 +871,28 @@ static inline void commit(PreparedCache &jc) {
                     jc.discarded++;
                     jc.compiledRejected++;
                     jitc_note(JITC_R_DISCARD_RECORD);
+                    consumed = ei + 1u;
                     continue;
                 }
                 if (!jitc_identity_valid(&nth->identity) || !jitc_identity_equal(&nth->identity, &curIdentity)) {
                     jc.discarded++;
                     jc.compiledRejected++;
                     jitc_note(JITC_R_DISCARD_IDENTITY);
+                    consumed = ei + 1u;
                     continue;
                 }
                 if (!jitc_matches_key(nth, sh, me.off, cleanFlags)) {
                     jc.discarded++;
                     jc.compiledRejected++;
                     jitc_note(JITC_R_DISCARD_RECORD_KEY);
+                    consumed = ei + 1u;
                     continue;
                 }
                 if (static_cast<uint64_t>(recStream.size()) + nth->rec_bytes > CHRIX_JITCACHE_MAX_BYTES) {
                     jc.discarded++;
                     jc.compiledRejected++;
                     jitc_note(JITC_R_DISCARD_CAP);
+                    consumed = ei + 1u;
                     continue;
                 }
                 uint32_t dstOff = static_cast<uint32_t>(recStream.size());
@@ -745,9 +902,14 @@ static inline void commit(PreparedCache &jc) {
                 added++;
                 jc.compiled++;
                 jitc_note(JITC_R_COLD_COMPILE);
+                consumed = ei + 1u;
             }
+            if (capHit && !final) bg.disabled = true;
 
+            bool attemptedWrite = false;
+            bool wroteOk = false;
             if (added > 0 && !keysOrdered.empty()) {
+                attemptedWrite = true;
                 uint32_t nSlots = 256u;
                 uint64_t minSlots = static_cast<uint64_t>(keysOrdered.size()) * 2u + 16u;
                 while (nSlots < minSlots && nSlots < (1u << 22)) nSlots <<= 1u;
@@ -822,7 +984,6 @@ static inline void commit(PreparedCache &jc) {
                     uint64_t nextSeq = curSeq + 1ULL;
                     std::wstring nextPath = (dirPath / (hex64(jc.buildTag) + L"-" + std::to_wstring(nextSeq) + L".bin")).wstring();
                     std::wstring tmpPath = nextPath + L".tmp." + std::to_wstring(GetCurrentProcessId());
-                    bool wroteOk = false;
                     HANDLE hw = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
                     if (hw != INVALID_HANDLE_VALUE) {
                         size_t off = 0;
@@ -854,17 +1015,54 @@ static inline void commit(PreparedCache &jc) {
                     jc.commitReason = JITC_R_WRITE_FAILED;
                     jitc_note(JITC_R_WRITE_FAILED);
                 }
-            } else if (jc.commitReason == JITC_R_NONE) {
+            } else if (final && jc.commitReason == JITC_R_NONE) {
                 jc.commitReason = JITC_R_NO_CHANGE;
                 jitc_note(JITC_R_NO_CHANGE);
             }
+            /* Only advance the Broker-local cursor once the compiled records are on disk (or
+             * when nothing needed writing). A failed write leaves the cursor untouched and
+             * disables background work so the final drain retries / fails closed. */
+            if (attemptedWrite && !wroteOk) {
+                if (!final) bg.disabled = true;
+            } else {
+                bg.entriesConsumed = consumed;
+            }
+            if (wroteOk) bg.lastReason = JITC_R_WRITE_OK;
+            else if (attemptedWrite) bg.lastReason = JITC_R_WRITE_FAILED;
+            else if (consumed > startConsumed) bg.lastReason = JITC_R_NO_CHANGE;
+            if (bg.entriesConsumed > startConsumed || wroteOk) progressed = true;
         }
         FreeLibrary(hAot);
     }
 
     ReleaseMutex(hMtx);
     CloseHandle(hMtx);
-    cleanup_handles(jc);
+    if (final) cleanup_handles(jc);
+    return progressed;
+}
+
+/* One bounded background pass: consumes newly published miss entries (<= maxEntries),
+ * re-validates/re-hashes/recompiles them and persists a merged blob. Returns true when the
+ * pass consumed entries or wrote a blob; false when idle, backed off on mutex contention, or
+ * disabled. Never cleans session handles. */
+static inline bool background_pass(PreparedCache &jc, BackgroundState &bg, uint32_t maxEntries = 64u) {
+    if (bg.disabled || !jc.missView || jc.buildTag == 0) return false;
+    if (!bg.publishDone && background_publish_done(jc)) bg.publishDone = true;
+    if (background_pending(jc, bg) == 0) return false;
+    bg.passes++;
+    return consume_misses(jc, bg, false, maxEntries);
+}
+
+/* Final synchronous drain at worker exit / session close: consumes every remaining published
+ * miss entry, persists the merged blob and releases all session handles. */
+static inline void commit_with_state(PreparedCache &jc, BackgroundState &bg) {
+    consume_misses(jc, bg, true, UINT32_MAX);
+}
+
+/* Legacy synchronous entry point (fresh cursor: identical behavior to the previous commit()). */
+static inline void commit(PreparedCache &jc) {
+    BackgroundState bg;
+    consume_misses(jc, bg, true, UINT32_MAX);
 }
 
 } // namespace chrix_jc

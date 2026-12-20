@@ -15,6 +15,7 @@ internal sealed class Control:IDisposable
     readonly ConcurrentQueue<Item> pending=[];readonly ConcurrentDictionary<uint,Item> active=[];readonly ConcurrentDictionary<string,(string Agent,byte Kind,long Until)> transfers=[];int seq;readonly CancellationTokenSource stop=new();readonly string pipe;readonly Task server;
     internal Action<string>? Revoke;internal Action<int,int>? Resize;internal Func<byte[]?>? Observation;internal Func<byte[]?>? EgressStatus;internal Func<byte[]?>? ComputeStatus;
     internal HostCommandBroker? HostCmd;internal ShmStore? Shm;
+    internal LiveSession? Live;
     internal Control(string name){pipe=name;server=Task.Run(Listen);}
     static async Task<byte[]?> ReceiveOrEof(Stream s,CancellationToken c){byte[] h=new byte[4];int got=0;while(got<4){int k=await s.ReadAsync(h.AsMemory(got,4-got),c);if(k==0){if(got==0)return null;throw new EndOfStreamException("truncated local frame");}got+=k;}int n=BinaryPrimitives.ReadInt32LittleEndian(h);if(n is <1 or >262144)throw new IOException("bad local frame");byte[] b=new byte[n];await s.ReadExactlyAsync(b,c);return b;}
     static async Task<byte[]> Receive(Stream s,CancellationToken c)=>await ReceiveOrEof(s,c)??throw new EndOfStreamException("empty broker reply");
@@ -64,6 +65,16 @@ internal sealed class Control:IDisposable
                 byte[] shResp=Shm.Handle(Convert.FromBase64String(req.Base64??""),fromGuest:false);
                 await Send(p,JsonSerializer.SerializeToUtf8Bytes(new Outcome(0,Convert.ToBase64String(shResp))),cancel);continue;
             }
+            if(req.Op is "live-checkpoint" or "live-status"){
+                var live=Volatile.Read(ref Live);
+                Outcome reply;
+                try{
+                    reply=live==null?new(95,""):req.Op=="live-status"?live.Status():await live.Checkpoint(req.Path,cancel);
+                }catch(Exception e)when(e is ArgumentException or InvalidOperationException or IOException or InvalidDataException or TimeoutException or UnauthorizedAccessException){
+                    reply=new(5,Convert.ToBase64String(Encoding.UTF8.GetBytes(e.Message)));
+                }
+                await Send(p,JsonSerializer.SerializeToUtf8Bytes(reply),cancel);continue;
+            }
             if((req.Op is not ("exec" or "run" or "get" or "put" or "shutdown" or "guest-http")&&!FileTransfer.Is(req.Op)&&!GuestTerminal.Is(req.Op)&&!GuestTcpStream.Is(req.Op))||string.IsNullOrEmpty(req.Path)||req.Path.Contains('\0')||Encoding.UTF8.GetByteCount(req.Path)>4096||req.Timeout is <1 or >120||(req.Op is "put" or "get"&&!req.Path.StartsWith('/'))||(req.Base64?.Length??0)>88000)throw new IOException("invalid control request");
             if(req.Op=="guest-http"&&(!int.TryParse(req.Path,out int hport)||hport is <1 or >65535||Convert.FromBase64String(req.Base64??"").Length>49152))throw new IOException("invalid guest-http request");
             if(req.Op=="run")GuestProgram.Validate(req.Path,Convert.FromBase64String(req.Base64??""));
@@ -80,7 +91,7 @@ internal sealed class Control:IDisposable
             if(item.Request.Op is "file-read" or "file-write" or "pty-open" or "stream-open"){if(agent==null){item.Completion.TrySetResult(new(95,""));continue;}item.Owner=agent;}
             byte[] path=Encoding.UTF8.GetBytes(item.Request.Path),data=item.Request.Op is "put" or "run" or "guest-http"||FileTransfer.Is(item.Request.Op)||GuestTerminal.Is(item.Request.Op)||GuestTcpStream.Is(item.Request.Op)?Convert.FromBase64String(item.Request.Base64??""):[];byte[] r=new byte[12+path.Length+data.Length];r[0]=item.Request.Op switch{"exec"=>2,"run"=>8,"get"=>3,"put"=>4,"shutdown"=>7,"guest-http"=>18,_=>GuestTcpStream.Is(item.Request.Op)?GuestTcpStream.Opcode(item.Request.Op):GuestTerminal.Is(item.Request.Op)?GuestTerminal.Opcode(item.Request.Op):FileTransfer.Opcode(item.Request.Op)};BinaryPrimitives.WriteUInt32LittleEndian(r.AsSpan(1),item.Id);r[5]=(byte)item.Request.Timeout;BinaryPrimitives.WriteUInt16LittleEndian(r.AsSpan(6),(ushort)path.Length);BinaryPrimitives.WriteUInt32LittleEndian(r.AsSpan(8),(uint)data.Length);path.CopyTo(r,12);data.CopyTo(r,12+path.Length);return r;}return [0];}
         if(b.Length==5&&b[0]==6)return [(byte)(active.ContainsKey(BinaryPrimitives.ReadUInt32LittleEndian(b.AsSpan(1)))?0:1)];
-        if(b.Length>=9&&b.Length<=131081&&b[0]==5&&active.TryGetValue(BinaryPrimitives.ReadUInt32LittleEndian(b.AsSpan(1)),out var op)&&(op.Request.Op=="pty-io"||b.Length<=65545)){
+        if(b.Length>=9&&b.Length<=262144&&b[0]==5&&active.TryGetValue(BinaryPrimitives.ReadUInt32LittleEndian(b.AsSpan(1)),out var op)&&(op.Request.Op=="pty-io"||b.Length<=65545)){
             int exit=BinaryPrimitives.ReadInt32LittleEndian(b.AsSpan(5));var now=Environment.TickCount64;
             if(op.Owner!=null){byte kind=GuestTcpStream.Is(op.Request.Op)?(byte)2:GuestTerminal.Is(op.Request.Op)?(byte)1:(byte)0;long leaseMs=kind==2?120000L:60000L;if(op.Request.Op is "file-read" or "file-write" or "pty-open" or "stream-open" && exit==0){foreach(var t in transfers)if(t.Value.Until<now)transfers.TryRemove(t.Key,out _);
                     if(b.Length!=33||transfers.Count>=16||!transfers.TryAdd(Convert.ToHexString(b.AsSpan(9,16)).ToLowerInvariant(),(op.Owner,kind,now+leaseMs)))exit=16;}

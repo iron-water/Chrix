@@ -110,14 +110,17 @@ internal static class SlotManager
     internal static object Stage(string envName, string? initrdFile, string? cmdlineExtra, uint? ram, string label, int attempts = 1, string? kernelFile = null, uint? cpus = null)
     {
         if (attempts is < 1 or > 5) throw new ArgumentException("trial attempts must be 1..5");
-        if (ram.HasValue && ram.Value is < 48 or > 1536) throw new ArgumentException("slot RAM must be 48..1536 MiB");
         if (cpus.HasValue && cpus.Value is < 1 or > 8) throw new ArgumentException("slot CPUs must be 1..8");
         if (cmdlineExtra != null && (cmdlineExtra.Length > 200 || cmdlineExtra.Any(c => c < ' ' || c > '~' || c == '"' || c == '\\')))
             throw new ArgumentException("invalid slot cmdlineExtra");
         if (string.IsNullOrWhiteSpace(label) || label.Length > 64)
             throw new ArgumentException("invalid slot label");
         using var lease = Workspace.AcquireLease(envName);
-        _ = Workspace.Get(envName);
+        var inst = Workspace.Get(envName);
+        // RAM ceiling follows the environment architecture: amd64 up to 8 GiB, arm64 stays at 1536 MiB.
+        int maxRamMiB = Admission.MaxGuestRamMiBFor(inst.Architecture);
+        if (ram.HasValue && (ram.Value < Admission.MinGuestRamMiB || ram.Value > maxRamMiB))
+            throw new ArgumentException($"slot RAM must be {Admission.MinGuestRamMiB}..{maxRamMiB} MiB");
         string dir = Path.Combine(Workspace.Home, Workspace.Name(envName));
         var cur = LoadOrDefault(dir);
         string target = OtherSlot(cur.ActiveSlot);

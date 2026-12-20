@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+using System.Text;
+using System.Text.Json;
+
+namespace Chrix.Product;
+
+internal static class LiveCli
+{
+    internal static JsonElement Request(Instance x,string op,string arg,int timeout=5){
+        var r=Workspace.Call(x.Name,new Operation(op,arg,Timeout:timeout),default,x.Id);
+        byte[] body=Convert.FromBase64String(r.Base64);
+        if(r.Exit!=0)throw new IOException(body.Length==0?"live operation unavailable, start the source with chrix live start":Encoding.UTF8.GetString(body));
+        return JsonSerializer.Deserialize<JsonElement>(body);
+    }
+    static object Status(string name){
+        var x=Workspace.Get(name);
+        if(!Workspace.IsIdle(name))return Request(x,"live-status","status");
+        return new{environment=x.Name,instanceId=x.Id,running=false,processState=false,root=HotMachineStore.GuestRoot,backend="stopped"};
+    }
+    // A service may outlive a CLI whose output is a pipe. Even redirecting all three stdio
+    // streams in Process.Start can leak other inheritable handles into the grandchild.
+    // Use a fresh process with bInheritHandles=FALSE and no console or stdio handles.
+    [StructLayout(LayoutKind.Sequential)]
+    struct StartupInfo {
+        internal uint Size;
+        internal nint Reserved,Desktop,Title;
+        internal uint X,Y,Width,Height,Columns,Rows,Fill,Flags;
+        internal ushort Show,ReservedBytes;
+        internal nint ReservedData,Input,Output,Error;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct ProcessInfo {internal nint Process,Thread;internal uint Pid,Tid;}
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+    static extern bool CreateProcessW(string executable,StringBuilder command,nint sa,nint ta,bool inherit,uint flags,nint environment,string? cwd,ref StartupInfo si,out ProcessInfo pi);
+    [DllImport("kernel32.dll",ExactSpelling=true)]static extern bool CloseHandle(nint handle);
+    static Process Launch(string exe,Instance x,LiveOrigin? origin){
+        static string Id(string id)=>Guid.ParseExact(id,"N").ToString("N");
+        var args=new StringBuilder().Append('"').Append(exe).Append('"');
+        if(Path.GetFileNameWithoutExtension(exe).Equals("dotnet",StringComparison.OrdinalIgnoreCase))
+            args.Append(" \"").Append(Path.Combine(AppContext.BaseDirectory,"chrix.dll")).Append('"');
+        args.Append(" live --serve ").Append(Workspace.Name(x.Name)).Append(' ').Append(Id(x.Id));
+        if(origin!=null)args.Append(' ').Append(Workspace.Name(origin.Parent)).Append(' ').Append(Id(origin.ParentId)).Append(' ').Append(Workspace.Name(origin.Label));
+        StartupInfo si=new(){Size=(uint)Marshal.SizeOf<StartupInfo>()};
+        if(!CreateProcessW(exe,args,0,0,false,0x08000000,0,null,ref si,out var info))
+            throw new IOException("cannot launch live broker",new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()));
+        using var handle=new SafeProcessHandle(info.Process,true);
+        CloseHandle(info.Thread);
+        var child=Process.GetProcessById((int)info.Pid);
+        _=child.SafeHandle;
+        return child;
+    }
+    internal static JsonElement StartDetached(Instance x,LiveOrigin? origin){
+        if(!Workspace.IsIdle(x.Name))throw new IOException("destination is busy");
+        string exe=Environment.ProcessPath??throw new IOException("missing CLI executable");
+        using var p=Launch(exe,x,origin);
+        long deadline=Environment.TickCount64+120000;
+        try{
+            while(!p.HasExited&&Environment.TickCount64<deadline){
+                try{
+                    var s=Request(x,"live-status","status");
+                    if(s.GetProperty("instanceId").GetString()==x.Id&&s.GetProperty("running").GetBoolean()&&s.GetProperty("restored").GetBoolean()==(origin!=null)){
+                        // A restored child is usable only after the guest agent has
+                        // reconnected on the new transport and handled a command.
+                        var response=Workspace.Call(x.Name,GuestProgram.Pack("/bin/sh",["-c","exit 0"],"/",[],3),default,x.Id);
+                        if(response.Exit==0&&!p.HasExited)return s;
+                    }
+                }catch(Exception e)when(e is IOException or TimeoutException or OperationCanceledException){}
+                Thread.Sleep(100);
+            }
+            throw new IOException(p.HasExited?$"live broker exited ({p.ExitCode}) before guest readiness":"guest did not become ready");
+        }catch{
+            if(!p.HasExited){p.Kill(entireProcessTree:true);p.WaitForExit(5000);}
+            throw;
+        }
+    }
+    static int Serve(string[] a){
+        var x=Workspace.Get(a[1],a[2]);
+        LiveOrigin? origin=a.Length==6?new(Workspace.Name(a[3]),a[4],Workspace.Name(a[5])):null;
+        if(origin!=null){
+            var record=Workspace.Read<BranchRecord>(Path.Combine(Workspace.ExistingDir(x.Name),"branch.json"));
+            if(record.Name!=x.Name||record.BaseKind!="live"||record.Parent!=origin.Parent||record.ParentId!=origin.ParentId||record.BaseLabel!=origin.Label)
+                throw new InvalidDataException("live branch binding mismatch");
+        }
+        string log=Path.Combine(Workspace.ExistingDir(x.Name),$"live-{Guid.NewGuid():N}.log");
+        using var output=new StreamWriter(new FileStream(log,FileMode.CreateNew,FileAccess.Write,FileShare.Read)){AutoFlush=true};
+        using var guest=new FileStream(Path.ChangeExtension(log,"guest.log"),FileMode.CreateNew,FileAccess.Write,FileShare.Read,1);
+        var original=Console.Error;
+        try{
+            Console.SetError(output);
+            return Workspace.Start(x.Name,"jit",0,86400,live:true,resume:origin,liveId:x.Id,liveOutput:guest);
+        }catch(Exception e){output.WriteLine(e.Message);throw;}
+        finally{Console.SetError(original);}
+    }
+    internal static int Run(string[] a){
+        if(a.Length<2)throw new ArgumentException("live action and environment required");
+        if(a[0] is "exec" or "cancel")return LiveCommand.Run(a);
+        if(a[0]=="--serve"&&a.Length is 3 or 6)return Serve(a);
+        string name=Workspace.Name(a[1]);
+        if(a[0]=="start"&&a.Length==2)return Workspace.Start(name,"jit",0,86400,live:true);
+        object result=a[0] switch{
+            "start" when a.Length==3&&a[2]=="--detach"=>StartDetached(Workspace.Get(name),null),
+            "status" when a.Length==2=>Status(name),
+            "checkpoint" when a.Length==3=>Branching.HotCheckpoint(name,a[2]),
+            "checkpoints" when a.Length==2=>Branching.HotSnapshots(name),
+            "fork" when a.Length is 3 or 4=>Branching.HotFork(name,a[2],a.Length==4?a[3]:null),
+            "restore" when a.Length==4=>Branching.HotRestore(name,a[2],a[3]),
+            "drop" when a.Length==2=>Drop(name),
+            _=>throw new ArgumentException("invalid live command")};
+        Console.WriteLine(JsonSerializer.Serialize(result));return 0;
+    }
+    static object Drop(string name){
+        var binding=Workspace.Read<BranchRecord>(Path.Combine(Workspace.ExistingDir(name),"branch.json"));
+        if(binding.BaseKind!="live")throw new InvalidOperationException("live drop requires a live branch");
+        return Branching.Discard(name,true,binding.Parent,binding.ParentId);
+    }
+}

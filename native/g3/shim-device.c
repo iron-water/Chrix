@@ -22,6 +22,25 @@ static HANDLE g_net_wake_ev=NULL;
 static volatile LONG g_net_wake_seq=0;
 static __declspec(thread) HANDLE tls_hr_timer=NULL;
 static __declspec(thread) int tls_hr_timer_init=0;
+/* Runtime hot control (op 18..22 / hot.* control channel): resumable stop at an instruction boundary.
+ * g_halt_state stays the one-way shutdown latch; pause is a separate, resumable gate so a quiesced
+ * worker can capture/restore state and keep running. No managed code is called from these paths. */
+static volatile LONG g_pause_request;
+static volatile LONG *g_live_irq;
+static SRWLOCK g_snapshot_lock=SRWLOCK_INIT;
+enum snapshot_phase { SNAP_NONE, SNAP_REQUEST, SNAP_FROZEN, SNAP_FAILED, SNAP_DRAIN };
+static volatile LONG g_snapshot_phase;
+static volatile LONG g_snapshot_result;
+/* Owned by KW_PARK until its callback returns. No Windows stack or handles are saved. */
+static const uint64_t *g_live_free_map;
+static uint64_t g_live_free_bits;
+static volatile LONG g_pause_generation;
+static HANDLE g_pause_ev=NULL;
+static volatile LONG g_vcpu_parked[CHRIX_MAX_CPUS];
+static struct g2_packet g_hot_box[CHRIX_MAX_CPUS];
+static HANDLE chrix_get_pause_ev(void);
+static HANDLE chrix_pause_ev_peek(void);
+static void chrix_pause_gate(unsigned cid);
 #ifndef CREATE_WAITABLE_TIMER_MANUAL_RESET
 #define CREATE_WAITABLE_TIMER_MANUAL_RESET 0x00000001
 #endif
@@ -136,6 +155,50 @@ static void chrix_resolve_kernel_path(wchar_t *path,size_t cap,wchar_t *slash){
     }
     wcscpy_s(slash+1,cap-(size_t)(slash+1-path),L"chrix-kernel.dll");
 }
+/* A large arena is reserved for the life of this single-boot Worker. Only data
+ * faults inside its reservation may commit RAM. No handler calls managed code.
+ * A per-chunk state prevents re-trying real protection errors indefinitely. */
+#define CHRIX_RAM_CHUNK ((size_t)65536)
+static void *volatile g_reserved_ram;
+static size_t g_reserved_size;
+static volatile LONG g_ram_chunk_state[(8192u * 1024u * 1024ULL) / CHRIX_RAM_CHUNK];
+static LONG CALLBACK chrix_commit_ram(EXCEPTION_POINTERS *fault) {
+    const EXCEPTION_RECORD *e=fault->ExceptionRecord;
+    if(e->ExceptionCode!=EXCEPTION_ACCESS_VIOLATION||e->NumberParameters<2||
+       e->ExceptionInformation[0]>1)return EXCEPTION_CONTINUE_SEARCH;
+    uintptr_t base=(uintptr_t)InterlockedCompareExchangePointer(&g_reserved_ram,NULL,NULL);
+    uintptr_t off=e->ExceptionInformation[1]-base;
+    if(!base||off>=g_reserved_size)return EXCEPTION_CONTINUE_SEARCH;
+    size_t index=off/CHRIX_RAM_CHUNK;
+    volatile LONG *status=&g_ram_chunk_state[index];
+    LONG old=InterlockedCompareExchange(status,1,0);
+    if(old==0){
+        size_t offset=index*CHRIX_RAM_CHUNK, bytes=g_reserved_size-offset;
+        if(bytes>CHRIX_RAM_CHUNK)bytes=CHRIX_RAM_CHUNK;
+        void *p=VirtualAlloc((void *)(base+offset),bytes,MEM_COMMIT,PAGE_READWRITE);
+        InterlockedExchange(status,p?2:-1);
+        return p?EXCEPTION_CONTINUE_EXECUTION:EXCEPTION_CONTINUE_SEARCH;
+    }
+    while(old==1){YieldProcessor();old=InterlockedCompareExchange(status,0,0);}
+    if(old==2){
+        /* Another vCPU may have committed the same chunk between fault and
+         * dispatch. Do not acknowledge an already protected or released page. */
+        MEMORY_BASIC_INFORMATION info;
+        if(VirtualQuery((void *)(base+off),&info,sizeof(info))==sizeof(info)&&
+           info.AllocationBase==(void *)base&&info.State==MEM_COMMIT&&info.Protect==PAGE_READWRITE)
+            return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static void *chrix_reserve_ram(size_t size){
+    if(g_reserved_ram||size>(8192ULL<<20))return NULL;
+    void *p=VirtualAlloc(NULL,size,MEM_RESERVE,PAGE_READWRITE);
+    if(!p)return NULL;
+    if(!AddVectoredExceptionHandler(1,chrix_commit_ram)){VirtualFree(p,0,MEM_RELEASE);return NULL;}
+    g_reserved_size=size;
+    InterlockedExchangePointer(&g_reserved_ram,p);
+    return p;
+}
 static void *chrix_alloc_guest_ram(size_t need_bytes,const char *args){
     g_large_pages_active=0;g_large_page_bytes=0;
     size_t lp_min=GetLargePageMinimum();
@@ -151,6 +214,7 @@ static void *chrix_alloc_guest_ram(size_t need_bytes,const char *args){
         void *lp=VirtualAlloc(NULL,alloc_bytes,MEM_RESERVE|MEM_COMMIT|MEM_LARGE_PAGES,PAGE_READWRITE);
         if(lp){g_large_pages_active=1;g_large_page_bytes=lp_min;return lp;}
     }
+    if(need_bytes>(1536ULL<<20))return chrix_reserve_ram(need_bytes);
     return VirtualAlloc(NULL,need_bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
 }
 
@@ -187,6 +251,8 @@ static void chrix_wake_all_vcpus(void){
         if(i>0&&sec_start_ev[i])SetEvent(sec_start_ev[i]);
         volatile unsigned int *wa=wait_addrs[i];
         if(wa)WakeByAddressAll((PVOID)wa);
+        volatile unsigned int *ia=idle_irq_addrs[i];
+        if(ia)WakeByAddressAll((PVOID)ia);
         HANDLE we=vcpu_wake_ev[i];
         if(we)SetEvent(we);
     }
@@ -195,14 +261,108 @@ __declspec(dllexport) void g3_quiesce_smp(int code){
     LONG target=0x10000L|(LONG)(code&0xffff);
     InterlockedCompareExchange(&g_halt_state,target,0);
     chrix_wake_all_vcpus();
+    HANDLE pev=chrix_pause_ev_peek();
+    if(pev)SetEvent(pev);
 }
 static void host_halt_smp(int code){
     LONG target=0x10000L|(LONG)(code&0xffff);
     InterlockedCompareExchange(&g_halt_state,target,0);
     chrix_wake_all_vcpus();
+    HANDLE pev=chrix_pause_ev_peek();
+    if(pev)SetEvent(pev);
     reason=chrix_halt_code();
     SwitchToFiber(caller);
     TerminateProcess(GetCurrentProcess(),255);
+}
+static HANDLE chrix_get_pause_ev(void){
+    HANDLE ev=chrix_pause_ev_peek();
+    if(ev)return ev;
+    HANDLE created=CreateEventW(NULL,TRUE,FALSE,NULL);
+    if(!created)return NULL;
+    HANDLE prev=(HANDLE)InterlockedCompareExchangePointer((PVOID*)&g_pause_ev,created,NULL);
+    if(prev){CloseHandle(created);return prev;}
+    return created;
+}
+static HANDLE chrix_pause_ev_peek(void){return (HANDLE)InterlockedCompareExchangePointer((PVOID*)&g_pause_ev,NULL,NULL);}
+static __forceinline int chrix_pause_requested(void){return InterlockedCompareExchange(&g_pause_request,0,0)!=0;}
+/* Called on a vCPU thread that reached an instruction boundary (or a blocking wait point).
+ * Publishes this thread's boundary packet for the snapshot and blocks until resume or halt. */
+static void chrix_pause_gate(unsigned cid){
+    if(cid>=smp_cpus||tid!=GetCurrentThreadId()||cid!=vcpu_tls.cpu_id)return;
+    HANDLE ev=chrix_get_pause_ev();
+    for(;;){
+        LONG generation=InterlockedCompareExchange(&g_pause_request,0,0);
+        if(!generation||chrix_is_halted())break;
+        memcpy(&g_hot_box[cid],&box,sizeof(box));
+        // An idle secondary can park before its first kw_run. The saved idle
+        // context is in Linux, so its diagnostic user register bank is empty.
+        if(!box.version){
+            struct g2_packet *p=&g_hot_box[cid];p->version=1;p->size=sizeof(*p);
+            p->base=ops.heap_origin;p->first=ram_lo-p->base;p->end=ram_hi-p->base;p->zero=zero_pa;
+        }
+        InterlockedExchange(&g_vcpu_parked[cid],generation);
+        while(InterlockedCompareExchange(&g_pause_request,0,0)==generation&&!chrix_is_halted()){
+            if(ev)WaitForSingleObject(ev,25);else Sleep(1);
+        }
+        InterlockedExchange(&g_vcpu_parked[cid],0);
+    }
+}
+/* Only Linux can declare the machine at a consistent point. CPU 0 is in
+ * kw_park_snapshot and the remaining CPUs are claimed in kw_park_hold. */
+static int chrix_snapshot_point(int result,const char *blocker,const unsigned long long *map,uint64_t bits){
+    AcquireSRWLockExclusive(&g_snapshot_lock);
+    if(g_snapshot_phase!=SNAP_REQUEST){
+        if(g_snapshot_phase==SNAP_DRAIN)g_snapshot_phase=SNAP_NONE;
+        ReleaseSRWLockExclusive(&g_snapshot_lock);return -16;
+    }
+    if(result||vcpu_tls.cpu_id||chrix_is_halted()){
+        fprintf(stderr,"[live] park failed (%d) blocker=%.32s\n",result,blocker?blocker:"-");
+        InterlockedExchange(&g_snapshot_phase,SNAP_FAILED);
+        ReleaseSRWLockExclusive(&g_snapshot_lock);return -16;
+    }
+    LONG gen=InterlockedIncrement(&g_pause_generation);
+    if(!gen)gen=InterlockedIncrement(&g_pause_generation);
+    HANDLE ev=chrix_get_pause_ev();if(ev)ResetEvent(ev);
+    // This architecture numbers PFNs from heap_origin, including the reserved PE prefix.
+    // If no valid free map is available, take a complete image.
+    uintptr_t addr=(uintptr_t)map;
+    uint64_t max_pfn=(ram_hi-ops.heap_origin)>>12;
+    int valid=map&&bits&&bits<=max_pfn&&!(addr&7u)&&addr>=ram_lo&&addr<ram_hi&&
+              ((bits+63u)>>6)*8u<=ram_hi-addr;
+    g_live_free_map=valid?map:NULL;
+    g_live_free_bits=valid?bits:0;
+    InterlockedExchange(&g_snapshot_result,-5);
+    InterlockedExchange(&g_snapshot_phase,SNAP_FROZEN);
+    InterlockedExchange(&g_pause_request,gen);
+    ReleaseSRWLockExclusive(&g_snapshot_lock);
+    chrix_wake_all_vcpus();chrix_pause_gate(0);
+    return (int)InterlockedCompareExchange(&g_snapshot_result,0,0);
+}
+__declspec(dllexport) int g3_hot_pause(void){
+    if(!g_live_irq||chrix_is_halted()||tid)return 0;
+    AcquireSRWLockExclusive(&g_snapshot_lock);
+    if(g_snapshot_phase!=SNAP_NONE){ReleaseSRWLockExclusive(&g_snapshot_lock);return 0;}
+    g_snapshot_phase=SNAP_REQUEST;
+    InterlockedOr(g_live_irq,1L<<8); /* WASM_IRQ_SNAPSHOT */
+    ReleaseSRWLockExclusive(&g_snapshot_lock);
+    chrix_wake_all_vcpus();return 1;
+}
+__declspec(dllexport) int g3_hot_resume(int success){
+    AcquireSRWLockExclusive(&g_snapshot_lock);
+    InterlockedExchange(&g_snapshot_result,success?0:-5);
+    InterlockedExchange(&g_pause_request,0);
+    g_snapshot_phase=g_snapshot_phase==SNAP_REQUEST?SNAP_DRAIN:SNAP_NONE;
+    HANDLE ev=chrix_get_pause_ev();if(ev)SetEvent(ev);
+    ReleaseSRWLockExclusive(&g_snapshot_lock);
+    chrix_wake_all_vcpus();return 1;
+}
+__declspec(dllexport) uint32_t g3_hot_parked_mask(void){
+    uint32_t mask=0;
+    LONG gen=InterlockedCompareExchange(&g_pause_request,0,0);
+    if(chrix_is_halted()||InterlockedCompareExchange(&g_snapshot_phase,0,0)==SNAP_FAILED)return UINT32_MAX;
+    if(!gen)return 0;
+    for(unsigned i=0;i<smp_cpus;i++)if(InterlockedCompareExchange(&g_vcpu_parked[i],0,0)==gen)mask|=1u<<i;
+    return mask;
 }
 /* Per-vCPU host blocking accounting (chrix.x64-stats=1 only). Each vCPU writes only its own row. */
 #define CHRIX_WS_TOP 24U
@@ -237,6 +397,7 @@ static void chrix_ws_dump(void){
  * without global timeBeginPeriod(1) or extra Worker threads. Returns 0 on wakeup/mismatch, 1 on timeout. */
 static int chrix_wait_irq_word(volatile unsigned int *addr,unsigned int expected,long long timeout_ns,int allow_net_wake){
     if(*addr!=expected)return 0;
+    if(chrix_pause_requested())chrix_pause_gate(vcpu_tls.cpu_id);
     if(timeout_ns==0)return 1;
     unsigned cid=vcpu_tls.cpu_id;
     HANDLE ev=chrix_get_vcpu_ev(cid);
@@ -285,6 +446,7 @@ static int chrix_wait_irq_word(volatile unsigned int *addr,unsigned int expected
     }
     DWORD wr=WaitForMultipleObjects(nh,hs,FALSE,timer_idx>=0?INFINITE:fallback_ms);
     idle_irq_addrs[cid]=NULL;
+    if(chrix_pause_requested())chrix_pause_gate(cid);
     if(timer_idx>=0&&wr!=WAIT_OBJECT_0+(DWORD)timer_idx){
         CancelWaitableTimer(hs[timer_idx]);
     }
@@ -311,6 +473,7 @@ static int host_atomic_wait32(volatile unsigned int *addr,unsigned int expected,
         return 0;
     }
     unsigned cid=vcpu_tls.cpu_id;
+    if(chrix_pause_requested())chrix_pause_gate(cid);
     if(addr==vcpu_tls.irq_word&&cid<CHRIX_MAX_CPUS){
         uint64_t w0=g_ws_on?ws_now():0;
         if(g_ws_on&&*addr!=expected)ws_aw_fast[cid]++;
@@ -341,6 +504,7 @@ static int host_atomic_wait32(volatile unsigned int *addr,unsigned int expected,
     if(g_ws_on&&cid<CHRIX_MAX_CPUS){uint64_t dt=ws_now()-w0;ws_aw_n[cid]++;ws_aw_t[cid]+=dt;ws_note_addr(cid,(uintptr_t)addr,dt);}
     if(cid<CHRIX_MAX_CPUS)wait_addrs[cid]=NULL;
     if(chrix_is_halted())host_halt_smp(chrix_halt_code());
+    if(chrix_pause_requested())chrix_pause_gate(cid);
     return ok?0:1;
 }
 static unsigned int host_atomic_notify(volatile unsigned int *addr,unsigned int count){
@@ -358,6 +522,7 @@ static unsigned int host_atomic_notify(volatile unsigned int *addr,unsigned int 
 }
 static void host_idle_smp(long long ns){
     if(chrix_is_halted()){host_halt_smp(chrix_halt_code());return;}
+    if(chrix_pause_requested())chrix_pause_gate(vcpu_tls.cpu_id);
     if(vcpu_tls.irq_word&&ns!=0){
         long long wait_ns=(ns<0||ns>5000000LL)?5000000LL:ns;
         if(wait_ns<100000LL)wait_ns=100000LL;
@@ -376,10 +541,12 @@ static void host_idle_smp(long long ns){
         LARGE_INTEGER due;due.QuadPart=-(wait_ns/100LL);
         if(SetWaitableTimer(tm,&due,0,NULL,NULL,FALSE)){
             WaitForSingleObject(tm,INFINITE);
+            if(chrix_pause_requested())chrix_pause_gate(vcpu_tls.cpu_id);
             return;
         }
     }
     Sleep(ns<0?5:(DWORD)(ns>=5000000?5:(ns+999999)/1000000));
+    if(chrix_pause_requested())chrix_pause_gate(vcpu_tls.cpu_id);
 }
 static void host_write_smp(const void *p,unsigned n){
     AcquireSRWLockExclusive(&console_lock);
@@ -443,14 +610,15 @@ __declspec(dllexport) int g3_secondary_boot(uint32_t cpu_id){
     completed=1;return ConvertFiberToThread()?reason:255;
 }
 /* Checked hardware-atomic guest RAM helpers (zero unsafe in C#, SMP-coherent with Linux futexes). */
-static int ram_ptr_checked(uint32_t paddr,uint32_t width,uintptr_t *out_va){
+static int ram_ptr_checked(uint64_t paddr,uint32_t width,uintptr_t *out_va){
     if(!ops.heap_origin||(width!=1U&&width!=2U&&width!=4U&&width!=8U))return 0;
+    if(paddr>UINTPTR_MAX-(uintptr_t)ops.heap_origin)return 0;
     uintptr_t va=(uintptr_t)ops.heap_origin+(uintptr_t)paddr;
     if(va<ram_lo||va>ram_hi||width>ram_hi-va)return 0;
     if((va&(width-1U))!=0)return 2;
     *out_va=va;return 1;
 }
-__declspec(dllexport) int g3_ram_cmpxchg(uint32_t paddr,uint32_t width,uint64_t expected,uint64_t desired,uint64_t *old_out){
+__declspec(dllexport) int g3_ram_cmpxchg(uint64_t paddr,uint32_t width,uint64_t expected,uint64_t desired,uint64_t *old_out){
     uintptr_t va=0;int ok=ram_ptr_checked(paddr,width,&va);if(ok!=1)return ok;
     uint64_t old=0;
     if(width==8U)old=(uint64_t)_InterlockedCompareExchange64((volatile long long*)va,(long long)desired,(long long)expected);
@@ -459,14 +627,14 @@ __declspec(dllexport) int g3_ram_cmpxchg(uint32_t paddr,uint32_t width,uint64_t 
     else old=(uint8_t)_InterlockedCompareExchange8((volatile char*)va,(char)(uint8_t)desired,(char)(uint8_t)expected);
     *old_out=old;return 1;
 }
-__declspec(dllexport) int g3_ram_xadd(uint32_t paddr,uint32_t width,uint64_t add,uint64_t *old_out){
+__declspec(dllexport) int g3_ram_xadd(uint64_t paddr,uint32_t width,uint64_t add,uint64_t *old_out){
     uintptr_t va=0;int ok=ram_ptr_checked(paddr,width,&va);if(ok!=1)return ok;
     if(width==8U){*old_out=(uint64_t)_InterlockedExchangeAdd64((volatile long long*)va,(long long)add);return 1;}
     if(width==4U){*old_out=(uint32_t)_InterlockedExchangeAdd((volatile long*)va,(long)(uint32_t)add);return 1;}
     if(width==2U){for(;;){short cur=*(volatile short*)va;short nxt=(short)((uint16_t)cur+(uint16_t)add);if(_InterlockedCompareExchange16((volatile short*)va,nxt,cur)==cur){*old_out=(uint16_t)cur;return 1;}}}
     for(;;){char cur=*(volatile char*)va;char nxt=(char)((uint8_t)cur+(uint8_t)add);if(_InterlockedCompareExchange8((volatile char*)va,nxt,cur)==cur){*old_out=(uint8_t)cur;return 1;}}
 }
-__declspec(dllexport) int g3_ram_xchg(uint32_t paddr,uint32_t width,uint64_t val,uint64_t *old_out){
+__declspec(dllexport) int g3_ram_xchg(uint64_t paddr,uint32_t width,uint64_t val,uint64_t *old_out){
     uintptr_t va=0;int ok=ram_ptr_checked(paddr,width,&va);if(ok!=1)return ok;
     if(width==8U)*old_out=(uint64_t)_InterlockedExchange64((volatile long long*)va,(long long)val);
     else if(width==4U)*old_out=(uint32_t)_InterlockedExchange((volatile long*)va,(long)(uint32_t)val);
@@ -482,7 +650,7 @@ static uint64_t rmw_calc(uint32_t op,uint64_t cur,uint64_t arg){
         case 12U:return cur|arg; case 13U:return cur&~arg; case 14U:return cur^arg; default:return cur;
     }
 }
-__declspec(dllexport) int g3_ram_rmw(uint32_t paddr,uint32_t width,uint32_t op,uint64_t arg,uint64_t *old_out,uint64_t *new_out){
+__declspec(dllexport) int g3_ram_rmw(uint64_t paddr,uint32_t width,uint32_t op,uint64_t arg,uint64_t *old_out,uint64_t *new_out){
     uintptr_t va=0;int ok=ram_ptr_checked(paddr,width,&va);if(ok!=1)return ok;
     if(width==8U){for(;;){long long cur=*(volatile long long*)va;uint64_t nv=rmw_calc(op,(uint64_t)cur,arg);if(_InterlockedCompareExchange64((volatile long long*)va,(long long)nv,cur)==cur){*old_out=(uint64_t)cur;*new_out=nv;return 1;}}}
     if(width==4U){for(;;){long cur=*(volatile long*)va;uint32_t nv=(uint32_t)rmw_calc(op,(uint32_t)cur,(uint32_t)arg);if(_InterlockedCompareExchange((volatile long*)va,(long)nv,cur)==cur){*old_out=(uint32_t)cur;*new_out=nv;return 1;}}}
@@ -511,6 +679,7 @@ __declspec(dllexport) int g3_io_resume(uint32_t tag,uint32_t result,uint32_t irq
     return ConvertFiberToThread()?reason:255;
 }
 
+#include "live-machine.h"
 #include <bcrypt.h>
 __declspec(dllexport) int g2_boot(const unsigned char *, unsigned, const char *, unsigned, HANDLE, HANDLE);
 static int g2_warmup_kernel_only(uint32_t id);
@@ -556,7 +725,11 @@ __declspec(dllexport) int g3_stdin_live(void) {
 
 typedef uint32_t (*pfn_u32_t)(void);
 typedef int (*pfn_run_t)(void *);
+typedef int (*pfn_run_native_t)(void *,const volatile uint32_t *);
 typedef void (*pfn_mark_t)(uint32_t, uint32_t);
+typedef void (*pfn_mark64_t)(uint32_t, uint64_t);
+typedef void (*pfn_inv64_t)(uint64_t);
+typedef int (*pfn_alloc_registry_t)(void *);
 typedef void (*pfn_inv_t)(uint32_t);
 typedef int (*pfn_enable_dj_t)(void *, void *, void *, uint32_t);
 typedef int (*pfn_enable_dj_ex_t)(void *, void *, void *, uint32_t, void *);
@@ -652,12 +825,16 @@ static void chrix_jc_dump(void) {
 typedef struct {
     HMODULE mod;
     pfn_run_t run;
+    pfn_run_native_t run_native;
     pfn_mark_t mark;
     pfn_inv_t inv;
+    pfn_mark64_t mark64;
+    pfn_inv64_t inv64;
     pfn_dj_stats_t dj_stats;
     pfn_jc_stats_t jc_stats;
     pfn_prof_t prof;
     pfn_bind_tlb_t bind_tlb;
+    pfn_bind_tlb_t bind_hints;
     pfn_bind_tlb_t bind_mm_gen;
     pfn_range_code_t range_has_code;
     uint32_t pages;
@@ -680,12 +857,25 @@ static g3_aot_ctx *load_aot_ctx(const wchar_t *path, uint32_t noDynJit) {
     pfn_run_t run = (pfn_run_t)(void *)GetProcAddress(mod, "chrix_aot_run");
     pfn_mark_t mark = (pfn_mark_t)(void *)GetProcAddress(mod, "chrix_aot_mark_code_frame");
     pfn_inv_t inv = (pfn_inv_t)(void *)GetProcAddress(mod, "chrix_aot_invalidate_frame");
-    if (!abi || !pg || !ent || !run || !mark || !inv || abi() != 1u) { FreeLibrary(mod); return NULL; }
+    if (!abi || !pg || !ent || !run || !mark || !inv) { FreeLibrary(mod); return NULL; }
+    uint32_t version = abi();
+    if (version == 2u) {
+        pfn_alloc_registry_t allocator = (pfn_alloc_registry_t)(void *)GetProcAddress(mod, "chrix_aot_registry_allocator_v2");
+        if (!allocator || !allocator((void *)VirtualAlloc)) { FreeLibrary(mod); return NULL; }
+    } else if (version != 1u) { FreeLibrary(mod); return NULL; }
     g3_aot_ctx *ctx = (g3_aot_ctx *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(g3_aot_ctx));
     if (!ctx) { FreeLibrary(mod); return NULL; }
-    ctx->mod = mod; ctx->run = run; ctx->mark = mark; ctx->inv = inv;
+    ctx->mod = mod; ctx->run = run;
+    if (version == 2u) ctx->run_native = (pfn_run_native_t)(void *)GetProcAddress(mod, "chrix_aot_run_native_v2");
+    if (version == 2u) {
+        ctx->mark64 = (pfn_mark64_t)(void *)mark;
+        ctx->inv64 = (pfn_inv64_t)(void *)inv;
+    } else { ctx->mark = mark; ctx->inv = inv; }
     ctx->pages = pg(); ctx->entries = ent();
     ctx->prof = (pfn_prof_t)(void *)GetProcAddress(mod, "chrix_aot_prof");
+    wchar_t hints_opt[4];
+    if (GetEnvironmentVariableW(L"CHRIX_NO_JIT_HINTS", hints_opt, 4) != 1 || hints_opt[0] != L'1')
+        ctx->bind_hints = (pfn_bind_tlb_t)(void *)GetProcAddress(mod, "chrix_aot_bind_exec_hints_v1");
     ctx->bind_tlb = (pfn_bind_tlb_t)(void *)GetProcAddress(mod, "chrix_aot_bind_tlb_log");
     ctx->bind_mm_gen = (pfn_bind_tlb_t)(void *)GetProcAddress(mod, "chrix_aot_bind_mm_gen");
     ctx->jc_stats = (pfn_jc_stats_t)(void *)GetProcAddress(mod, "chrix_aot_jitcache_stats");
@@ -772,7 +962,7 @@ __declspec(dllexport) void *g3_aot_open(const wchar_t *path, uint32_t noDynJit, 
     }
     if (!ctx) return NULL;
     if (outMeta4) {
-        outMeta4[0] = ctx->pages; outMeta4[1] = ctx->entries; outMeta4[2] = ctx->has_dynjit; outMeta4[3] = ctx->prof ? 1u : 0u;
+        outMeta4[0] = ctx->pages; outMeta4[1] = ctx->entries; outMeta4[2] = ctx->has_dynjit; outMeta4[3] = (ctx->prof ? 1u : 0u) | (ctx->mark64 ? 2u : 0u);
     }
     return ctx;
 }
@@ -799,9 +989,7 @@ typedef struct {
     uint64_t pgd;
     uint64_t serial;
     uint64_t ram_origin;
-    uint32_t ram_first;
-    uint32_t ram_end;
-    uint32_t ram_zero;
+    uint32_t legacy_first, legacy_end, legacy_zero;
     uint32_t smc_count;
     uint32_t new_code_frame;
     uint32_t v3_active;
@@ -811,8 +999,10 @@ typedef struct {
     uint64_t aot_entries;
     uint64_t aot_fallbacks;
     uint64_t tlb_walks;
+    uint64_t ram_first, ram_end, ram_zero;
 } g3_aot_state;
-_Static_assert(sizeof(g3_aot_state) == 808 &&
+_Static_assert(sizeof(g3_aot_state) == 832 && offsetof(g3_aot_state, ram_first) == 808 &&
+               offsetof(g3_aot_state, ram_end) == 816 && offsetof(g3_aot_state, ram_zero) == 824 &&
     offsetof(g3_aot_state, rip) == 128 &&
     offsetof(g3_aot_state, xmm) == 168 &&
     offsetof(g3_aot_state, ymmh) == 424 &&
@@ -919,9 +1109,11 @@ _Static_assert(offsetof(struct chrix_vcpu_tls, global_tlb_epoch) == offsetof(str
 
 __declspec(dllexport) int g3_aot_run(void *ctx, void *state) {
     g3_aot_ctx *c = (g3_aot_ctx *)ctx;
+    if (chrix_pause_requested()) return 1;
     if (g_tlb_bound_ctx != ctx) {
         uint32_t vid = *(const uint32_t *)((const uint8_t *)state + 772);
         if (c->bind_tlb) c->bind_tlb(vid, (const volatile uint64_t *)&box.tlb_magic);
+    if (c->bind_hints) c->bind_hints(vid, (const volatile uint64_t *)&box.hint_magic);
         if (c->bind_mm_gen) c->bind_mm_gen(vid, (const volatile uint64_t *)&vcpu_tls.mm_tlb_gen);
         g_tlb_bound_ctx = ctx;
     }
@@ -958,8 +1150,11 @@ static int g3_run_to_boundary(g3_aot_ctx *c, g3_aot_state *st, uint32_t flags,
                               uint64_t deadline, uint64_t *interrupted) {
     const uint64_t entry_budget = st->budget, minimum = c->pages ? 512ULL : 128ULL;
     uint64_t previous = entry_budget;
+    const volatile uint32_t *irq = ((flags & 16u) && c->run_native && c->bind_hints && !c->pages && kcpu)
+        ? (const volatile uint32_t *)kcpu->irq : NULL;
+    if (chrix_pause_requested()) { *interrupted = 1; return 1; }
     for (;;) {
-        int rc = c->run(st);
+        int rc = irq ? c->run_native(st, irq) : c->run(st);
         if (st->budget > previous || st->steps_done != previous - st->budget) {
             st->steps_done = UINT64_MAX; /* managed overrun check rejects the result */
             return 1;
@@ -967,6 +1162,7 @@ static int g3_run_to_boundary(g3_aot_ctx *c, g3_aot_state *st, uint32_t flags,
         st->steps_done = entry_budget - st->budget;
         if (!(flags & 16u) || (rc != 4 && rc != 1) || st->budget == previous) return rc;
         if (kcpu && kcpu->irq && *kcpu->irq) { *interrupted = 1; return 1; }
+        if (chrix_pause_requested()) { *interrupted = 1; return 1; }
         if (rc == 1 || st->budget <= st->poll_at) {
             if (!(flags & 32u) || st->budget <= minimum || st->budget > st->poll_at) return rc;
             if (deadline != UINT64_MAX) {
@@ -987,6 +1183,7 @@ __declspec(dllexport) int g3_aot_run_loop(void *ctx, void *state, uint64_t initC
     g3_aot_state *st = (g3_aot_state *)state;
     if (g_tlb_bound_ctx != ctx) {
         if (c->bind_tlb) c->bind_tlb(st->vcpu_id, (const volatile uint64_t *)&box.tlb_magic);
+        if (c->bind_hints) c->bind_hints(st->vcpu_id, (const volatile uint64_t *)&box.hint_magic);
         if (c->bind_mm_gen) c->bind_mm_gen(st->vcpu_id, (const volatile uint64_t *)&vcpu_tls.mm_tlb_gen);
         g_tlb_bound_ctx = ctx;
     }
@@ -1172,6 +1369,7 @@ __declspec(dllexport) int g3_aot_run_loop(void *ctx, void *state, uint64_t initC
             (vcpu_tls.xcr0_ptr == NULL || *vcpu_tls.xcr0_ptr == saved_xcr0) &&
             (kcpu->irq == NULL || *kcpu->irq == 0u) &&
             !chrix_is_halted() &&
+            !chrix_pause_requested() &&
             g_dma_write_epoch == saved_dma_epoch &&
             kcpu->budget > min_bud &&
             (!same_task || (new_rip == expected_rip && new_rsp == expected_rsp));
@@ -1251,8 +1449,16 @@ __declspec(dllexport) int g3_aot_run_loop(void *ctx, void *state, uint64_t initC
         st->xmm_dirty = 0u;
     }
 }
-__declspec(dllexport) void g3_aot_mark(void *ctx, uint32_t vcpu, uint32_t frame) { ((g3_aot_ctx *)ctx)->mark(vcpu, frame); }
-__declspec(dllexport) void g3_aot_inv(void *ctx, uint32_t frame) { ((g3_aot_ctx *)ctx)->inv(frame); }
+__declspec(dllexport) void g3_aot_mark(void *ctx, uint32_t vcpu, uint64_t frame) {
+    g3_aot_ctx *c = (g3_aot_ctx *)ctx;
+    if (c->mark64) c->mark64(vcpu, frame);
+    else if (frame <= UINT32_MAX) c->mark(vcpu, (uint32_t)frame);
+}
+__declspec(dllexport) void g3_aot_inv(void *ctx, uint64_t frame) {
+    g3_aot_ctx *c = (g3_aot_ctx *)ctx;
+    if (c->inv64) c->inv64(frame);
+    else if (frame <= UINT32_MAX) c->inv((uint32_t)frame);
+}
 __declspec(dllexport) void g3_aot_dynjit_stats(void *ctx, uint32_t vcpu, uint64_t *c, uint64_t *s, uint64_t *b, uint64_t *f) {
     g3_aot_ctx *p = (g3_aot_ctx *)ctx;
     if (p && p->dj_stats) p->dj_stats(vcpu, c, s, b, f); else { *c=*s=*b=*f=0; }
@@ -1284,3 +1490,60 @@ __declspec(dllexport) int g3_boot_section(void *secHandle, uint32_t size, const 
     UnmapViewOfFile(view);
     return rc;
 }
+/* ---- hot control state capture/restore (op 18..22) -------------------------------------------- */
+static uint64_t chrix_hot_le64(const void *p){uint64_t v;memcpy(&v,p,8);return v;}
+static uint32_t chrix_hot_le32(const void *p){uint32_t v;memcpy(&v,p,4);return v;}
+/* Build a g3_aot_state image from a boundary packet. The packet is the ABI-visible register file
+ * at a managed handoff; the derived state matches the 832-byte AotState layout exactly. */
+static void chrix_hot_packet_to_aot(const struct g2_packet *p,g3_aot_state *s){
+    memset(s,0,sizeof(*s));
+    s->r[0]=chrix_hot_le64(p->regs+0);s->r[1]=chrix_hot_le64(p->regs+80);s->r[2]=chrix_hot_le64(p->regs+88);s->r[3]=chrix_hot_le64(p->regs+96);
+    s->r[4]=chrix_hot_le64(p->regs+248);s->r[5]=chrix_hot_le64(p->regs+112);s->r[6]=chrix_hot_le64(p->regs+120);s->r[7]=chrix_hot_le64(p->regs+128);
+    s->r[8]=chrix_hot_le64(p->regs+136);s->r[9]=chrix_hot_le64(p->regs+144);s->r[10]=chrix_hot_le64(p->regs+152);s->r[11]=chrix_hot_le64(p->regs+160);
+    s->r[12]=chrix_hot_le64(p->regs+168);s->r[13]=chrix_hot_le64(p->regs+176);s->r[14]=chrix_hot_le64(p->regs+184);s->r[15]=chrix_hot_le64(p->regs+192);
+    s->rip=chrix_hot_le64(p->regs+256);
+    s->fs=chrix_hot_le64(p->regs+280);
+    s->gs=chrix_hot_le64(p->regs+216);
+    s->rflags=chrix_hot_le32(p->regs+264);
+    s->mxcsr=chrix_hot_le32(p->regs+268);
+    s->trap_abi=chrix_hot_le32(p->regs+276);
+    memcpy(s->xmm,p->regs+288,256);
+    memcpy(s->ymmh,p->ymmh,256);
+    s->budget=p->budget;
+    s->pgd=p->pgd;s->serial=p->serial;s->ram_origin=p->base;
+    s->legacy_first=(uint32_t)p->first;s->legacy_end=(uint32_t)p->end;s->legacy_zero=(uint32_t)p->zero;
+    s->ram_first=p->first;s->ram_end=p->end;s->ram_zero=p->zero;
+}
+__declspec(dllexport) int g3_hot_capture_aotstate(uint32_t vcpu, void *out, uint32_t cap){
+    if(!out||cap<sizeof(g3_aot_state)||vcpu>=CHRIX_MAX_CPUS)return 0;
+    if(!(g3_hot_parked_mask()&(1u<<vcpu)))return 0;
+    const struct g2_packet *p=&g_hot_box[vcpu];
+    if(p->version!=1u||p->size!=sizeof(struct g2_packet))return 0;
+    g3_aot_state s;chrix_hot_packet_to_aot(p,&s);s.vcpu_id=vcpu;
+    memcpy(out,&s,sizeof(s));
+    return 1;
+}
+__declspec(dllexport) int g3_hot_copy_packet(uint32_t vcpu, void *out, uint32_t cap){
+    if(!out||cap<sizeof(struct g2_packet)||vcpu>=CHRIX_MAX_CPUS)return 0;
+    if(!(g3_hot_parked_mask()&(1u<<vcpu)))return 0;
+    const struct g2_packet *p=&g_hot_box[vcpu];
+    if(p->version!=1u||p->size!=sizeof(struct g2_packet))return 0;
+    memcpy(out,p,sizeof(struct g2_packet));
+    return 1;
+}
+/* RAM section metadata: [0] host base of PA 0, [1] ram_lo, [2] ram_hi, [3] zero page PA,
+ * [4] ram bytes, [5] large pages active, [6] large page bytes, [7] reserved arena, [8] reserved size,
+ * [9] machine, [10] cpus, [11] AotState bytes, [12] packet bytes, [13] DMA write epoch,
+ * [14] aperture first (ram_lo-base), [15] aperture end (ram_hi-base). */
+__declspec(dllexport) int g3_hot_ram_meta(uint64_t *out, uint32_t count){
+    if(!out||count<16u)return 0;
+    out[0]=ops.heap_origin;out[1]=(uint64_t)ram_lo;out[2]=(uint64_t)ram_hi;out[3]=(uint64_t)zero_pa;
+    out[4]=(uint64_t)(ram_hi-ram_lo);out[5]=(uint64_t)g_large_pages_active;out[6]=(uint64_t)g_large_page_bytes;
+    out[7]=g_reserved_ram?1ULL:0ULL;out[8]=(uint64_t)g_reserved_size;
+    out[9]=(uint64_t)machine;out[10]=(uint64_t)smp_cpus;
+    out[11]=(uint64_t)sizeof(g3_aot_state);out[12]=(uint64_t)sizeof(struct g2_packet);
+    out[13]=(uint64_t)InterlockedCompareExchange64(&g_dma_write_epoch,0,0);
+    out[14]=(uint64_t)(ram_lo-ops.heap_origin);out[15]=(uint64_t)(ram_hi-ops.heap_origin);
+    return 1;
+}
+__declspec(dllexport) int64_t g3_hot_dma_epoch(void){return (int64_t)InterlockedCompareExchange64(&g_dma_write_epoch,0,0);}

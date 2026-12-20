@@ -3,13 +3,20 @@
  */
 struct kw_event_wire {uint32_t kind,access;uint64_t address,word;};
 struct kw_public {uint64_t base,pgd;const volatile uint32_t *irq;uint64_t budget,icount;struct kw_event_wire ev;};
+struct g2_hint {uint64_t mm_id,lo,hi;uint32_t old_access,new_access;};
 struct g2_packet {uint32_t version,size;uint64_t pgd,serial,budget,count,features,pend,base,first,end,zero,deadline_qpc;struct kw_event_wire ev;uint8_t regs[800];uint64_t xcr0;uint64_t ymmh[32];
     /* Copy of the adapter's flushed-range log (adapter.c chrix_cpu_state.tlb_*); tlb_n>8 = full flush. */
-    uint64_t tlb_magic,tlb_base,tlb_n,tlb_lo[8],tlb_hi[8];};
-_Static_assert(sizeof(struct g2_packet)==1336&&offsetof(struct g2_packet,tlb_magic)==1184,"G2 packet ABI");
-/* struct kw_cpu (kw_emu.h ABI 4) is 72 bytes; the adapter's private tail follows, TLB log at +24. */
+    uint64_t tlb_magic,tlb_base,tlb_n,tlb_lo[8],tlb_hi[8];
+    /* Copy of the adapter's exec-permission hint log (adapter.c chrix_cpu_state.hint_*):
+     * magic, accepted seq, n (0xFF = log untrustworthy), dropped, then {mm_id,lo,hi,old,new}. */
+    uint64_t hint_magic,hint_seq,hint_n,hint_dropped;struct g2_hint hints[8];};
+_Static_assert(sizeof(struct g2_packet)==1624&&offsetof(struct g2_packet,tlb_magic)==1184&&offsetof(struct g2_packet,hint_magic)==1336&&offsetof(struct g2_packet,hints)==1368,"G2 packet ABI");
+_Static_assert(sizeof(struct g2_hint)==32&&offsetof(struct g2_hint,old_access)==24,"G2 hint record ABI");
+/* struct kw_cpu (kw_emu.h ABI 4) is 72 bytes; the adapter's private tail follows, TLB log at +24,
+ * hint log at +176 (magic/seq/n/dropped) and +208 (8 x 32-byte records). */
 #define G2_KW_CPU_SIZE 72
 #define G2_TLB_LOG_MAGIC 0x31424C5458524843ULL
+#define G2_HINT_LOG_MAGIC 0x32544E4858524843ULL
 /* Thread-local, NOT Fiber-local: the ordinary managed caller stack and all Linux
  * Fibers belonging to this vCPU intentionally rendezvous through the same packet.
  * A different Windows thread must never see its parked stack or register packet. */
@@ -23,6 +30,17 @@ static __declspec(thread) uint64_t fast_serial,fast_isa;
 static __declspec(thread) struct chrix_vcpu_tls vcpu_tls;
 static uintptr_t zero_pa;static __declspec(thread) int completed;static const volatile int64_t *next_timer_ns;
 __declspec(dllexport) unsigned g2_version(void){return 1;}
+/* Mirror the adapter's per-vCPU exec-permission hint log into the packet tail. Only copies when the
+ * accepted seq, visible count or dropped counter changed; a bad magic or n>8 is published as
+ * magic=0, n=0xFF so the reader stays conservative. */
+static void g2_copy_hints(const struct kw_public *cpu){
+    const uint8_t *base=(const uint8_t *)cpu+G2_KW_CPU_SIZE;const uint64_t *h=(const uint64_t *)(base+176);
+    if(h[0]!=G2_HINT_LOG_MAGIC){box.hint_magic=0;box.hint_seq=0;box.hint_n=0xFF;box.hint_dropped=0;return;}
+    if(box.hint_magic==G2_HINT_LOG_MAGIC&&box.hint_seq==h[1]&&box.hint_n==h[2]&&box.hint_dropped==h[3])return;
+    box.hint_magic=h[0];box.hint_seq=h[1];box.hint_n=h[2];box.hint_dropped=h[3];
+    if(box.hint_n<=8)memcpy(box.hints,base+208,sizeof(box.hints));
+    else{box.hint_magic=0;box.hint_n=0xFF;}
+}
 static void g2_materialize_box(struct kw_public *cpu,uint8_t *regs,uint64_t serial,uint64_t isa){
     box.version=1;box.size=sizeof(box);box.pgd=cpu->pgd;box.serial=serial;box.budget=cpu->budget;box.count=cpu->icount;
     box.features=isa;box.pend=cpu->irq?*cpu->irq:0;box.base=cpu->base;box.first=ram_lo-cpu->base;box.end=ram_hi-cpu->base;box.zero=zero_pa;
@@ -35,10 +53,11 @@ static void g2_materialize_box(struct kw_public *cpu,uint8_t *regs,uint64_t seri
      box.tlb_magic=log[0];box.tlb_base=log[1];box.tlb_n=log[2];
      if(box.tlb_magic==G2_TLB_LOG_MAGIC&&box.tlb_n<=8){memcpy(box.tlb_lo,log+3,sizeof(box.tlb_lo));memcpy(box.tlb_hi,log+11,sizeof(box.tlb_hi));}
      else{box.tlb_magic=0;box.tlb_n=0xFF;}}
+    g2_copy_hints(cpu);
 }
 static void g2_yield(struct kw_public *cpu,uint8_t *regs,uint64_t serial,uint64_t isa){
     if(tid!=GetCurrentThreadId()||parked||GetCurrentFiber()==caller)fatal("invalid CPU handoff");
-    if(fast_loop_active){fast_serial=serial;fast_isa=isa;}
+    if(fast_loop_active){fast_serial=serial;fast_isa=isa;g2_copy_hints(cpu);}
     else{g2_materialize_box(cpu,regs,serial,isa);}
     kcpu=cpu;k_irq_word=cpu->irq;kregs=regs;parked=GetCurrentFiber();
     SwitchToFiber(caller);

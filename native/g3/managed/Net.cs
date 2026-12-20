@@ -62,6 +62,16 @@ internal sealed class EthernetDevice(Func<byte[],byte[]> submit,Func<byte[]> rec
     }
     protected override uint Config(uint off,int width){uint n=0;for(int i=0;i<width&&off+i<Mac.Length;i++)n|=(uint)Mac[off+i]<<(8*i);return n;}
     internal override void ResetDevice(){frame=null;rxBatchBlob=null;rxBatchPos=0;nextCheck=nextTx=0;Volatile.Write(ref lastWakeSeq,getWakeSeq!=null?getWakeSeq():0u);}
+    // Fork rebind: the new worker keeps its own network backend, SHM ring and wake event (the
+    // submit/receive/wake delegates stay as constructed). Drop frames fetched from the parent's
+    // backend that never reached the guest and restart backoff plus the wake-sequence baseline.
+    internal void RebindAfterFork(){
+        lock(Gate){
+            frame=null;rxBatchBlob=null;rxBatchPos=0;nextCheck=nextTx=0;
+            Volatile.Write(ref lastWakeSeq,getWakeSeq!=null?getWakeSeq():0u);
+            txChains.Clear();
+        }
+    }
     bool ShouldCheckRx(){
         long now=Stopwatch.GetTimestamp();
         if(now>=nextCheck)return true;

@@ -40,6 +40,15 @@ extern "C" __declspec(dllimport) int chrix_query_worker_metrics_ex(
 
 namespace {
 
+// Guest RAM ceilings (MiB). The native amd64 engine may be configured explicitly up to 8 GiB;
+// arm64 stays at 1536 MiB. Defaults are unchanged - these are upper bounds only.
+constexpr uint32_t CHRIX_RAM_MIN_MIB = 48;
+constexpr uint32_t CHRIX_RAM_MAX_ARM64_MIB = 1536;
+constexpr uint32_t CHRIX_RAM_MAX_AMD64_MIB = 8192;
+static inline uint32_t chrix_ram_max_mib(uint32_t machine) {
+    return machine == 62u ? CHRIX_RAM_MAX_AMD64_MIB : CHRIX_RAM_MAX_ARM64_MIB;
+}
+
 struct HandleCloser {
     HANDLE v = nullptr;
     HandleCloser() = default;
@@ -301,7 +310,9 @@ static bool parse_fast_boot(int argc, wchar_t **argv, FastBootArgs &out) {
     if (!get_full_file(argv[2], out.initrdFull)) return false;
     if (!is_valid_hex64(argv[3])) return false;
     if (!is_valid_cmdline(argv[4])) return false;
-    if (!parse_u32_exact(argv[5], 48, 1536, out.ramMiB)) return false;
+    // Syntactic bound first; the architecture ceiling (amd64 8192 MiB, arm64 1536 MiB) is
+    // enforced below once --arch has been parsed into out.machine.
+    if (!parse_u32_exact(argv[5], CHRIX_RAM_MIN_MIB, CHRIX_RAM_MAX_AMD64_MIB, out.ramMiB)) return false;
     if (wcscmp(argv[6], L"interp") != 0 && wcscmp(argv[6], L"jit") != 0) return false;
 
     out.digestW = argv[3];
@@ -326,6 +337,7 @@ static bool parse_fast_boot(int argc, wchar_t **argv, FastBootArgs &out) {
         }
     }
     if (!offline) return false;
+    if (out.ramMiB > chrix_ram_max_mib(out.machine)) return false;
 
     if (out.machine == 62 && !env_equals(L"CHRIX_NO_WARM_POOL", L"1")) {
         if (WaitNamedPipeW(L"\\\\.\\pipe\\chrix-warm-pool-v1", 1) || GetLastError() == ERROR_PIPE_BUSY || GetLastError() == ERROR_SEM_TIMEOUT) {
@@ -405,17 +417,23 @@ bool chrix_try_fast_boot(int argc, wchar_t **argv, int *outExitCode) {
         return true;
     }
     LARGE_INTEGER li{};
-    if (!GetFileSizeEx(hFile.v, &li) || li.QuadPart <= 0 || li.QuadPart > (static_cast<LONGLONG>(args.ramMiB) << 19)) {
+    // The initrd is capped at half the guest RAM; 8192 MiB of guest RAM would allow a 4 GiB
+    // initrd, which no longer fits a 32-bit size. Keep the cap strictly inside DWORD range so
+    // the section length low half can never truncate to 0 (0 would mean "whole file").
+    const uint64_t initrdCap = (std::min<uint64_t>)(static_cast<uint64_t>(args.ramMiB) << 19, 0xFFFFFFFFull);
+    if (!GetFileSizeEx(hFile.v, &li) || li.QuadPart <= 0 || static_cast<uint64_t>(li.QuadPart) > initrdCap) {
         ownerInW.close();
         WaitForSingleObject(ownerProc.v, 5000);
         *outExitCode = 2;
         fprintf(stderr, "invalid initrd size\n");
         return true;
     }
-    DWORD initSize = static_cast<DWORD>(li.QuadPart);
+    const uint64_t initSize64 = static_cast<uint64_t>(li.QuadPart);
+    const DWORD initSize = static_cast<DWORD>(initSize64);
 
     SECURITY_ATTRIBUTES saInh{sizeof(saInh), nullptr, TRUE};
-    HandleCloser hSec(CreateFileMappingW(hFile.v, &saInh, PAGE_READONLY, 0, initSize, nullptr));
+    // Section length high/low halves are both derived from the 64-bit size, never hardcoded.
+    HandleCloser hSec(CreateFileMappingW(hFile.v, &saInh, PAGE_READONLY, static_cast<DWORD>(initSize64 >> 32), initSize, nullptr));
     hFile.close();
     if (!hSec.v) {
         ownerInW.close();

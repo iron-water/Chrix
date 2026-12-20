@@ -48,7 +48,8 @@ internal sealed record BootPlan(
     EgressPolicyOptions? EgressPolicy = null,
     ComputeBridgeOptions? ComputeBridge = null,
     bool Headless = false,
-    Action<long, long, long, bool>? OnRangeStats = null);
+    Action<long, long, long, bool>? OnRangeStats = null,
+    LiveBoot? Live = null);
 
 internal static class Broker
 {
@@ -122,20 +123,30 @@ internal static class Broker
         if (!HostCapabilities.TryEnablePrivilege("SeLockMemoryPrivilege")) return null;
         ulong lpMin = (ulong)GetLargePageMinimum();
         if (lpMin < 4096) return null;
+        // The section is created on demand and its length is a 64-bit byte count: 8192 MiB is
+        // 0x2_0000_0000, which no 32-bit size can carry. Split the aligned length into its high
+        // and low 32-bit halves and pass both to CreateFileMappingW; handing over only a
+        // truncated low half would ask for a 0-byte (or wrapped) pagefile section.
         ulong rawBytes = (ulong)ramMiB << 20;
+        if (rawBytes == 0 || rawBytes > (1UL << 42)) return null;
         ulong aligned = (rawBytes + lpMin - 1UL) & ~(lpMin - 1UL);
+        if (aligned < rawBytes) return null; // rounding overflow
+        uint sizeHigh = (uint)(aligned >> 32), sizeLow = (uint)aligned;
+        if (sizeHigh == 0 && sizeLow == 0) return null;
         var sa = new SecurityAttributes { Length = Marshal.SizeOf<SecurityAttributes>(), SecurityDescriptor = 0, InheritHandle = 1 };
         const uint pageReadWrite = 0x04;
         const uint secCommit = 0x08000000;
         const uint secLargePages = 0x80000000;
-        var h = CreateFileMappingW(-1, ref sa, pageReadWrite | secCommit | secLargePages, (uint)(aligned >> 32), (uint)aligned, null);
+        var h = CreateFileMappingW(-1, ref sa, pageReadWrite | secCommit | secLargePages, sizeHigh, sizeLow, null);
         if (h.IsInvalid) { h.Dispose(); return null; }
         return h;
     }
 
     internal static int Run(BootPlan p, Stream input, Stream output, Control? control = null, CancellationToken cancel = default)
     {
-        if (p.Mode is not ("interp" or "jit") || p.Ram is < 48 or > 1536 || p.Cpus is < 1 or > 8 || p.Timeout is < 1 or > 86400 || p.Cmdline.Length > 450 || p.Cmdline.Any(c => c < ' ' || c > '~' || c == '"' || c == '\\') || p.Digest.Length != 64)
+        // Explicit RAM ceiling is architecture-specific: amd64 may ask for up to 8 GiB, arm64 stays at 1536 MiB.
+        int maxRamMiB = Admission.MaxGuestRamMiBFor(p.Arch);
+        if (p.Mode is not ("interp" or "jit") || p.Ram < Admission.MinGuestRamMiB || p.Ram > maxRamMiB || p.Cpus is < 1 or > 8 || p.Timeout is < 1 or > 86400 || p.Cmdline.Length > 450 || p.Cmdline.Any(c => c < ' ' || c > '~' || c == '"' || c == '\\') || p.Digest.Length != 64)
             throw new ArgumentException("invalid launch parameters");
         if (!p.Network && p.EgressPolicy != null)
             throw new ArgumentException("contradictory resource grants: offline environment cannot enable egress policy");
@@ -160,7 +171,8 @@ internal static class Broker
         }
 
         uint machine = p.Arch switch { "arm64" => 183u, "amd64" => 62u, _ => throw new ArgumentException("unsupported guest ISA / CPU mode") };
-        using var admission = Admission.Take(p.Ram);
+        bool demandPaged = p.Ram > Admission.MaxGuestRamMiB && !p.LargePages && !p.Cmdline.Split(' ').Contains("chrix.largepages=1");
+        using var admission = Admission.Take(p.Ram, demandPaged);
         bool fastVerifyAny = false;
         using var init = File.OpenRead(p.Initrd);
         if (!VerifyImmutableDigest(p.Initrd, init, p.Digest, out bool initFast))
@@ -182,7 +194,7 @@ internal static class Broker
         // CHRIX_NO_LARGE_PAGES=1 forces the 4 KiB control group for P3.1 A/B measurement on a host that already holds the privilege.
         bool force4k = string.Equals(Environment.GetEnvironmentVariable("CHRIX_NO_LARGE_PAGES"), "1", StringComparison.Ordinal);
         bool hasLpPriv = HostCapabilities.HasPrivilege("SeLockMemoryPrivilege");
-        bool wantLargePages = !force4k && (p.LargePages || hasLpPriv);
+        bool wantLargePages = p.Live == null && !demandPaged && !force4k && (p.LargePages || hasLpPriv);
         using var ramSection = wantLargePages ? TryCreateLargePageSection(p.Ram) : null;
         bool largePageBacked = ramSection != null;
         if (force4k)
@@ -205,11 +217,12 @@ internal static class Broker
             ((brokerElevated && p.AdminOptIn) ? 1u : 0u)
             | (gcLargePages ? 2u : 0u)
             | (hasPrioPriv ? 4u : 0u)
-            | (boostWs ? 8u : 0u);
+            | (boostWs ? 8u : 0u)
+            | (p.Cpus << 8); // trusted topology for the cold-launch jitcache key
 
         string? stageRoot = SharedCacheService.ResolveConfiguredStageRoot();
         string pipeName = Environment.GetEnvironmentVariable("CHRIX_CACHE_PIPE") ?? HostCapabilities.DefaultCachePipeName;
-        bool warmPipeUp = p.KernelPath == null && !gcLargePages &&
+        bool warmPipeUp = p.Live == null && p.KernelPath == null && !gcLargePages &&
             !string.Equals(Environment.GetEnvironmentVariable("CHRIX_NO_WARM_POOL"), "1", StringComparison.Ordinal) &&
             HostCapabilities.IsNamedPipeReachable(pipeName);
 
@@ -343,7 +356,8 @@ internal static class Broker
                 using var rsp = warmRsp ?? new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable, 1024 * 1024);
                 warmCin = warmCout = warmReq = warmRsp = null;
 
-                var session = new ResourceSession(roBlock, rw == null ? null : new FileBlock(rw, false, durable: !p.UnsafeDiskCache), share, epoch, control != null ? control.Service : b => b.AsSpan().SequenceEqual("G3-CONTROL-PING"u8) ? b : "DENY"u8.ToArray(), net, hostCmd != null ? hostCmd.DispatchGuest : null, shm != null ? b => shm.Handle(b, fromGuest: true) : null, p.Cpus, computeBridge != null ? computeBridge.DispatchGuest : null);
+                using var live = p.Live == null ? null : new LiveSession(p, p.Live, rw ?? throw new IOException("live overlay required"));
+                var session = new ResourceSession(roBlock, rw == null ? null : new FileBlock(rw, false, durable: !p.UnsafeDiskCache), share, epoch, control != null ? control.Service : b => b.AsSpan().SequenceEqual("G3-CONTROL-PING"u8) ? b : "DENY"u8.ToArray(), net, hostCmd != null ? hostCmd.DispatchGuest : null, shm != null ? b => shm.Handle(b, fromGuest: true) : null, p.Cpus, computeBridge != null ? computeBridge.DispatchGuest : null, live == null ? null : live.Service);
                 if (hostCmd != null) session.OnRevokeHostCmd = hostCmd.RevokeAll;
                 if (shm != null) session.OnRevokeShm = shm.Revoke;
                 if (computeBridge != null) session.OnRevokeCompute = computeBridge.Revoke;
@@ -407,6 +421,7 @@ internal static class Broker
                     chrix_query_worker_metrics_ex(job, out appliedAff, out appliedPrio, out workerElev, out workerPid, out appliedIoPrio, out wsBoosted);
                 }
 
+                if (live != null) { live.Attach(job, workerPid); Volatile.Write(ref control!.Live, live); }
                 warmEnteredWait = true;
                 try
                 {

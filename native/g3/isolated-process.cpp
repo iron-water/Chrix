@@ -12,6 +12,8 @@
 //   0x04: 1A SeIncreaseBasePriorityPrivilege granted (allows bounded HIGH + IoPriorityHintHigh)
 //   0x08: boost soft working set to keep large AOT DLL & guest RAM resident
 //   0x10: standby mode (launch Chrix.Worker.exe --standby <machine> with activation pipes only)
+//   bits 8..11: broker vCPU count (0 = legacy staged configuration)
+#include <thread>
 struct ChrixLaunchOpts {
     unsigned size;
     unsigned flags;
@@ -26,6 +28,10 @@ struct ChrixLaunchOpts {
     HANDLE netWakeEvent;       // optional Broker-owned RX doorbell Event (duplicated SYNCHRONIZE-only into Worker)
 };
 static_assert(sizeof(ChrixLaunchOpts)==64,"ChrixLaunchOpts ABI size");
+/* Guest RAM ceilings (MiB). The native amd64 engine may be configured explicitly up to 8 GiB;
+ * arm64 stays at 1536 MiB. Defaults are unchanged - these are upper bounds only. */
+static constexpr unsigned CHRIX_RAM_MIN_MIB=48, CHRIX_RAM_MAX_ARM64_MIB=1536, CHRIX_RAM_MAX_AMD64_MIB=8192;
+static inline unsigned chrix_ram_max_mib(unsigned machine){return machine==62u?CHRIX_RAM_MAX_AMD64_MIB:CHRIX_RAM_MAX_ARM64_MIB;}
 /* Broker-side jitcache telemetry line (existing [broker]/[waits] stderr channel): records
  * the trusted vCPU count, expected tag and hit/discard/cold-compile reasons for this session. */
 static void chrix_log_jitcache(const chrix_jc::PreparedCache &jc){
@@ -37,31 +43,88 @@ static void chrix_log_jitcache(const chrix_jc::PreparedCache &jc){
         (unsigned long long)jc.compiledRejected,(unsigned long long)jc.discarded);
     fflush(stderr);
 }
+struct Session;
+static void jc_bg_stop(Session *s);
 struct Session {
     PSID sid=nullptr;H job,child;HDESK desk=nullptr;
     unsigned long long appliedAffinity=0;
     unsigned appliedPriority=0,workerElevated=0,workerPid=0;
     unsigned appliedIoPriority=0,workingSetBoosted=0;
+    unsigned machine=0; /* 62 = amd64, 183 = arm64; decides the RAM ceiling on standby activation */
     chrix_jc::PreparedCache jc{};
+    chrix_jc::BackgroundState jcBg{};
+    std::thread jcThread;
+    HANDLE jcStopEv=nullptr;
     bool jcCommitted=false,jcReported=false;
     ~Session(){
+        jc_bg_stop(this);
         job.close();
         if(child.v){
             DWORD wr=WaitForSingleObject(child.v,10000);
             if(!jcCommitted){
                 jcCommitted=true;
-                if(wr==WAIT_OBJECT_0) chrix_jc::commit(jc);
+                if(wr==WAIT_OBJECT_0) chrix_jc::commit_with_state(jc,jcBg);
                 else chrix_jc::cleanup_handles(jc);
             }
         } else if(!jcCommitted){
             jcCommitted=true;
             chrix_jc::cleanup_handles(jc);
         }
+        if(jcStopEv){CloseHandle(jcStopEv);jcStopEv=nullptr;}
         if(!jcReported){jcReported=true;chrix_log_jitcache(jc);}
         if(desk)CloseDesktop(desk);
         if(sid)FreeSid(sid);
     }
 };
+/* W3 background jitcache worker: a low-priority Broker thread consumes miss entries published
+ * by the still-running Worker, compiles them via chrix-aot.dll and persists merged cache blobs.
+ * Every shared-memory input is re-validated/re-hashed/recompiled by chrix_jc::background_pass;
+ * the Broker only writes the regular cache file (W^X unchanged). The thread is stopped and
+ * joined before the final drain in chrix_wait()/Session, so closability stays bounded: each
+ * pass is entry-capped, background mutex waits are short and the stop event wakes it promptly. */
+static void jc_bg_loop(Session *s){
+    SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
+    try{
+        ULONGLONG firstPending=0;
+        bool stalled=false;
+        for(;;){
+            if(s->jcBg.disabled)break;
+            bool done=chrix_jc::background_publish_done(s->jc);
+            uint32_t pending=chrix_jc::background_pending(s->jc,s->jcBg);
+            DWORD waitMs=(done&&pending&&!stalled)?0u:100u;
+            if(WaitForSingleObject(s->jcStopEv,waitMs)==WAIT_OBJECT_0)break;
+            if(s->jcBg.disabled)break;
+            done=chrix_jc::background_publish_done(s->jc);
+            pending=chrix_jc::background_pending(s->jc,s->jcBg);
+            if(!pending){
+                firstPending=0;
+                stalled=false;
+                if(done)break; /* Worker published its completion bit and all published misses are persisted. */
+                continue;
+            }
+            ULONGLONG now=GetTickCount64();
+            if(!firstPending)firstPending=now;
+            bool due=(done&&!stalled)||(now-firstPending)>=2000ULL||(!stalled&&pending>=2048u);
+            if(!due)continue;
+            bool progressed=chrix_jc::background_pass(s->jc,s->jcBg,4096u);
+            if(progressed){firstPending=0;stalled=false;}
+            else{firstPending=now;stalled=true;} /* back off one window (busy mutex or unpublished page) */
+        }
+    }catch(...){
+        s->jcBg.disabled=true; /* error fallback: the final synchronous drain still runs. */
+    }
+}
+static void jc_bg_start(Session *s){
+    if(!s->jc.missView||s->jc.buildTag==0)return;
+    s->jcStopEv=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    if(!s->jcStopEv)return;
+    try{s->jcThread=std::thread([s](){jc_bg_loop(s);});}
+    catch(...){CloseHandle(s->jcStopEv);s->jcStopEv=nullptr;}
+}
+static void jc_bg_stop(Session *s){
+    if(s->jcStopEv)SetEvent(s->jcStopEv);
+    if(s->jcThread.joinable())s->jcThread.join();
+}
 typedef LONG (NTAPI *NtSetInfoProcFn)(HANDLE,ULONG,PVOID,ULONG);
 static void try_boost_working_set(HANDLE child,unsigned ramMiB,Session *s){
     MEMORYSTATUSEX ms{};ms.dwLength=sizeof(ms);
@@ -130,9 +193,18 @@ static void apply_worker_scheduling(HANDLE job,HANDLE child,bool elevated,unsign
     }
     if((opts->flags&8u)!=0||opts->ramSection!=nullptr)try_boost_working_set(child,ramMiB,s);
 }
+// The launcher owns the child process. A resume grants only a read-only
+// section, never a host path, file object or process handle.
+extern "C" __declspec(dllexport) HANDLE chrix_live_read_view(void *job,HANDLE section){
+    auto s=static_cast<Session *>(job);
+    HANDLE remote=nullptr;
+    if(!s||!s->child.v||!section||!DuplicateHandle(GetCurrentProcess(),section,s->child.v,&remote,SECTION_QUERY|SECTION_MAP_READ,FALSE,0))return nullptr;
+    return remote;
+}
 extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HANDLE guardian,uintptr_t ownerJob,const wchar_t *arguments,unsigned ram,unsigned machine,HANDLE in,HANDLE out,HANDLE req,HANDLE rsp,const ChrixLaunchOpts *opts){
     auto s=std::make_unique<Session>();try{
-        if(!id||!arguments||wcslen(arguments)>1500||wcschr(arguments,L'\n')||ram<48||ram>1536||(machine!=62&&machine!=183))return nullptr;
+        if(!id||!arguments||wcslen(arguments)>1500||wcschr(arguments,L'\n')||(machine!=62&&machine!=183)||ram<CHRIX_RAM_MIN_MIB||ram>chrix_ram_max_mib(machine))return nullptr;
+        s->machine=machine;
         const bool hasNetWake=opts&&opts->size==sizeof(ChrixLaunchOpts);
         const bool hasInitSec=opts&&(opts->size==sizeof(ChrixLaunchOpts)||opts->size==sizeof(ChrixLaunchOpts)-8);
         if(opts&&!hasInitSec&&opts->size!=sizeof(ChrixLaunchOpts)-24)return nullptr;
@@ -149,7 +221,10 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
         SECURITY_ATTRIBUTES dsa={sizeof(dsa),dsd,FALSE};std::wstring dname=profile_name(*id);
         s->desk=CreateDesktopW(dname.c_str(),nullptr,nullptr,0,GENERIC_ALL,&dsa);DWORD derr=GetLastError();LocalFree(dsd);SetLastError(derr);check(s->desk!=nullptr,"worker desktop");
         H outer;check(!!DuplicateHandle(guardian,(HANDLE)ownerJob,GetCurrentProcess(),&outer.v,JOB_OBJECT_QUERY|JOB_OBJECT_ASSIGN_PROCESS,FALSE,0),"lifetime job");
-        s->job.v=CreateJobObjectW(nullptr,nullptr);check(s->job.v!=nullptr,"job");JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim={};lim.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE|JOB_OBJECT_LIMIT_ACTIVE_PROCESS|JOB_OBJECT_LIMIT_PROCESS_MEMORY;lim.BasicLimitInformation.ActiveProcessLimit=1;lim.ProcessMemoryLimit=((SIZE_T)(standbyMode?1536u:ram)+768)<<20;check(!!SetInformationJobObject(s->job.v,JobObjectExtendedLimitInformation,&lim,sizeof(lim)),"job limits");
+        s->job.v=CreateJobObjectW(nullptr,nullptr);check(s->job.v!=nullptr,"job");JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim={};lim.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE|JOB_OBJECT_LIMIT_ACTIVE_PROCESS|JOB_OBJECT_LIMIT_PROCESS_MEMORY;lim.BasicLimitInformation.ActiveProcessLimit=1;
+        /* Standby workers hold no guest RAM yet, so the pre-warm Job cap stays at the arm64 ceiling;
+         * the real per-session limit is applied in chrix_activate_standby(). 64-bit MiB->bytes on purpose. */
+        lim.ProcessMemoryLimit=((SIZE_T)(standbyMode?CHRIX_RAM_MAX_ARM64_MIB:ram)+768u)<<20;check(!!SetInformationJobObject(s->job.v,JobObjectExtendedLimitInformation,&lim,sizeof(lim)),"job limits");
         STARTUPINFOEXW si={};si.StartupInfo.cb=sizeof(si);si.StartupInfo.lpDesktop=dname.data();si.StartupInfo.dwFlags=STARTF_USESTDHANDLES;si.StartupInfo.hStdInput=in;si.StartupInfo.hStdOutput=out;si.StartupInfo.hStdError=out;
         auto exe=app/L"Chrix.Worker.exe";
         auto readUtf8PathFile=[&](const fs::path &fp, fs::path &outP){
@@ -183,12 +258,12 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
         }
         if(!standbyMode){handles[2]=req;handles[3]=rsp;handleCount=4;if(ramSec)handles[handleCount++]=ramSec;if(initSec)handles[handleCount++]=initSec;if(netWakeDup.v)handles[handleCount++]=netWakeDup.v;}
         if(!standbyMode && machine==62u){
-            /* Trusted vCPU configuration for jitcache isolation: an owner-written staged
+            /* The launch plan supplies the CPU count. For legacy callers an owner-written staged
              * `vcpus.path` (AppContainer stage is read-only for the worker) wins; otherwise
              * the broker's own CHRIX_JITCACHE_VCPUS environment (never forwarded to the
              * worker) or the historical 1-vCPU default. Invalid values fail closed. */
-            uint32_t trustedVcpus=0;
-            {
+            uint32_t trustedVcpus=opts ? (opts->flags >> 8) & 15u : 0u;
+            if(!trustedVcpus){
                 std::error_code vec;
                 const fs::path vcpusFile=app/L"vcpus.path";
                 if(fs::exists(vcpusFile,vec)){
@@ -270,7 +345,7 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
         s->workerElevated=*(DWORD*)we.data();
         check(*(DWORD*)ac.data()==1&&((TOKEN_GROUPS*)cp.data())->GroupCount==0&&s->workerElevated==0&&!adminEnabled&&EqualSid(((TOKEN_APPCONTAINER_INFORMATION*)sid.data())->TokenAppContainer,s->sid)&&IsProcessInJob(s->child.v,s->job.v,&member)&&member&&IsProcessInJob(s->child.v,outer.v,&member)&&member,"unexpected worker privileges/jobs");
         apply_worker_scheduling(s->job.v,s->child.v,brokerElevated,ram,opts,s.get());
-        check(ResumeThread(th.v)!=DWORD(-1),"resume");return s.release();
+        check(ResumeThread(th.v)!=DWORD(-1),"resume");jc_bg_start(s.get());return s.release();
     }catch(const std::exception &e){fprintf(stderr,"[broker] launch: %s\n",e.what());return nullptr;}
 }
 extern "C" __declspec(dllexport) int chrix_activate_standby(
@@ -280,7 +355,7 @@ extern "C" __declspec(dllexport) int chrix_activate_standby(
     uintptr_t *outChildCin,uintptr_t *outChildCout,uintptr_t *outChildReq,uintptr_t *outChildRsp,uintptr_t *outChildInitrd,uintptr_t *outChildRamSec,
     uintptr_t *outBrokerWaitHandle,uintptr_t *outLocalBrokerWaitHandle,uintptr_t *outChildNetWake){
     auto s=(Session*)handle;
-    if(!s||!s->child.v||!brokerPid||ram<48||ram>1536||!outChildCin||!outChildCout||!outChildReq||!outChildRsp||!outChildInitrd||!outChildRamSec||!outBrokerWaitHandle||!outLocalBrokerWaitHandle)return 0;
+    if(!s||!s->child.v||!brokerPid||ram<CHRIX_RAM_MIN_MIB||ram>chrix_ram_max_mib(s->machine)||!outChildCin||!outChildCout||!outChildReq||!outChildRsp||!outChildInitrd||!outChildRamSec||!outBrokerWaitHandle||!outLocalBrokerWaitHandle)return 0;
     try{
         // Strict same-user SID check before duplicating any handles into a pre-warmed AppContainer worker.
         H selfTok,brokerProc,brokerTok;
@@ -298,7 +373,7 @@ extern "C" __declspec(dllexport) int chrix_activate_standby(
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim={};
         lim.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE|JOB_OBJECT_LIMIT_ACTIVE_PROCESS|JOB_OBJECT_LIMIT_PROCESS_MEMORY;
         lim.BasicLimitInformation.ActiveProcessLimit=1;
-        lim.ProcessMemoryLimit=((SIZE_T)ram+768)<<20;
+        lim.ProcessMemoryLimit=((SIZE_T)ram+768u)<<20; /* 64-bit MiB->bytes: 8192 MiB = 0x2_0000_0000 */
         check(!!SetInformationJobObject(s->job.v,JobObjectExtendedLimitInformation,&lim,sizeof(lim)),"tighten standby job memory");
 
         HANDLE cIn=nullptr,cOut=nullptr,cReq=nullptr,cRsp=nullptr,cInitrd=nullptr,cRam=nullptr,cNetWake=nullptr,bWait=nullptr,lWait=nullptr;
@@ -350,5 +425,5 @@ extern "C" __declspec(dllexport) int chrix_query_worker_metrics(void *handle,uns
     if(pidOut)*pidOut=s->workerPid;
     return 1;
 }
-extern "C" __declspec(dllexport) unsigned chrix_wait(void *handle,unsigned ms,unsigned *code){auto s=(Session*)handle;if(!s||!code)return WAIT_FAILED;auto r=WaitForSingleObject(s->child.v,ms);if(r==WAIT_OBJECT_0){DWORD c;if(!GetExitCodeProcess(s->child.v,&c))return WAIT_FAILED;*code=c;if(!s->jcCommitted){s->jcCommitted=true;chrix_jc::commit(s->jc);if(!s->jcReported){s->jcReported=true;chrix_log_jitcache(s->jc);}}}return r;}
+extern "C" __declspec(dllexport) unsigned chrix_wait(void *handle,unsigned ms,unsigned *code){auto s=(Session*)handle;if(!s||!code)return WAIT_FAILED;auto r=WaitForSingleObject(s->child.v,ms);if(r==WAIT_OBJECT_0){DWORD c;if(!GetExitCodeProcess(s->child.v,&c))return WAIT_FAILED;*code=c;if(!s->jcCommitted){s->jcCommitted=true;jc_bg_stop(s);chrix_jc::commit_with_state(s->jc,s->jcBg);if(!s->jcReported){s->jcReported=true;chrix_log_jitcache(s->jc);}}}return r;}
 extern "C" __declspec(dllexport) void chrix_close(void *handle){delete static_cast<Session*>(handle);}

@@ -61,7 +61,7 @@ class ProofLoaderSourceTests(unittest.TestCase):
                 self.assertIn(f'"{field}"', self.source)
 
     def test_v2_sidecar_contract_constants(self):
-        self.assertIn('ManifestCompilerVersion = 9', self.code)
+        self.assertIn('ManifestCompilerVersion = 10', self.code)
         self.assertIn('ProofRuleId = "chrix.dynjit.v2"', self.code)
         self.assertIn('SolverVersion = "5.5.0"', self.code)
         self.assertIn('SolverVersionPacked = (5u << 16) | (5u << 8)', self.code)

@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Chrix → FuFuCode 宿主侧接线（chrix provider 的 FuFuCode 侧注册 + 客体命令 provider）。
+
+    只用于在 Chrix 仓库里独立编译/校验：本工程把 Shell 集成源码（FuFuCode.Core.Backend）与
+    Workspace 集成工程一起引用，再对照 FuFuCode 公开契约编译 Host 代码。
+    apply_fufucode.py 只复制 *.cs（不复制本 csproj）——合入 FuFuCode 时三组源码都编进
+    FuFuCode.Fumo 程序集（namespace 互不冲突），由模板把注册点接到 Fumo / Core / Daemon。
+  -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>Chrix.FuFuCode.Host</RootNamespace>
+    <AssemblyName>Chrix.FuFuCode.Host</AssemblyName>
+    <FuFuCodeRoot Condition="'$(FuFuCodeRoot)' == ''">$(MSBuildThisFileDirectory)..\..\..\..\..\FuFuCode</FuFuCodeRoot>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\Workspace\Chrix.FuFuCode\Chrix.FuFuCode.csproj" />
+    <ProjectReference Include="$(FuFuCodeRoot)\src\FuFuCode.Fumo\FuFuCode.Fumo.csproj" />
+    <!-- Shell 集成没有独立工程：按 FuFuCode 的落位（src/FuFuCode.Fumo/Shell/）直接编进来。 -->
+    <Compile Include="..\..\Shell\*.cs" LinkBase="Shell" />
+  </ItemGroup>
+</Project>

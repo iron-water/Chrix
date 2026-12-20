@@ -11,12 +11,12 @@ internal sealed class Arm64Vm : IArm64Vm
     public ulong Steps => cpu?.Steps ?? 0;
     public ulong CompiledSteps => cpu?.CompiledSteps ?? 0;
 
-    public Kind StepPacket(nint box, Func<nint, uint, uint, Physical> getRam, uint mib, bool jit,
+    public Kind StepPacket(nint box, Func<nint, ulong, ulong, Physical> getRam, uint mib, bool jit,
         ulong serial, ulong budget, ulong count, bool pending, ulong deadline,
         ulong hostCpuVal, out uint dir, out ulong addr, out ulong insn, out ulong left, out ulong cnt)
     {
         cpu ??= new Engine(
-            getRam((nint)Marshal.ReadInt64(box, 56), checked((uint)Marshal.ReadInt64(box, 64)), checked((uint)Marshal.ReadInt64(box, 80))),
+            getRam((nint)Marshal.ReadInt64(box, 56), (ulong)Marshal.ReadInt64(box, 64), (ulong)Marshal.ReadInt64(box, 80)),
             jit);
         var s = cpu.S;
         cpu.M.Context(Marshal.ReadInt64(box, 8) is var pgd ? (ulong)pgd : 0, (uint)serial);

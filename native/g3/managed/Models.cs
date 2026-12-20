@@ -12,6 +12,12 @@ internal sealed class ConsoleDevice:Virtio
     Task Keys(){try{for(;;){var k=Console.ReadKey(true);string s=k.Key switch{ConsoleKey.Enter=>"\r",ConsoleKey.Backspace=>"\x7f",ConsoleKey.UpArrow=>"\x1b[A",ConsoleKey.DownArrow=>"\x1b[B",ConsoleKey.RightArrow=>"\x1b[C",ConsoleKey.LeftArrow=>"\x1b[D",_=>k.KeyChar.ToString()};PushInput(System.Text.Encoding.UTF8.GetBytes(s));}}catch(InvalidOperationException){}return Task.CompletedTask;}
     async Task Fill(Stream src){try{for(;;){byte[] b=new byte[4096];int n=await src.ReadAsync(b);if(n==0)break;PushInput(n==b.Length?b:b[..n]);}}catch(IOException){}}
     long nextSize;internal Func<uint>? GetSize{get;set;}internal void PollSize(){if(GetSize==null||Environment.TickCount64<nextSize)return;nextSize=Environment.TickCount64+250;uint both=GetSize();Resize((ushort)both,(ushort)(both>>16));}
+    // Fork rebind: the child worker owns its own console pipes and size source (GetSize), so the
+    // host handles stay. Only drop a host input chunk the parent had partially delivered and
+    // force the next poll to re-read the child's terminal size.
+    internal void RebindAfterFork(){
+        lock(Gate){chunk=null;cursor=0;nextSize=0;}
+    }
     uint generation;internal void Resize(ushort cols,ushort rows){if(cols is <1 or >1024||rows is <1 or >1024||cols==Cols&&rows==Rows)return;Cols=cols;Rows=rows;Resizes++;generation++;Irq|=2;}
     internal override uint Generation=>generation;
     protected override uint Config(uint off,int size){uint val=Cols|((uint)Rows<<16);return off<4?(val>>(int)(off*8))&(size==1?255u:size==2?65535u:uint.MaxValue):0;}

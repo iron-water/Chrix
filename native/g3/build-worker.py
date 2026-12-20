@@ -10,6 +10,7 @@ def once(a,b):
     global s
     if s.count(a)!=1:raise ValueError('pinned G2 shim changed: '+a)
     s=s.replace(a,b)
+once('mib>1536','mib>(machine==62?8192u:1536u)')
 once('(uintptr_t)img!=0x17ff0000||','');once('d->base!=0x18000000','d->base!=(uintptr_t)img+65536')
 once('wcscpy_s(slash+1,32768-(slash+1-path),L"chrix-kernel.dll");','chrix_resolve_kernel_path(path,32768,slash);')
 once('HMODULE img=LoadLibraryExW(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);if(!img)return load_error("loading statically linked kernel image");','HMODULE img=LoadLibraryExW(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);if(!img)return load_error("loading statically linked kernel image");\n    (void)g3_prefetch_module(img);')
@@ -26,6 +27,15 @@ s=s.replace('static void host_entropy(','\n#endif\nstatic void host_entropy(',1)
 s=s.replace('static void fatal(const char *msg) {fprintf(stderr,"[chrix] %s (%lu)\\n",msg,GetLastError());fflush(stderr);host_halt(254);}','static void host_halt_smp(int);\nstatic void fatal(const char *msg) {fprintf(stderr,"[chrix] %s (%lu)\\n",msg,GetLastError());fflush(stderr);host_halt_smp(254);}')
 s=s.replace('static void host_halt(int code) {reason=code;SwitchToFiber(caller);TerminateProcess(GetCurrentProcess(),255);}','/* superseded by host_halt_smp */')
 h=out/'host.h';h.write_text(h.read_text().replace('struct g1_host_ops {','struct chrix_vcpu_tls { void *current_task,*last_task; unsigned int *irq_word,irq_flags,cpu_id; unsigned long long *xcr0_ptr,*ymmh_ptr; long long *timer_expiry_ptr; unsigned long long mm_tlb_gen,global_tlb_epoch; };\nstruct g1_host_ops {').replace('unsigned long long cpio_size;','unsigned long long cpio_size; unsigned long long heap_origin; struct chrix_vcpu_tls *(G1_WIN *vcpu_tls)(void); unsigned int (G1_WIN *cpu_count)(void); int (G1_WIN *cpu_start)(unsigned int,void *,void *); void (G1_WIN *stack_drop)(void *); int (G1_WIN *atomic_wait32)(volatile unsigned int *,unsigned int,long long); unsigned int (G1_WIN *atomic_notify)(volatile unsigned int *,unsigned int);'))
+# The reference G1/G2 Fiber path is unchanged. A live worker enters the
+# cooperative kernel dispatcher from the same three P/Invoke entry points.
+once('void *heap=chrix_alloc_guest_ram(bytes-prefix,args);','void *heap=live?live_alloc_ram(bytes-prefix):chrix_alloc_guest_ram(bytes-prefix,args);')
+once('caller=ConvertThreadToFiberEx(NULL,FIBER_FLAG_FLOAT_SWITCH);if(!caller)return load_error', '''if(live){
+        if(!live_bind(img,d))return load_error("incompatible live machine image");
+        if(live_restoring)return 258;
+    }
+    caller=ConvertThreadToFiberEx(NULL,FIBER_FLAG_FLOAT_SWITCH);if(!caller)return load_error''')
+once('#include "live-machine.h"',(root/'native/g3/live-machine.h').read_text())
 (out/'g3shim.c').write_text(s)
 p=(root/'probes/g0/sandbox.cpp').read_text();assert p.count('static void sendline(')==1 and p.count('static std::wstring quoted(')==1
 prefix=p.split('static void sendline(')[0];quote=next(line for line in p.splitlines() if line.startswith('static std::wstring quoted('))
