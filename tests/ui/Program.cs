@@ -17,7 +17,12 @@ namespace Chrix.Ui.Tests;
 
 public sealed class TestApp : Application
 {
-    public override void Initialize() => Styles.Add(new FluentTheme());
+    public override void Initialize()
+    {
+        Styles.Add(new FluentTheme());
+        Fluent2Tokens.Install(Resources);
+        Fluent2Tokens.ApplyTheme(ChrixThemeMode.Dark);
+    }
 }
 
 internal static class Program
@@ -25,18 +30,28 @@ internal static class Program
     [STAThread]
     static int Main(string[] args)
     {
-        if (args.Length != 2 || !OperatingSystem.IsWindows())
-        { Console.Error.WriteLine("usage: Chrix.Ui.Tests CHRIX_ROOT ISOLATED_ARTIFACTS_DIRECTORY (Windows)"); return 2; }
+        if (args.Length is not (2 or 3) || !OperatingSystem.IsWindows())
+        { Console.Error.WriteLine("usage: Chrix.Ui.Tests CHRIX_ROOT ISOLATED_ARTIFACTS_DIRECTORY [SCREENSHOT_DIR] (Windows)"); return 2; }
         string root = Path.GetFullPath(args[0]), scratch = Path.GetFullPath(args[1]);
+        string? shotDir = args.Length == 3 ? Path.GetFullPath(args[2]) : null;
         if (!Directory.Exists(scratch)) throw new ArgumentException("Use an existing, dedicated test artifacts directory.");
-        AppBuilder.Configure<TestApp>().UseHeadless(new AvaloniaHeadlessPlatformOptions()).SetupWithoutStarting();
+        if (shotDir != null) Directory.CreateDirectory(shotDir);
+        ChrixUiPreferences.SetLanguageSilent(ChrixUiLanguage.English);
+        var builder = AppBuilder.Configure<TestApp>();
+        if (shotDir != null) builder = builder.UseSkia();
+        builder.UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = shotDir == null }).SetupWithoutStarting();
         AvaloniaSynchronizationContext.InstallIfNeeded();
         try
         {
             ScreenAndLaunch();
-            using (var fixture = new Fixture(root, scratch, "all")) { FullFlow(fixture); AudioFlow(fixture); }
+            using (var fixture = new Fixture(root, scratch, "all"))
+            {
+                FullFlow(fixture);
+                AudioFlow(fixture);
+                Fluent2I18nAndNewPagesFlow(fixture, shotDir);
+            }
             using (var fixture = new Fixture(root, scratch, "none")) ReducedFlow(fixture);
-            Console.WriteLine("PASS P5: 9 Avalonia Headless pages, pinned mutations, PTY, branch workflow, shared views, policy/display lifetimes, standalone sound switch and capability degradation (isolated Machine fake)");
+            Console.WriteLine("PASS P5+F2: 11 Avalonia Headless pages, Fluent 2 themes, zh-CN/en-US live i18n, Guest Files, Shares/Ports/Grants, Budgets/Replay, pinned mutations, PTY, branch workflow, shared views, policy/display lifetimes, standalone sound switch and capability degradation (isolated Machine fake)");
             return 0;
         }
         catch (Exception e) { Console.Error.WriteLine(e); return 1; }
@@ -68,7 +83,7 @@ internal static class Program
         var rpc = fixture.Observer;
         Wait(() => Contains(a, "ConnectionState", "events +"), "standalone negotiation");
         Wait(() => Contains(b, "ConnectionState", "events +"), "workspace negotiation");
-        Check(a.Find<TabControl>("ManagementPages").Items.Count == 9, "all pages hosted");
+        Check(a.Find<TabControl>("ManagementPages").Items.Count == 11, "all 11 pages hosted");
 
         a.Open(1);
         Wait(() => a.Find<ListBox>("ImageCatalog").Items.Count > 0, "image list from Machine API");
@@ -319,6 +334,67 @@ internal static class Program
         Check(audio.Calls.Count == calls, "embedded host made no sound presenter calls");
     }
 
+    static void Fluent2I18nAndNewPagesFlow(Fixture fixture, string? shotDir)
+    {
+        using var page = new PageHost(ChrixUiHostOptions.Standalone(fixture.Connect, audio: new AudioPresenter()));
+        Wait(() => Contains(page, "ConnectionState", "events +"), "f2 connection");
+        var demo = Identity(Await(fixture.Observer.CallAsync("machine.create", new { name = "chrix-dev", cpus = 4, ramMiB = 1024 })));
+        _ = Await(fixture.Observer.CallAsync("machine.start", new { demo.Name, expectedId = demo.InstanceId }));
+        Wait(() => HasMachine(page, "chrix-dev"), "f2 demo machine visible");
+        Select(page, "chrix-dev");
+        Dispatcher.UIThread.RunJobs();
+
+        // Check new Guest Files page (index 9) & Shares/Ports/Grants page (index 10)
+        page.Open(9);
+        Wait(() => page.Find<ListBox>("FileEntries") != null, "files page rendered");
+        page.Open(10);
+        Wait(() => page.Find<ListBox>("SharesList") != null && page.Find<ListBox>("PortsList") != null, "grants page rendered");
+
+        // Switch live to Simplified Chinese and verify real Chinese strings appear with zero raw keys.
+        ChrixUiPreferences.Language = ChrixUiLanguage.Chinese;
+        ChrixUiPreferences.Theme = ChrixThemeMode.Dark;
+        Dispatcher.UIThread.RunJobs();
+        Wait(() => Contains(page, "ConnectionState", "已连接"), "zh-CN connection label updated live");
+        Check(UiStrings.T("nav.machines") == "机器总览", "zh-CN nav string");
+        Check(!UiStrings.T("nav.files").Contains('.'), "no raw localization key");
+        Check(!UiStrings.T("nav.grants").Contains('.'), "no raw localization key");
+
+        if (shotDir != null)
+        {
+            void Shot(string file, int tab)
+            {
+                page.Open(tab);
+                for (int i = 0; i < 6; i++) { Dispatcher.UIThread.RunJobs(); Thread.Sleep(40); }
+                page.SaveScreenshot(Path.Combine(shotDir, file));
+            }
+            Shot("dark-zh-00-machines.png", 0);
+            Shot("dark-zh-03-snapshots.png", 3);
+            Shot("dark-zh-04-monitor.png", 4);
+            Shot("dark-zh-07-settings.png", 7);
+            Shot("dark-zh-09-files.png", 9);
+            Shot("dark-zh-10-grants.png", 10);
+            Shot("dark-zh-02-terminal.png", 2);
+            Shot("dark-zh-05-docker.png", 5);
+            Shot("dark-zh-08-linux.png", 8);
+
+            ChrixUiPreferences.Theme = ChrixThemeMode.Light;
+            Dispatcher.UIThread.RunJobs();
+            Shot("light-zh-00-machines.png", 0);
+            Shot("light-zh-07-settings.png", 7);
+
+            ChrixUiPreferences.Language = ChrixUiLanguage.English;
+            ChrixUiPreferences.Theme = ChrixThemeMode.Dark;
+            Dispatcher.UIThread.RunJobs();
+            Shot("dark-en-00-machines.png", 0);
+        }
+
+        // Restore English for any subsequent tests.
+        ChrixUiPreferences.Language = ChrixUiLanguage.English;
+        ChrixUiPreferences.Theme = ChrixThemeMode.Dark;
+        Dispatcher.UIThread.RunJobs();
+        Wait(() => Contains(page, "ConnectionState", "events +"), "en-US connection label restored");
+    }
+
     static JsonElement ReadMachine(MachineClient rpc, ChrixMachineIdentity key) =>
         Await(rpc.CallAsync("machine.get", new { key.Name, expectedId = key.InstanceId }));
     static ChrixMachineIdentity Identity(JsonElement machine) => new(machine.GetProperty("name").GetString()!, machine.GetProperty("instanceId").GetString()!);
@@ -367,6 +443,16 @@ internal static class Program
             Wait(() => button.IsEnabled, $"button disabled: {name}");
             button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Dispatcher.UIThread.RunJobs();
+        }
+        internal void SaveScreenshot(string path)
+        {
+            window.UpdateLayout();
+            var size = new PixelSize(Math.Max(1, (int)window.Width), Math.Max(1, (int)window.Height));
+            using var bitmap = new Avalonia.Media.Imaging.RenderTargetBitmap(size, new Vector(96, 96));
+            bitmap.Render(window);
+#pragma warning disable CS0618
+            bitmap.Save(path);
+#pragma warning restore CS0618
         }
         public void Dispose() { View.Dispose(); window.Close(); Dispatcher.UIThread.RunJobs(); }
     }

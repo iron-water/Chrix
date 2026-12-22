@@ -1,19 +1,21 @@
 # Chrix management UI (P5)
 
-status: current · 2026-12-21 · standalone and shared UI; real G7 integration pending
+status: current · 2026-12-23 · Fluent 2 bilingual standalone and shared UI; real G7 integration pending
 
-`Chrix.Ui` is a .NET 11 / Avalonia 12.1.3 library. Both the standalone tray app and a FuFuCode workspace page host the same `ChrixManagementView`. It owns only transient selections, form drafts, connections and visual content. Machine state comes from the SDK's negotiated Machine API. Event notifications trigger bounded invalidation; initial reads, reconnects and periodic reads reconcile against the daemon rather than reconstructing state from events. No machine record, secret, terminal transcript or event journal is persisted by the UI.
+`Chrix.Ui` is a .NET 11 / Avalonia 12.1.3 library styled with Windows 11 Fluent 2 tokens (`Theme/Fluent2Tokens.cs`, `Fluent2Icons.cs`, `Fluent2Controls.cs`) and live bilingual localization (`Localization/UiStrings.cs`, `简体中文` / `English`, defaulting to Windows UI culture). Both the standalone tray app and a FuFuCode workspace page host the same `ChrixManagementView`. It owns only transient selections, form drafts, connections and visual content. Machine state comes from the SDK's negotiated Machine API. Event notifications trigger bounded invalidation; initial reads, reconnects and periodic reads reconcile against the daemon rather than reconstructing state from events. No machine record, secret, terminal transcript or event journal is persisted by the UI (`Chrix.Desktop` persists only non-sensitive `{ theme, language }` UI preferences in `%LOCALAPPDATA%\Chrix\desktop-prefs.json`).
 
-| Page | What it does |
-| --- | --- |
-| Machines | Scoped list, creation wizard, start/stop/delete; destructive deletion needs confirmation. |
-| Images | Catalog by guest architecture; a selected catalog identifier feeds the wizard. |
-| Terminal | Guest `pty.open` over paired raw streams and an owned control connection; explicit shell open, input, resize, hangup. No host shell. |
-| Snapshots & branches | Named checkpoint, explicit cold/live fork, restore, drop and switch through the visible branch tree; no implicit downgrade or adoption by name. |
-| Statistics | Current machine/task API counters and retained execution/budget outcomes. The workspace view does not attribute history to an unverified run. No synthesized engine-tier counters. |
-| Docker engine / Docker isolated | Separate daemon endpoint and bounded container inventories; no Docker context or environment mutation. |
-| Settings | Stopped-machine configuration, advertised capabilities, bound grant summaries, and optional kernel capture controls. The extension additionally displays host-projected lock metadata. It does not mint grants or edit lock files. |
-| Linux apps | Capability/status, explicit display preferences, an authorized P6 presentation slot. Without a P6 presenter it never claims to render guest applications. |
+| Page | Index | What it does |
+| --- | --- | --- |
+| Machines | 0 | KPI overview strip, live search & state filters, machine card list, hero action bar (with standalone Windows Terminal launch), creation wizard, start/stop/delete confirmation. |
+| Images | 1 | Catalog by guest architecture with rich rows; selected catalog identifier feeds the create wizard. |
+| Terminal | 2 | Guest `pty.open` over paired raw streams and an owned control connection; dark Fluent 2 viewport, clear/copy/font-size controls, standalone Windows Terminal launch. No host shell. |
+| Snapshots & branches | 3 | Named checkpoints, explicit cold/live fork, restore, drop and switch through the visible branch tree; no implicit downgrade or adoption by name. |
+| Monitor & budgets | 4 | Sub-tabs for Metrics & Events (5 KPI tiles with live vector sparklines + filterable activity log), Resource Budgets (`budget.get/set/resume/clear`), and Deterministic Replay (`replay.list/record/stop/start/drop`). |
+| Docker engine / Docker isolated | 5 / 6 | Separate daemon endpoints, copyable CLI snippets, container inventories, and isolated-mode `docker.template.markReady`; no Docker context or environment mutation. |
+| Settings & diagnostics | 7 | Fluent 2 SettingsCards: Appearance & language (System/Light/Dark, Auto/zh-CN/en-US), stopped-machine configuration, kernel capture controls, 25-capability matrix, workspace lock viewer, diagnostics & about. |
+| Linux apps | 8 | Capability/status, explicit display preferences, authorized P6 presentation slot, and standalone-only WASAPI audio bridge with explicit microphone double opt-in. |
+| Guest files | 9 | Directory browsing (`fs.list`), metadata (`fs.stat`), bounded upload/download (`fs.read`/`fs.write`), and ProjFS/Cloud Files workspace projection (`fs.mount`/`fs.umount`). |
+| Shares & ports | 10 | 9P host shares (`share.*`), port forwarding (`port.*`), permission references (`permissions.*`), shared-memory regions (`shm.*`), and read-only host-command aliases (`hostCommands.list`). |
 
 The built-in terminal is a bounded plain-text VT screen with basic cursor/erase handling, not full xterm emulation, scrollback, OSC, or clipboard transport. Inventory reads cap this view at four 64-item pages and show when more records exist. Missing capabilities disable relevant actions; network/transport failures do not replay mutations.
 

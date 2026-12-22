@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+using System.Diagnostics;
+using System.Text.Json;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Platform;
 using Avalonia.Themes.Fluent;
 using Avalonia.Threading;
 using Chrix.Ui;
@@ -35,14 +38,33 @@ internal static class Program
 
 internal sealed class DesktopApp(DesktopOptions options, DaemonConnection connector, IChrixWaylandPresenter? wayland, IChrixAudioPresenter? audio) : Application
 {
+    sealed class DesktopPrefs
+    {
+        public string? Theme { get; set; }
+        public string? Language { get; set; }
+    }
+
+    static readonly JsonSerializerOptions PrefsJson = new(JsonSerializerDefaults.Web) { WriteIndented = true };
+    static readonly Lock PrefsLock = new();
+
     Window? window;
     ChrixManagementView? pages;
     TrayIcon? tray;
+    NativeMenuItem? openMenuItem;
+    NativeMenuItem? terminalMenuItem;
+    NativeMenuItem? quitMenuItem;
     WindowIcon? icon;
     readonly CancellationTokenSource appStop = new();
+    bool daemonUnavailable;
     bool quitting;
 
-    public override void Initialize() => Styles.Add(new FluentTheme());
+    public override void Initialize()
+    {
+        LoadPreferences();
+        Styles.Add(new FluentTheme());
+        Fluent2Tokens.Install(Resources);
+        Fluent2Tokens.ApplyTheme(ChrixUiPreferences.Theme);
+    }
 
     public override void OnFrameworkInitializationCompleted()
     {
@@ -50,15 +72,24 @@ internal sealed class DesktopApp(DesktopOptions options, DaemonConnection connec
         {
             icon = CreateIcon();
             var menu = new NativeMenu();
-            var open = new NativeMenuItem("Open Chrix");
-            var quit = new NativeMenuItem("Quit Desktop");
-            open.Click += (_, _) => ShowWindow(desktop);
-            quit.Click += (_, _) => Quit(desktop);
-            menu.Items.Add(open);
-            menu.Items.Add(quit);
-            tray = new() { Icon = icon, ToolTipText = "Chrix · " + options.ModeLabel, IsVisible = true, Menu = menu };
+            openMenuItem = new NativeMenuItem(UiStrings.T("tray.open"));
+            terminalMenuItem = new NativeMenuItem(UiStrings.T("tray.terminal"));
+            quitMenuItem = new NativeMenuItem(UiStrings.T("tray.quit"));
+            openMenuItem.Click += (_, _) => ShowWindow(desktop);
+            terminalMenuItem.Click += (_, _) => TryLaunchWindowsTerminal();
+            quitMenuItem.Click += (_, _) => Quit(desktop);
+            menu.Items.Add(openMenuItem);
+            menu.Items.Add(terminalMenuItem);
+            menu.Items.Add(new NativeMenuItemSeparator());
+            menu.Items.Add(quitMenuItem);
+
+            tray = new() { Icon = icon, ToolTipText = FormatTrayTooltip(), IsVisible = true, Menu = menu };
             tray.Clicked += (_, _) => ShowWindow(desktop);
             TrayIcon.SetIcons(this, new TrayIcons { tray });
+
+            ChrixUiPreferences.ThemeChanged += OnThemeChanged;
+            ChrixUiPreferences.LanguageChanged += OnLanguageChanged;
+
             desktop.Exit += (_, _) => Cleanup();
             if (options.Resident) _ = WarmResident(appStop.Token);
             if (!options.Tray) Dispatcher.UIThread.Post(() => ShowWindow(desktop));
@@ -66,14 +97,50 @@ internal sealed class DesktopApp(DesktopOptions options, DaemonConnection connec
         base.OnFrameworkInitializationCompleted();
     }
 
+    void OnThemeChanged() => SavePreferences();
+
+    void OnLanguageChanged()
+    {
+        SavePreferences();
+        if (quitting) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (quitting) return;
+            if (openMenuItem != null) openMenuItem.Header = UiStrings.T("tray.open");
+            if (terminalMenuItem != null) terminalMenuItem.Header = UiStrings.T("tray.terminal");
+            if (quitMenuItem != null) quitMenuItem.Header = UiStrings.T("tray.quit");
+            if (tray != null) tray.ToolTipText = FormatTrayTooltip();
+            if (window != null) window.Title = UiStrings.T("app.title");
+        });
+    }
+
+    string FormatTrayTooltip() => daemonUnavailable
+        ? UiStrings.T("tray.unavailable")
+        : "Chrix · " + options.ModeLabel;
+
     void ShowWindow(IClassicDesktopStyleApplicationLifetime desktop)
     {
         if (quitting) return;
         if (window == null)
         {
             pages = new(ChrixUiHostOptions.Standalone(connector.ConnectAsync, wayland, options.ModeLabel, audio));
-            window = new() { Title = "Chrix", Width = 1220, Height = 810, MinWidth = 720,
-                MinHeight = 480, Content = pages, Icon = icon, WindowStartupLocation = WindowStartupLocation.CenterScreen };
+            window = new()
+            {
+                Title = UiStrings.T("app.title"),
+                Width = 1320,
+                Height = 860,
+                MinWidth = 860,
+                MinHeight = 560,
+                Content = pages,
+                Icon = icon,
+                WindowStartupLocation = WindowStartupLocation.CenterScreen,
+                TransparencyLevelHint =
+                [
+                    WindowTransparencyLevel.Mica,
+                    WindowTransparencyLevel.AcrylicBlur,
+                    WindowTransparencyLevel.None
+                ]
+            };
             window.Closing += (_, e) =>
             {
                 if (quitting || e.CloseReason != WindowCloseReason.WindowClosing) return;
@@ -98,7 +165,8 @@ internal sealed class DesktopApp(DesktopOptions options, DaemonConnection connec
             OperationCanceledException or PlatformNotSupportedException or System.ComponentModel.Win32Exception or
             Chrix.Sdk.ChrixRpcException or Chrix.Sdk.ChrixProtocolException)
         {
-            if (!quitting && tray is { } current) current.ToolTipText = "Chrix · daemon connection unavailable";
+            daemonUnavailable = true;
+            if (!quitting && tray is { } current) current.ToolTipText = FormatTrayTooltip();
         }
     }
 
@@ -112,14 +180,165 @@ internal sealed class DesktopApp(DesktopOptions options, DaemonConnection connec
     {
         if (quitting) return;
         quitting = true;
+        ChrixUiPreferences.ThemeChanged -= OnThemeChanged;
+        ChrixUiPreferences.LanguageChanged -= OnLanguageChanged;
         appStop.Cancel();
         appStop.Dispose();
         pages?.Dispose();
         tray?.Dispose();
     }
 
-    // A small embedded, deterministic 32-bit .ico (no asset/file lookup at launch).
+    // Persists only non-sensitive UI theme and language preferences. Zero secrets, machine records, or logs.
+    static string? GetPreferencesPath()
+    {
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        return string.IsNullOrWhiteSpace(localAppData) ? null : Path.Combine(localAppData, "Chrix", "desktop-prefs.json");
+    }
+
+    static void LoadPreferences()
+    {
+        try
+        {
+            var path = GetPreferencesPath();
+            if (path == null || !File.Exists(path)) return;
+            var info = new FileInfo(path);
+            if (info.Length is <= 0 or > 4096) return;
+            var prefs = JsonSerializer.Deserialize<DesktopPrefs>(File.ReadAllText(path), PrefsJson);
+            if (prefs == null) return;
+            if (Enum.TryParse<ChrixThemeMode>(prefs.Theme, ignoreCase: true, out var theme))
+                ChrixUiPreferences.SetThemeSilent(theme);
+            if (Enum.TryParse<ChrixUiLanguage>(prefs.Language, ignoreCase: true, out var language))
+                ChrixUiPreferences.SetLanguageSilent(language);
+        }
+        catch { }
+    }
+
+    static void SavePreferences()
+    {
+        lock (PrefsLock)
+        {
+            try
+            {
+                var path = GetPreferencesPath();
+                if (path == null) return;
+                var dir = Path.GetDirectoryName(path);
+                if (string.IsNullOrEmpty(dir)) return;
+                Directory.CreateDirectory(dir);
+                var payload = JsonSerializer.Serialize(new DesktopPrefs
+                {
+                    Theme = ChrixUiPreferences.Theme.ToString(),
+                    Language = ChrixUiPreferences.Language.ToString()
+                }, PrefsJson);
+                var temp = path + ".tmp";
+                File.WriteAllText(temp, payload);
+                File.Move(temp, path, overwrite: true);
+            }
+            catch { }
+        }
+    }
+
+    static bool TryLaunchWindowsTerminal()
+    {
+        if (!OperatingSystem.IsWindows()) return false;
+        try
+        {
+            string? wt = FindExecutableOnPath("wt.exe");
+            if (wt == null)
+            {
+                var appAlias = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "WindowsApps", "wt.exe");
+                if (File.Exists(appAlias)) wt = appAlias;
+            }
+            string? script = null;
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            for (int i = 0; i < 8 && dir != null; i++, dir = dir.Parent)
+            {
+                var candidate = Path.Combine(dir.FullName, "tools", "chrix-terminal.ps1");
+                if (File.Exists(candidate)) { script = candidate; break; }
+                var flat = Path.Combine(dir.FullName, "chrix-terminal.ps1");
+                if (File.Exists(flat)) { script = flat; break; }
+            }
+            if (wt == null || script == null) return false;
+
+            var start = new ProcessStartInfo(wt) { UseShellExecute = false };
+            if (HasWindowsTerminalChrixProfile())
+            {
+                start.ArgumentList.Add("-p");
+                start.ArgumentList.Add("Chrix");
+            }
+            else
+            {
+                var pfPwsh = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PowerShell", "7", "pwsh.exe");
+                string pwsh = FindExecutableOnPath("pwsh.exe") ?? (File.Exists(pfPwsh) ? pfPwsh : "powershell.exe");
+                start.ArgumentList.Add(pwsh);
+                start.ArgumentList.Add("-NoProfile");
+                start.ArgumentList.Add("-File");
+                start.ArgumentList.Add(script);
+            }
+            using var _ = Process.Start(start);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    static string? FindExecutableOnPath(string fileName)
+    {
+        var pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (string.IsNullOrWhiteSpace(pathEnv)) return null;
+        foreach (var entry in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            try
+            {
+                var candidate = Path.Combine(entry.Trim(), fileName);
+                if (File.Exists(candidate)) return candidate;
+            }
+            catch { }
+        }
+        return null;
+    }
+
+    static bool HasWindowsTerminalChrixProfile()
+    {
+        try
+        {
+            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrWhiteSpace(localAppData)) return false;
+            var settingsPaths = new List<string>();
+            var packages = Path.Combine(localAppData, "Packages");
+            if (Directory.Exists(packages))
+            {
+                foreach (var pkg in Directory.EnumerateDirectories(packages, "Microsoft.WindowsTerminal*"))
+                    settingsPaths.Add(Path.Combine(pkg, "LocalState", "settings.json"));
+            }
+            settingsPaths.Add(Path.Combine(localAppData, "Microsoft", "Windows Terminal", "settings.json"));
+            foreach (var p in settingsPaths)
+            {
+                if (!File.Exists(p)) continue;
+                var json = File.ReadAllText(p);
+                if (json.Contains("{9d6c2c48-26a4-4f8b-9f1a-3b5c7d9e0f12}", StringComparison.OrdinalIgnoreCase) ||
+                    json.Contains("\"name\": \"Chrix\"", StringComparison.OrdinalIgnoreCase) ||
+                    json.Contains("\"name\":\"Chrix\"", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
     static WindowIcon CreateIcon()
+    {
+        try
+        {
+            using var stream = AssetLoader.Open(new Uri("avares://Chrix.Desktop/Assets/chrix-icon.ico"));
+            return new WindowIcon(stream);
+        }
+        catch
+        {
+            return CreateFallbackIcon();
+        }
+    }
+
+    // Fallback deterministic 32-bit .ico used only if asset loading fails.
+    static WindowIcon CreateFallbackIcon()
     {
         const int n = 16, mask = n * 4, pixelBytes = n * n * 4;
         using var data = new MemoryStream();

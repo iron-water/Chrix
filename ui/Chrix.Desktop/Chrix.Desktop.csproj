@@ -6,8 +6,10 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
     <IsPackable>false</IsPackable>
+    <ApplicationIcon>Assets\chrix-icon.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
+    <AvaloniaResource Include="Assets\**" />
     <ProjectReference Include="../Chrix.Ui/Chrix.Ui.csproj" />
     <ProjectReference Include="../Chrix.Wayland/Avalonia/Chrix.Wayland.Avalonia.csproj" />
     <ProjectReference Include="../Chrix.Audio/Chrix.Audio.csproj" />

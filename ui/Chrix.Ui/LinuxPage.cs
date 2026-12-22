@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Shapes;
+using Avalonia.Layout;
+using Avalonia.Media;
 using Avalonia.Threading;
 using Chrix.Sdk;
 using Chrix.Sdk.Generated;
@@ -9,16 +13,38 @@ namespace Chrix.Ui;
 
 public sealed partial class ChrixManagementView
 {
-    readonly ContentControl linuxSlot = new() { Name = "LinuxApplicationsHost", MinHeight = 140, ClipToBounds = true,
-        HorizontalContentAlignment = Avalonia.Layout.HorizontalAlignment.Stretch, VerticalContentAlignment = Avalonia.Layout.VerticalAlignment.Stretch };
-    readonly TextBlock linuxState = Text("Select a machine.", "WaylandState"),
-        presenterState = Text("No renderer attached.", "WaylandPresenterState");
-    readonly CheckBox linuxEnable = new() { Name = "DisplayEnabled", Content = "Enable machine display" },
-        linuxClipboard = new() { Name = "DisplayClipboard", Content = "Allow text clipboard" };
-    readonly CheckBox audioPlayback = new() { Name = "AudioPlayback", Content = "Machine sound (playback)" },
-        audioMicrophone = new() { Name = "AudioMicrophone", Content = "Share host microphone (explicit opt-in)" };
-    readonly TextBlock audioState = Text("Select a running machine to control sound.", "AudioState");
+    enum LinuxStatusKind { SelectRunning, SelectQuery, Unavailable, Status, Custom }
+    enum PresenterStatusKind { None, Acquiring, Attached, LeaseInvalid, Custom }
+    enum AudioStatusKind { WorkspaceOnly, SelectRunning, StartFirst, LeaseEnded, Applying, TurningOff, Attached, AlreadyAttached, Off, DeviceUnavailable, Custom }
+
+    readonly ContentControl linuxSlot = new()
+    {
+        Name = "LinuxApplicationsHost",
+        MinHeight = 160,
+        ClipToBounds = true,
+        HorizontalContentAlignment = HorizontalAlignment.Stretch,
+        VerticalContentAlignment = VerticalAlignment.Stretch
+    };
+    readonly TextBlock linuxTitle = new() { FontSize = 22, FontWeight = FontWeight.SemiBold, FontFamily = new FontFamily(Fluent2Tokens.FontDisplay) };
+    readonly TextBlock linuxSubtitle = new() { FontSize = 12.5, TextWrapping = TextWrapping.Wrap };
+    readonly TextBlock linuxDisplayCardTitle = new();
+    readonly TextBlock linuxAudioCardTitle = new();
+    readonly TextBlock linuxViewportPlaceholder = new() { FontSize = 13, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center, MaxWidth = 420 };
+    readonly TextBlock linuxState = Text(UiStrings.T("linux.select_display"), "WaylandState"),
+        presenterState = Text(UiStrings.T("linux.no_renderer"), "WaylandPresenterState");
+    readonly CheckBox linuxEnable = new() { Name = "DisplayEnabled", Content = UiStrings.T("linux.enable_display") },
+        linuxClipboard = new() { Name = "DisplayClipboard", Content = UiStrings.T("linux.allow_clipboard") };
+    readonly CheckBox audioPlayback = new() { Name = "AudioPlayback", Content = UiStrings.T("linux.audio_play") },
+        audioMicrophone = new() { Name = "AudioMicrophone", Content = UiStrings.T("linux.audio_mic") };
+    readonly TextBlock audioState = Text(UiStrings.T("linux.audio_select_running"), "AudioState");
+
+    Button? applyDisplayBtn, attachDisplayBtn, detachDisplayBtn, applyAudioBtn;
+    Border? displayPill, audioPill;
+    Ellipse? displayPillDot, audioPillDot;
+    TextBlock? displayPillLabel, audioPillLabel;
+
     WaylandStatus? lastWayland;
+    ChrixAudioStatus? lastAudioStatus;
     IChrixWaylandAttachment? linuxAttachment;
     CancellationTokenSource? linuxStop;
     IChrixAudioAttachment? audioAttachment;
@@ -26,28 +52,284 @@ public sealed partial class ChrixManagementView
     string? audioUnavailable;
     Window? containingWindow;
     bool presentationOccluded;
+    bool linuxEventsWired;
+
+    LinuxStatusKind linuxStatusKind = LinuxStatusKind.SelectQuery;
+    string linuxCustomMessage = "";
+    PresenterStatusKind presenterStatusKind = PresenterStatusKind.None;
+    string presenterCustomMessage = "";
+    AudioStatusKind audioStatusKind = AudioStatusKind.SelectRunning;
+    string audioCustomMessage = "";
 
     Control BuildLinux()
     {
-        audioPlayback.IsCheckedChanged += (_, _) =>
+        linuxTitle.Bind(TextBlock.ForegroundProperty, linuxTitle.GetResourceObservable("F2TextPrimaryBrush"));
+        linuxSubtitle.Bind(TextBlock.ForegroundProperty, linuxSubtitle.GetResourceObservable("F2TextSecondaryBrush"));
+        linuxViewportPlaceholder.Bind(TextBlock.ForegroundProperty, linuxViewportPlaceholder.GetResourceObservable("F2TextTertiaryBrush"));
+        presenterState.FontSize = 11.5;
+        presenterState.Bind(TextBlock.ForegroundProperty, presenterState.GetResourceObservable("F2TextTertiaryBrush"));
+
+        if (!linuxEventsWired)
         {
-            // The microphone opt-in is never implied by playback; turning playback off clears it.
-            if (audioPlayback.IsChecked != true) audioMicrophone.IsChecked = false;
-            UpdateControls();
+            linuxEventsWired = true;
+            audioPlayback.IsCheckedChanged += (_, _) =>
+            {
+                // The microphone opt-in is never implied by playback; turning playback off clears it.
+                if (audioPlayback.IsChecked != true) audioMicrophone.IsChecked = false;
+                UpdateControls();
+            };
+        }
+
+        (displayPill, displayPillDot, displayPillLabel) = Fluent2Controls.StatusPill(UiStrings.T("common.disabled"), BadgeTone.Neutral);
+        (audioPill, audioPillDot, audioPillLabel) = Fluent2Controls.StatusPill(
+            UiStrings.T(host.Audio == null ? "common.disabled" : "state.stopped"), BadgeTone.Neutral);
+
+        applyDisplayBtn = Command("ApplyDisplay", UiStrings.T("linux.apply_display"), ConfigureLinux,
+            () => Editing && Selected != null && Has(MachineCapabilities.Wayland) && host.Wayland != null && lastWayland != null);
+        Fluent2Controls.StylePrimaryButton(applyDisplayBtn);
+
+        attachDisplayBtn = Command("AttachDisplay", UiStrings.T("linux.attach"), AttachLinux,
+            () => Editing && Selected?.State == MachineState.Running && host.Wayland != null && lastWayland?.Enabled == true && linuxStop == null && !presentationOccluded);
+        Fluent2Controls.StyleSubtleButton(attachDisplayBtn);
+
+        detachDisplayBtn = Command("DetachDisplay", UiStrings.T("linux.detach"), DetachLinux, () => linuxStop != null);
+        Fluent2Controls.StyleSubtleButton(detachDisplayBtn);
+
+        var displayControls = new StackPanel
+        {
+            Spacing = 10,
+            Children =
+            {
+                presenterState,
+                Row(linuxEnable, linuxClipboard),
+                Row(applyDisplayBtn, attachDisplayBtn, detachDisplayBtn)
+            }
         };
-        var header = Stack(Title("Linux applications"), linuxState, Row(linuxEnable, linuxClipboard,
-                Command("ApplyDisplay", "Apply display preferences", ConfigureLinux,
-                    () => Editing && Selected != null && Has(MachineCapabilities.Wayland) && host.Wayland != null && lastWayland != null)),
-            Row(Command("AttachDisplay", "Attach Linux application view", AttachLinux,
-                    () => Editing && Selected?.State == MachineState.Running && host.Wayland != null && lastWayland?.Enabled == true && linuxStop == null && !presentationOccluded),
-                Command("DetachDisplay", "Detach", DetachLinux, () => linuxStop != null)), presenterState,
-            Row(audioPlayback, audioMicrophone,
-                Command("ApplyAudio", "Apply sound preferences", ApplyAudio, () => AudioEditable && audioStop == null)),
-            audioState);
-        var panel = new DockPanel { LastChildFill = true, Margin = new Avalonia.Thickness(12) };
+        var displayCard = Fluent2Controls.SettingsCard(Fluent2Icons.Window, linuxDisplayCardTitle, linuxState, displayPill, displayControls);
+
+        applyAudioBtn = Command("ApplyAudio", UiStrings.T("linux.audio_apply"), ApplyAudio, () => AudioEditable && audioStop == null);
+        Fluent2Controls.StylePrimaryButton(applyAudioBtn);
+
+        var audioControls = new StackPanel
+        {
+            Spacing = 10,
+            Children =
+            {
+                Row(audioPlayback, audioMicrophone),
+                Row(applyAudioBtn)
+            }
+        };
+        var audioCard = Fluent2Controls.SettingsCard(Fluent2Icons.Sound, linuxAudioCardTitle, audioState, audioPill, audioControls);
+
+        var header = new StackPanel { Spacing = 12, Margin = new Thickness(0, 0, 0, 12) };
+        header.Children.AddRange([displayCard, audioCard]);
+
+        var viewportGrid = new Grid();
+        viewportGrid.Children.Add(new StackPanel
+        {
+            Spacing = 10,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(16),
+            Children = { Fluent2Icons.Icon(Fluent2Icons.Window, 32, "F2TextTertiaryBrush"), linuxViewportPlaceholder }
+        });
+        viewportGrid.Children.Add(linuxSlot);
+
+        var viewportFrame = new Border
+        {
+            CornerRadius = Fluent2Tokens.RadiusCard,
+            BorderThickness = new Thickness(1),
+            ClipToBounds = true,
+            MinHeight = 180,
+            Child = viewportGrid,
+            BoxShadow = Fluent2Tokens.CardShadow(subtle: true)
+        };
+        viewportFrame.Bind(Border.BackgroundProperty, viewportFrame.GetResourceObservable("F2CardAltBrush"));
+        viewportFrame.Bind(Border.BorderBrushProperty, viewportFrame.GetResourceObservable("F2BorderStrongBrush"));
+
+        var panel = new DockPanel { LastChildFill = true, Margin = new Thickness(20, 16) };
         DockPanel.SetDock(header, Dock.Top);
-        panel.Children.AddRange([header, linuxSlot]);
+        panel.Children.AddRange([header, viewportFrame]);
+
+        audioStatusKind = host.Audio == null ? AudioStatusKind.WorkspaceOnly : AudioStatusKind.SelectRunning;
+        UpdateLinuxLocale();
         return panel;
+    }
+
+    void SetLinuxStatus(LinuxStatusKind kind, string custom = "")
+    {
+        linuxStatusKind = kind;
+        linuxCustomMessage = custom;
+        RenderLinuxStatus();
+    }
+
+    void SetPresenterStatus(PresenterStatusKind kind, string custom = "")
+    {
+        presenterStatusKind = kind;
+        presenterCustomMessage = custom;
+        RenderPresenterStatus();
+    }
+
+    void SetAudioStatus(AudioStatusKind kind, string custom = "")
+    {
+        audioStatusKind = kind;
+        audioCustomMessage = custom;
+        RenderAudioStatus();
+    }
+
+    void RenderLinuxStatus()
+    {
+        linuxState.Text = linuxStatusKind switch
+        {
+            LinuxStatusKind.SelectRunning => UiStrings.T("linux.select_running"),
+            LinuxStatusKind.Unavailable => UiStrings.T("linux.wayland_unavail"),
+            LinuxStatusKind.Status when lastWayland is { } status => ChrixUiPreferences.IsChinese
+                ? $"守护进程显示：{status.State switch { WaylandStatusState.Connected => "已连接", WaylandStatusState.Waiting => "等待中", _ => "已禁用" }} · 剪贴板{(status.ClipboardText ? "已允许" : "已禁用")}。" +
+                    (host.Wayland == null ? UiStrings.T("linux.no_p6") : "")
+                : $"Daemon display: {status.State} · clipboard {(status.ClipboardText ? UiStrings.T("common.enabled") : UiStrings.T("common.disabled"))}." +
+                    (host.Wayland == null ? UiStrings.T("linux.no_p6") : ""),
+            LinuxStatusKind.Custom => linuxCustomMessage,
+            _ => UiStrings.T("linux.select_display")
+        };
+
+        if (displayPill != null && displayPillLabel != null)
+        {
+            BadgeTone tone;
+            string label;
+            if (!Has(MachineCapabilities.Wayland))
+            {
+                tone = BadgeTone.Neutral;
+                label = UiStrings.T("common.disabled");
+            }
+            else if (linuxAttachment != null)
+            {
+                tone = BadgeTone.Success;
+                label = UiStrings.T("common.enabled");
+            }
+            else if (lastWayland?.Enabled == true)
+            {
+                tone = BadgeTone.Accent;
+                label = lastWayland.State.ToString();
+            }
+            else
+            {
+                tone = BadgeTone.Neutral;
+                label = lastWayland != null ? lastWayland.State.ToString() : UiStrings.T("common.disabled");
+            }
+            displayPillLabel.Text = label;
+            Fluent2Controls.ApplyBadgeTone(displayPill, displayPillDot, displayPillLabel, tone);
+        }
+        UpdateViewportPlaceholder();
+    }
+
+    void RenderPresenterStatus()
+    {
+        presenterState.Text = presenterStatusKind switch
+        {
+            PresenterStatusKind.Acquiring => UiStrings.T("linux.acquiring"),
+            PresenterStatusKind.Attached => UiStrings.T("linux.attached"),
+            PresenterStatusKind.LeaseInvalid => UiStrings.T("linux.lease_invalid"),
+            PresenterStatusKind.Custom => presenterCustomMessage,
+            _ => UiStrings.T("linux.no_renderer")
+        };
+        UpdateViewportPlaceholder();
+    }
+
+    void RenderAudioStatus()
+    {
+        audioState.Text = audioStatusKind switch
+        {
+            AudioStatusKind.WorkspaceOnly => UiStrings.T("linux.audio_workspace"),
+            AudioStatusKind.StartFirst => UiStrings.T("linux.audio_start_first"),
+            AudioStatusKind.LeaseEnded => UiStrings.T("linux.audio_ended"),
+            AudioStatusKind.Applying => UiStrings.T("linux.audio_applying"),
+            AudioStatusKind.TurningOff => UiStrings.T("linux.audio_offing"),
+            AudioStatusKind.AlreadyAttached => UiStrings.T("linux.audio_already"),
+            AudioStatusKind.Off => UiStrings.T("linux.audio_off"),
+            AudioStatusKind.DeviceUnavailable => UiStrings.T("linux.audio_unavail") +
+                (string.IsNullOrEmpty(audioUnavailable) ? "" : " " + audioUnavailable),
+            AudioStatusKind.Attached when lastAudioStatus is { } s => FormatAudioAttached(s),
+            AudioStatusKind.Custom => audioCustomMessage,
+            _ => UiStrings.T("linux.audio_select_running")
+        };
+
+        if (audioPill != null && audioPillLabel != null)
+        {
+            var (tone, text) = audioStatusKind switch
+            {
+                AudioStatusKind.Attached => (BadgeTone.Success, UiStrings.T("common.enabled")),
+                AudioStatusKind.Applying or AudioStatusKind.TurningOff => (BadgeTone.Warning, UiStrings.T("common.working")),
+                AudioStatusKind.DeviceUnavailable or AudioStatusKind.LeaseEnded or AudioStatusKind.Custom => (BadgeTone.Danger, UiStrings.T("state.failed")),
+                AudioStatusKind.WorkspaceOnly => (BadgeTone.Neutral, ChrixUiPreferences.IsChinese ? "仅桌面端" : "Desktop only"),
+                _ => (BadgeTone.Neutral, UiStrings.T("common.disabled"))
+            };
+            audioPillLabel.Text = text;
+            Fluent2Controls.ApplyBadgeTone(audioPill, audioPillDot, audioPillLabel, tone);
+        }
+    }
+
+    static string FormatAudioAttached(ChrixAudioStatus status)
+    {
+        string caps = (status.Caps & 2) != 0 ? UiStrings.T("linux.audio_caps_both") : UiStrings.T("linux.audio_caps_play");
+        string format = status.Rate > 0 ? $" · {status.Rate} Hz / {status.Channels} ch" : "";
+        string guest = status.Connected ? UiStrings.T("linux.guest_connected") : UiStrings.T("linux.guest_waiting");
+        return UiStrings.F("linux.audio_attached", caps, format, guest);
+    }
+
+    void UpdateViewportPlaceholder()
+    {
+        linuxViewportPlaceholder.IsVisible = linuxSlot.Content == null;
+        linuxViewportPlaceholder.Text = presenterStatusKind == PresenterStatusKind.Acquiring
+            ? UiStrings.T("linux.acquiring")
+            : UiStrings.T("linux.no_renderer");
+    }
+
+    void ResetLinux()
+    {
+        lastWayland = null;
+        lastAudioStatus = null;
+        linuxEnable.IsChecked = linuxClipboard.IsChecked = false;
+        audioPlayback.IsChecked = audioMicrophone.IsChecked = false;
+        audioUnavailable = null;
+        SetLinuxStatus(LinuxStatusKind.SelectRunning);
+        SetPresenterStatus(PresenterStatusKind.None);
+        SetAudioStatus(host.Audio == null ? AudioStatusKind.WorkspaceOnly : AudioStatusKind.SelectRunning);
+    }
+
+    void LinuxFailed(string message)
+    {
+        lastWayland = null;
+        DetachLinux();
+        StopAudio();
+        SetLinuxStatus(LinuxStatusKind.Custom, message);
+    }
+
+    void UpdateLinuxAvailability()
+    {
+        audioPlayback.IsEnabled = AudioEditable;
+        audioMicrophone.IsEnabled = AudioEditable && audioPlayback.IsChecked == true;
+        UpdateViewportPlaceholder();
+    }
+
+    void UpdateLinuxLocale()
+    {
+        linuxTitle.Text = UiStrings.T("linux.title");
+        linuxSubtitle.Text = UiStrings.T("linux.subtitle");
+        linuxDisplayCardTitle.Text = UiStrings.T("linux.display_card");
+        linuxAudioCardTitle.Text = UiStrings.T("linux.audio_card");
+        linuxEnable.Content = UiStrings.T("linux.enable_display");
+        linuxClipboard.Content = UiStrings.T("linux.allow_clipboard");
+        audioPlayback.Content = UiStrings.T("linux.audio_play");
+        audioMicrophone.Content = UiStrings.T("linux.audio_mic");
+
+        if (applyDisplayBtn != null) Fluent2Controls.ButtonWithIcon(applyDisplayBtn, Fluent2Icons.Check, UiStrings.T("linux.apply_display"), accent: true);
+        if (attachDisplayBtn != null) Fluent2Controls.ButtonWithIcon(attachDisplayBtn, Fluent2Icons.Window, UiStrings.T("linux.attach"));
+        if (detachDisplayBtn != null) Fluent2Controls.ButtonWithIcon(detachDisplayBtn, Fluent2Icons.Stop, UiStrings.T("linux.detach"));
+        if (applyAudioBtn != null) Fluent2Controls.ButtonWithIcon(applyAudioBtn, Fluent2Icons.Sound, UiStrings.T("linux.audio_apply"), accent: true);
+
+        RenderLinuxStatus();
+        RenderPresenterStatus();
+        RenderAudioStatus();
     }
 
     /// <summary>Map an embedding host's overlay notification. Focus never crosses an occluded page.</summary>
@@ -80,18 +362,31 @@ public sealed partial class ChrixManagementView
     void UpdatePresentationActivity()
     {
         if (linuxAttachment is not { } attachment) return;
-        try { attachment.SetActive(active && attached && CurrentPage == Page.Linux && Selected?.State == MachineState.Running && !presentationOccluded && containingWindow?.IsActive != false); }
-        catch (Exception e) when (Recoverable(e)) { DetachLinux(); presenterState.Text = "Renderer lease is no longer valid."; }
+        try
+        {
+            attachment.SetActive(active && attached && CurrentPage == Page.Linux &&
+                Selected?.State == MachineState.Running && !presentationOccluded && containingWindow?.IsActive != false);
+        }
+        catch (Exception e) when (Recoverable(e))
+        {
+            DetachLinux();
+            SetPresenterStatus(PresenterStatusKind.LeaseInvalid);
+        }
     }
 
     void ConfigureLinux()
     {
         if (Selected is not { Key: var key }) return;
         bool enabled = linuxEnable.IsChecked == true;
-        Operate("Display preferences applied.", async (client, rev, token) =>
+        Operate(UiStrings.T("linux.applied"), async (client, rev, token) =>
         {
-            var request = new WaylandConfigureParams { Name = key.Name, ExpectedId = key.InstanceId, Enabled = enabled,
-                ClipboardText = enabled && linuxClipboard.IsChecked == true };
+            var request = new WaylandConfigureParams
+            {
+                Name = key.Name,
+                ExpectedId = key.InstanceId,
+                Enabled = enabled,
+                ClipboardText = enabled && linuxClipboard.IsChecked == true
+            };
             var status = Decode<WaylandStatus>(await Mutate(client, WaylandConfigure, request, key, rev, token));
             if (IsCurrent(client, Page.Linux, rev, token)) ApplyWaylandStatus(status, key);
         });
@@ -100,8 +395,8 @@ public sealed partial class ChrixManagementView
     async Task LoadLinux(MachineClient client, MachineRow? machine, int rev, CancellationToken token)
     {
         await LoadAudioAsync(client, machine, rev, token);
-        if (!Has(MachineCapabilities.Wayland)) { linuxState.Text = "Wayland capability is unavailable in the daemon."; return; }
-        if (machine is not { Key: var key }) { linuxState.Text = "Select a machine to query display status."; return; }
+        if (!Has(MachineCapabilities.Wayland)) { SetLinuxStatus(LinuxStatusKind.Unavailable); return; }
+        if (machine is not { Key: var key }) { SetLinuxStatus(LinuxStatusKind.SelectQuery); return; }
         var status = await Read<WaylandStatus>(client, MachineMethods.WaylandStatus, new WaylandStatusParams { Name = key.Name, ExpectedId = key.InstanceId }, token);
         if (IsCurrent(client, Page.Linux, rev, token)) ApplyWaylandStatus(status, key);
     }
@@ -115,8 +410,7 @@ public sealed partial class ChrixManagementView
             linuxClipboard.IsChecked = status.ClipboardText;
         }
         lastWayland = status;
-        linuxState.Text = $"Daemon display: {status.State} · clipboard {(status.ClipboardText ? "permitted" : "disabled")}." +
-            (host.Wayland == null ? " No P6 renderer was supplied by this host." : "");
+        SetLinuxStatus(LinuxStatusKind.Status);
         if (!status.Enabled || linuxAttachment?.IsValid == false) DetachLinux();
         UpdateControls();
     }
@@ -127,7 +421,7 @@ public sealed partial class ChrixManagementView
         var source = CancellationTokenSource.CreateLinkedTokenSource(context.Token);
         linuxStop = source;
         int rev = revision;
-        presenterState.Text = "Acquiring display lease…";
+        SetPresenterStatus(PresenterStatusKind.Acquiring);
         UpdateControls();
         _ = Attach();
         async Task Attach()
@@ -141,12 +435,13 @@ public sealed partial class ChrixManagementView
                 linuxAttachment = candidate;
                 candidate = null;
                 linuxSlot.Content = linuxAttachment.View;
-                presenterState.Text = "Renderer attached. Select a Linux window to send input.";
+                SetPresenterStatus(PresenterStatusKind.Attached);
+                RenderLinuxStatus();
                 UpdatePresentationActivity();
             }
             catch (Exception e) when (Recoverable(e))
             {
-                if (ReferenceEquals(linuxStop, source)) { DetachLinux(); presenterState.Text = Explain(e); }
+                if (ReferenceEquals(linuxStop, source)) { DetachLinux(); SetPresenterStatus(PresenterStatusKind.Custom, Explain(e)); }
             }
             finally
             {
@@ -170,7 +465,8 @@ public sealed partial class ChrixManagementView
             source?.Dispose();
         }
         linuxSlot.Content = null;
-        presenterState.Text = "No renderer attached.";
+        SetPresenterStatus(PresenterStatusKind.None);
+        RenderLinuxStatus();
         UpdateControls();
     }
 
@@ -190,24 +486,24 @@ public sealed partial class ChrixManagementView
     {
         if (host.Audio is not { } audio)
         {
-            audioState.Text = "Sound controls are available only in the standalone Desktop app.";
+            SetAudioStatus(AudioStatusKind.WorkspaceOnly);
             return;
         }
         if (machine is not { } row)
         {
-            audioState.Text = "Select a running machine to control sound.";
+            SetAudioStatus(AudioStatusKind.SelectRunning);
             return;
         }
         if (audioAttachment is { } held && (held.InstanceId != row.Key.InstanceId || !held.IsValid))
         {
             // A revoked lease or a superseded run is reclaimed before any new state is shown.
             StopAudio();
-            audioState.Text = "The sound lease for the current run has ended.";
+            SetAudioStatus(AudioStatusKind.LeaseEnded);
             return;
         }
         if (row.State != MachineState.Running)
         {
-            audioState.Text = "Start the machine to control sound.";
+            SetAudioStatus(AudioStatusKind.StartFirst);
             return;
         }
         try
@@ -217,7 +513,7 @@ public sealed partial class ChrixManagementView
         }
         catch (Exception e) when (Recoverable(e))
         {
-            if (!token.IsCancellationRequested) audioState.Text = ExplainAudio(e);
+            if (!token.IsCancellationRequested) SetAudioStatus(AudioStatusKind.Custom, ExplainAudio(e));
         }
     }
 
@@ -226,26 +522,18 @@ public sealed partial class ChrixManagementView
         if (audioAttachment is { } held && (held.InstanceId != key.InstanceId || !held.IsValid))
         {
             StopAudio();
-            audioState.Text = "The sound lease for the current run has ended.";
+            SetAudioStatus(AudioStatusKind.LeaseEnded);
             return;
         }
-        audioState.Text = DescribeAudio(status);
-        UpdateControls();
-    }
-
-    string DescribeAudio(ChrixAudioStatus status)
-    {
-        if (host.Audio == null) return "Sound controls are available only in the standalone Desktop app.";
-        if (audioAttachment is { } held)
+        lastAudioStatus = status;
+        if (host.Audio == null) SetAudioStatus(AudioStatusKind.WorkspaceOnly);
+        else if (audioAttachment is { } activeLease)
         {
-            if (!held.Available || !status.Available)
-                return "Host audio device unavailable — the guest is told unavailable." +
-                    (string.IsNullOrEmpty(audioUnavailable) ? "" : " " + audioUnavailable);
-            string caps = (status.Caps & 2) != 0 ? "playback + microphone" : "playback only";
-            string format = status.Rate > 0 ? $" · {status.Rate} Hz / {status.Channels} ch" : "";
-            return $"Sound attached ({caps}{format}) · guest {(status.Connected ? "connected" : "waiting")}.";
+            if (!activeLease.Available || !status.Available) SetAudioStatus(AudioStatusKind.DeviceUnavailable);
+            else SetAudioStatus(AudioStatusKind.Attached);
         }
-        return status.Attached ? "A sound lease is already attached to this machine." : "Sound is off for this run.";
+        else SetAudioStatus(status.Attached ? AudioStatusKind.AlreadyAttached : AudioStatusKind.Off);
+        UpdateControls();
     }
 
     void ApplyAudio()
@@ -259,7 +547,7 @@ public sealed partial class ChrixManagementView
         bool enabled = audioPlayback.IsChecked == true;
         bool capture = enabled && audioMicrophone.IsChecked == true;
         audioUnavailable = null;
-        audioState.Text = enabled ? "Applying sound preferences…" : "Turning sound off…";
+        SetAudioStatus(enabled ? AudioStatusKind.Applying : AudioStatusKind.TurningOff);
         UpdateControls();
         _ = Run();
         async Task Run()
@@ -274,7 +562,7 @@ public sealed partial class ChrixManagementView
                 if (!enabled)
                 {
                     ApplyAudioStatus(status, key);
-                    feedback.Text = "Sound preferences applied.";
+                    feedback.Text = UiStrings.T("linux.audio_applied");
                     return;
                 }
                 candidate = await audio.AttachAsync(key.InstanceId, source.Token);
@@ -288,14 +576,14 @@ public sealed partial class ChrixManagementView
                 var current = await audio.StatusAsync(key.InstanceId, source.Token);
                 if (!ReferenceEquals(audioStop, source) || !IsCurrent(client, Page.Linux, rev, source.Token)) return;
                 ApplyAudioStatus(current, key);
-                feedback.Text = "Sound preferences applied.";
+                feedback.Text = UiStrings.T("linux.audio_applied");
             }
             catch (Exception e) when (Recoverable(e))
             {
                 if (ReferenceEquals(audioStop, source))
                 {
                     DetachAudio();
-                    audioState.Text = ExplainAudio(e);
+                    SetAudioStatus(AudioStatusKind.Custom, ExplainAudio(e));
                 }
             }
             finally
@@ -336,6 +624,7 @@ public sealed partial class ChrixManagementView
         source?.Cancel();
         DetachAudio();
         audioUnavailable = null;
+        lastAudioStatus = null;
         audioPlayback.IsChecked = false;
         audioMicrophone.IsChecked = false;
     }

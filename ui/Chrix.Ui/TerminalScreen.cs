@@ -5,7 +5,7 @@ using System.Text;
 namespace Chrix.Ui;
 
 // A bounded, plain-text VT screen for the built-in shell. Unimplemented escapes
-// are consumed, not rendered as commands, and no OSC/DCS reaches host services.
+// are consumed, not rendered as commands, and no OSC/DCS/APC/PM reaches host services.
 internal sealed class TerminalScreen
 {
     enum Parse { Text, Escape, Csi, String, StringEscape, Intermediate }
@@ -32,7 +32,8 @@ internal sealed class TerminalScreen
     public void Resize(int cols, int rows)
     {
         var old = cells;
-        Cols = Math.Clamp(cols, 24, 200); Rows = Math.Clamp(rows, 6, 80);
+        Cols = Math.Clamp(cols, 24, 200);
+        Rows = Math.Clamp(rows, 6, 80);
         cells = NewCells();
         for (int i = 0; i < Math.Min(old.Length, Rows); i++)
             Array.Copy(old[i], cells[i], Math.Min(old[i].Length, Cols));
@@ -50,7 +51,7 @@ internal sealed class TerminalScreen
                     else if (c == '\u001b') state = Parse.StringEscape;
                     continue;
                 case Parse.StringEscape:
-                    state = c == '\\' || c == '\a' ? Parse.Text : c == '\u001b' ? Parse.StringEscape : Parse.String;
+                    state = c is '\\' or '\a' ? Parse.Text : c == '\u001b' ? Parse.StringEscape : Parse.String;
                     continue;
                 case Parse.Intermediate:
                     state = c == '\u001b' ? Parse.Escape : c is >= ' ' and <= '/' ? Parse.Intermediate : Parse.Text;
@@ -72,7 +73,7 @@ internal sealed class TerminalScreen
                     continue;
                 case Parse.Csi:
                     if (c is >= '@' and <= '~') { Apply(c); state = Parse.Text; }
-                    else if (c == '\u001b') state = Parse.Escape;
+                    else if (c == '\u001b') { parameters.Clear(); state = Parse.Escape; }
                     else if (parameters.Length < 65) parameters.Append(c);
                     continue;
             }
@@ -95,7 +96,12 @@ internal sealed class TerminalScreen
         }
     }
 
-    void Move(int col, int row) { x = Math.Clamp(col, 0, Cols - 1); y = Math.Clamp(row, 0, Rows - 1); wrapping = false; }
+    void Move(int col, int row)
+    {
+        x = Math.Clamp(col, 0, Cols - 1);
+        y = Math.Clamp(row, 0, Rows - 1);
+        wrapping = false;
+    }
 
     void LineFeed()
     {
@@ -107,8 +113,15 @@ internal sealed class TerminalScreen
 
     void Apply(char op)
     {
-        if (parameters.Length > 64 || parameters.ToString().Any(c => c is not (>= '0' and <= '9' or ';'))) return;
-        string[] fields = parameters.ToString().Split(';');
+        // Consume SGR color/attribute styling and private mode sequences silently without rendering commands.
+        if (op == 'm' || parameters.Length > 64) return;
+        string raw = parameters.ToString();
+        for (int i = 0; i < raw.Length; i++)
+        {
+            char ch = raw[i];
+            if (ch is not (>= '0' and <= '9' or ';')) return;
+        }
+        string[] fields = raw.Split(';');
         int Value(int index, int fallback) => index < fields.Length && int.TryParse(fields[index], NumberStyles.None,
             CultureInfo.InvariantCulture, out var n) ? Math.Clamp(n, 0, 10000) : fallback;
         int count = Math.Max(1, Value(0, 1));
@@ -123,6 +136,7 @@ internal sealed class TerminalScreen
             case 'G': Move(count - 1, y); break;
             case 'H' or 'f': Move(Math.Max(1, Value(1, 1)) - 1, count - 1); break;
             case 'd': Move(x, count - 1); break;
+            case 'X': EraseChars(count); break;
             case 'K': EraseLine(Value(0, 0)); break;
             case 'J':
                 switch (Value(0, 0))
@@ -131,10 +145,18 @@ internal sealed class TerminalScreen
                     case 1: EraseLine(1); for (int i = 0; i < y; i++) Array.Clear(cells[i]); break;
                     case 2: foreach (var line in cells) Array.Clear(line); break;
                 }
+                wrapping = false;
                 break;
             case 's': saveX = x; saveY = y; break;
             case 'u': Move(saveX, saveY); break;
         }
+    }
+
+    void EraseChars(int count)
+    {
+        int len = Math.Min(count, Cols - x);
+        if (len > 0) Array.Clear(cells[y], x, len);
+        wrapping = false;
     }
 
     void EraseLine(int part)
@@ -142,6 +164,7 @@ internal sealed class TerminalScreen
         if (part == 0) Array.Clear(cells[y], x, Cols - x);
         else if (part == 1) Array.Clear(cells[y], 0, x + 1);
         else if (part == 2) Array.Clear(cells[y]);
+        wrapping = false;
     }
 
     public string Render()

@@ -8,6 +8,7 @@
     <ChrixRoot Condition="'$(ChrixRoot)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../..'))</ChrixRoot>
   </PropertyGroup>
   <ItemGroup>
+    <AvaloniaResource Include="Assets\**" />
     <PackageReference Include="Avalonia" Version="12.1.3" />
     <ProjectReference Include="$(ChrixRoot)/sdk/dotnet/Chrix.Sdk.csproj" />
     <InternalsVisibleTo Include="Chrix.Ui.Tests" />
