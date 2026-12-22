@@ -59,6 +59,8 @@ python -B tests/agent-ops/run.py --bundle $bundle --bundle-pin $pin `
   --input-pin $inputPin --distro Ubuntu-26.04 --pairs 8
 ```
 
+For a package with Machine API v1, add `--private-daemon` to collect execution statistics. The test starts a private chrixd with `chrix.x64-stats=1`, keeps its connection open during measurement and checks the idle exit. This mode requires valid execution telemetry. The CLI filters developer flags when it starts a service on demand. The default command also supports older packages without a daemon.
+
 The collector verifies the independently pinned package and fixture manifest,
 creates an offline `restricted` amd64 guest, uploads and runs `prepare.sh`, requires
 both sides to build the same file count, then interleaves the two backends in

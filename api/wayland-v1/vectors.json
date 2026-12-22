@@ -1,0 +1,176 @@
+{
+  "frames": {
+    "hello": {
+      "hex": "1c000000 43574c44 0100 0100 01000000 00000000 0000000000000000 07000000",
+      "direction": "guestToHost",
+      "expect": {"name": "hello", "header": {"major": 1, "seq": 1, "clientId": 0, "epoch": 0}, "body": {"features": 7}}
+    },
+    "newMajorHello": {
+      "hex": "1c000000 43574c44 0200 0100 01000000 00000000 0000000000000000 07000000",
+      "direction": "guestToHost",
+      "expect": {"name": "hello", "header": {"major": 2}}
+    },
+    "welcome": {
+      "hex": "20000000 43574c44 0100 0080 01000000 00000000 0807060504030201 0000 0000 03000000",
+      "direction": "hostToGuest",
+      "expect": {"name": "reply", "header": {"epoch": "0x0102030405060708"}, "body": {"status": 0, "eventCount": 0, "features": 3}}
+    },
+    "softwareOnlyWelcome": {
+      "hex": "20000000 43574c44 0100 0080 01000000 00000000 0807060504030201 0000 0000 01000000",
+      "direction": "hostToGuest",
+      "expect": {"name": "reply", "body": {"status": 0, "features": 1}}
+    },
+    "versionMismatch": {
+      "hex": "20000000 43574c44 0100 0080 01000000 00000000 0000000000000000 0100 0000 00000000",
+      "direction": "hostToGuest",
+      "expect": {"name": "reply", "header": {"major": 1, "epoch": 0}, "body": {"status": 1, "features": 0}}
+    },
+    "open": {
+      "hex": "18000000 43574c44 0100 0300 02000000 01000000 0807060504030201",
+      "direction": "guestToHost",
+      "expect": {"name": "openClient", "header": {"seq": 2, "clientId": 1}}
+    },
+    "opened": {
+      "hex": "20000000 43574c44 0100 0080 02000000 01000000 0807060504030201 0000 0000 00000000",
+      "direction": "hostToGuest",
+      "expect": {"name": "reply", "body": {"status": 0}}
+    },
+    "pool": {
+      "hex": "3c000000 43574c44 0100 0500 03000000 01000000 0807060504030201 10000000 0100 0000 03000000 00001000 04000000 00100000 0100 0000 01000000 00000000",
+      "direction": "guestToHost",
+      "expect": {"name": "wayland", "body": {"waylandBytes": 16, "message": "03000000000010000400000000100000", "fds": [{"kind": 1, "id": 1, "inlineBytes": 0}]}}
+    },
+    "poolAccepted": {
+      "hex": "20000000 43574c44 0100 0080 03000000 01000000 0807060504030201 0000 0000 00000000",
+      "direction": "hostToGuest",
+      "expect": {"name": "reply", "body": {"status": 0}}
+    },
+    "poll": {
+      "hex": "18000000 43574c44 0100 0200 04000000 00000000 0807060504030201",
+      "direction": "guestToHost",
+      "expect": {"name": "poll", "header": {"seq": 4, "clientId": 0}}
+    },
+    "oldEpochPoll": {
+      "hex": "18000000 43574c44 0100 0200 04000000 00000000 0707060504030201",
+      "direction": "guestToHost",
+      "expect": {"name": "poll", "header": {"epoch": "0x0102030405060707"}}
+    },
+    "polled": {
+      "hex": "7f000000 43574c44 0100 0080 04000000 00000000 0807060504030201 0000 0200 00000000 0100 0000 01000000 33000000 10000000 0100 0000 07000000 00001000 01000000 0f000000 0200 0000 00000000 0f000000 786b625f6b65796d6170207b7d3b00 0200 0000 01000000 14000000 01000000 01000000 2000000000000000 08000000",
+      "direction": "hostToGuest",
+      "expect": {"name": "reply", "body": {"status": 0, "eventCount": 2}, "events": [
+        {"name": "wayland", "head": {"clientId": 1, "payloadBytes": 51}, "body": {"fds": [{"kind": 2, "id": 0, "data": "786b625f6b65796d6170207b7d3b00"}]}},
+        {"name": "readPixels", "head": {"clientId": 1}, "body": {"readId": 1, "poolId": 1, "offset": 32, "byteCount": 8}}
+      ]}
+    },
+    "pixels": {
+      "hex": "2c000000 43574c44 0100 0600 05000000 01000000 0807060504030201 01000000 0000 0000 08000000 112233ff012345ff",
+      "direction": "guestToHost",
+      "expect": {"name": "pixelData", "body": {"readId": 1, "status": 0, "byteCount": 8, "data": "112233ff012345ff"}}
+    },
+    "shortPixels": {
+      "hex": "28000000 43574c44 0100 0600 05000000 01000000 0807060504030201 01000000 0000 0000 04000000 112233ff",
+      "direction": "guestToHost",
+      "expect": {"name": "pixelData", "body": {"readId": 1, "status": 0, "byteCount": 4}}
+    },
+    "unavailablePixels": {
+      "hex": "24000000 43574c44 0100 0600 05000000 01000000 0807060504030201 01000000 0800 0000 00000000",
+      "direction": "guestToHost",
+      "expect": {"name": "pixelData", "body": {"readId": 1, "status": 8, "byteCount": 0}}
+    },
+    "pixelsAccepted": {
+      "hex": "20000000 43574c44 0100 0080 05000000 01000000 0807060504030201 0000 0000 00000000",
+      "direction": "hostToGuest",
+      "expect": {"name": "reply", "body": {"status": 0}}
+    },
+    "close": {
+      "hex": "18000000 43574c44 0100 0400 06000000 01000000 0807060504030201",
+      "direction": "guestToHost",
+      "expect": {"name": "closeClient", "header": {"clientId": 1}}
+    },
+    "closed": {
+      "hex": "20000000 43574c44 0100 0080 06000000 01000000 0807060504030201 0000 0000 00000000",
+      "direction": "hostToGuest",
+      "expect": {"name": "reply", "body": {"status": 0}}
+    },
+    "reopenUsedId": {
+      "hex": "18000000 43574c44 0100 0300 07000000 01000000 0807060504030201",
+      "direction": "guestToHost",
+      "expect": {"name": "openClient", "header": {"clientId": 1}}
+    },
+    "reopenOk": {
+      "hex": "20000000 43574c44 0100 0080 07000000 01000000 0807060504030201 0000 0000 00000000",
+      "direction": "hostToGuest",
+      "expect": {"name": "reply", "body": {"status": 0}}
+    },
+    "afterClosePoll": {
+      "hex": "18000000 43574c44 0100 0200 07000000 00000000 0807060504030201",
+      "direction": "guestToHost",
+      "expect": {"name": "poll", "header": {"seq": 7}}
+    },
+    "staleClosedEvent": {
+      "hex": "30000000 43574c44 0100 0080 07000000 00000000 0807060504030201 0000 0100 00000000 0400 0000 01000000 04000000 0a00 0000",
+      "direction": "hostToGuest",
+      "expect": {"name": "reply", "events": [{"name": "clientClosed", "head": {"clientId": 1}, "body": {"reason": 10}}]}
+    },
+    "unnegotiatedClipboard": {
+      "hex": "2b000000 43574c44 0100 0700 03000000 01000000 0807060504030201 02000000 00000000 0000 0000 03000000 e4b8ad",
+      "direction": "guestToHost",
+      "expect": {"name": "clipboardData", "body": {"transferId": 2, "flags": 0}}
+    },
+    "clipboardBytes": {
+      "hex": "2b000000 43574c44 0100 0700 07000000 01000000 0807060504030201 02000000 00000000 0000 0000 03000000 e4b8ad",
+      "direction": "guestToHost",
+      "expect": {"name": "clipboardData", "body": {"transferId": 2, "offset": 0, "flags": 0, "data": "e4b8ad"}}
+    },
+    "clipboardEnd": {
+      "hex": "28000000 43574c44 0100 0700 08000000 01000000 0807060504030201 02000000 03000000 0100 0000 00000000",
+      "direction": "guestToHost",
+      "expect": {"name": "clipboardData", "body": {"transferId": 2, "offset": 3, "flags": 1, "byteCount": 0}}
+    }
+  },
+  "invalidFrames": [
+    {"from": "hello", "at": 0, "hex": "00000000", "error": "frameLength"},
+    {"from": "hello", "at": 0, "hex": "fdff0300", "error": "frameLength"},
+    {"from": "hello", "at": 4, "hex": "00", "error": "magic"},
+    {"from": "hello", "at": 16, "hex": "01", "error": "scope"},
+    {"from": "open", "at": 10, "hex": "ff00", "error": "requestKind"},
+    {"from": "pool", "at": 34, "hex": "01", "error": "reserved"},
+    {"from": "pool", "at": 42, "hex": "1200", "error": "waylandHeader"},
+    {"from": "pool", "at": 52, "hex": "0200", "error": "fdDirectionOrOpcode"},
+    {"from": "polled", "at": 44, "hex": "34000000", "error": "trailingBytes"},
+    {"from": "polled", "truncate": 1, "error": "truncated"},
+    {"from": "pixels", "at": 32, "hex": "0800", "error": "pixelStatus"},
+    {"from": "pixels", "at": 36, "hex": "01c00300", "error": "fieldRange"},
+    {"from": "clipboardBytes", "at": 36, "hex": "0100", "error": "clipboardFlags"},
+    {"from": "clipboardBytes", "at": 32, "hex": "00001000", "error": "clipboardRange"},
+    {"from": "welcome", "at": 28, "hex": "0200", "error": "errorPayload"}
+  ],
+  "streams": [
+    {"frames": ["hello", "open", "pool", "poll", "pixels", "close"], "maxRead": 1},
+    {"frames": ["welcome", "opened", "poolAccepted", "polled", "pixelsAccepted", "closed"], "maxRead": 5},
+    {"frames": ["welcome", "opened", "poolAccepted", "polled", "pixelsAccepted", "closed"], "maxRead": 4096}
+  ],
+  "traces": [
+    {"exchanges": [["hello", "welcome"], ["open", "opened"], ["pool", "poolAccepted"], ["poll", "polled"], ["pixels", "pixelsAccepted"], ["close", "closed"]]},
+    {"exchanges": [["newMajorHello", "versionMismatch"]]},
+    {"exchanges": [["hello", "welcome"], ["open", "opened"], ["pool", "poolAccepted"]], "reject": ["oldEpochPoll", "polled"], "error": "staleEpoch"},
+    {"exchanges": [["hello", "welcome"], ["open", "opened"], ["pool", "poolAccepted"], ["poll", "polled"]], "reject": ["shortPixels", "pixelsAccepted"], "error": "pixelReplyLength"},
+    {"exchanges": [["hello", "welcome"], ["open", "opened"], ["pool", "poolAccepted"], ["poll", "polled"], ["pixels", "pixelsAccepted"], ["close", "closed"]], "reject": ["reopenUsedId", "reopenOk"], "error": "clientReuse"},
+    {"exchanges": [["hello", "welcome"], ["open", "opened"], ["pool", "poolAccepted"], ["poll", "polled"], ["pixels", "pixelsAccepted"], ["close", "closed"]], "reject": ["afterClosePoll", "staleClosedEvent"], "error": "closedClientEvent"},
+    {"exchanges": [["hello", "softwareOnlyWelcome"], ["open", "opened"]], "reject": ["unnegotiatedClipboard", "poolAccepted"], "error": "unnegotiatedFeature"}
+  ],
+  "buffers": [
+    {"name": "argbRows", "args": [4096, 0, 16, 16, 64, 0], "spanBytes": 1024},
+    {"name": "paddedStride", "args": [4096, 0, 8, 8, 64, 1], "spanBytes": 512},
+    {"name": "exactPoolEnd", "args": [4096, 3072, 16, 16, 64, 1], "spanBytes": 1024},
+    {"name": "pastPoolEnd", "args": [4096, 3076, 16, 16, 64, 1], "spanBytes": null},
+    {"name": "u64Overflow", "args": [4096, "0xfffffffffffffffc", 16, 16, 64, 1], "spanBytes": null},
+    {"name": "negativeOffset", "args": [4096, -4, 16, 16, 64, 0], "spanBytes": null},
+    {"name": "shortStride", "args": [4096, 0, 16, 16, 60, 0], "spanBytes": null},
+    {"name": "badAlignment", "args": [4096, 1, 16, 16, 64, 0], "spanBytes": null},
+    {"name": "badFormat", "args": [4096, 0, 16, 16, 64, 2], "spanBytes": null},
+    {"name": "exactBufferLimit", "args": [67108864, 0, 8192, 2048, 32768, 0], "spanBytes": 67108864},
+    {"name": "bufferQuota", "args": [134217728, 0, 8192, 2049, 32768, 0], "spanBytes": null}
+  ]
+}

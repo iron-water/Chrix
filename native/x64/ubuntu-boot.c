@@ -242,12 +242,14 @@ static int probe_merged_root(void){
 int main(void){if(getpid()!=1)return 126;dir("/dev");mountfs("devtmpfs","/dev","devtmpfs",MS_NOSUID,NULL);if(access("/dev/fuse",F_OK)==0)(void)chmod("/dev/fuse",0666);int con=open("/dev/hvc0",O_RDWR);if(con<0)fail("guest console");for(int i=0;i<3;i++)if(dup2(con,i)<0)fail("dup");if(con>2)close(con);
     dir("/proc");dir("/sys");dir("/lower");dir("/data");dir("/newroot");mountfs("proc","/proc","proc",MS_NOSUID|MS_NODEV|MS_NOEXEC,NULL);mountfs("sysfs","/sys","sysfs",MS_NOSUID|MS_NODEV|MS_NOEXEC,NULL);
     char cmd[512]={0},slot[8]={0};FILE *fp=fopen("/proc/cmdline","r");if(!fp||!fgets(cmd,sizeof(cmd),fp))fail("cmdline");fclose(fp);
-    int sysinit=0,early=0,rw=0,net=0,force_safe=0,force_discard=0,storage_resize=0,job=access("/job",R_OK)==0;
+    int sysinit=0,early=0,rw=0,net=0,wayland=0,audio=0,virgl=0,force_safe=0,force_discard=0,storage_resize=0,job=access("/job",R_OK)==0;
     char host[64]="NaiLoong";
     for(char *s=strtok(cmd," \n");s;s=strtok(NULL," \n")){
         if(!strcmp(s,"chrix.init=systemd"))sysinit=1;
         if(!strcmp(s,"chrix.early-agent=1"))early=1;
         if(!strcmp(s,"chrix.net=ipv4"))net=1;
+        if(!strcmp(s,"chrix.wayland=1"))wayland=1;if(!strcmp(s,"chrix.audio=1"))audio=1;
+        if(!strcmp(s,"chrix.virgl=1"))virgl=1;
         if(!strcmp(s,"chrix.safe=1"))force_safe=1;
         if(!strcmp(s,"chrix.overlay=discard"))force_discard=1;
         if(!strcmp(s,"chrix.storage=resize"))storage_resize=1;
@@ -288,9 +290,19 @@ int main(void){if(getpid()!=1)return 126;dir("/dev");mountfs("devtmpfs","/dev","
     if(access("/chrix-host",R_OK)==0){dir("/newroot/usr/local/bin");copy("/chrix-host","/newroot/usr/local/bin/chrix-host",0755);}
     if(access("/chrix-shm",R_OK)==0){dir("/newroot/usr/local/bin");copy("/chrix-shm","/newroot/usr/local/bin/chrix-shm",0755);}
     if(access("/chrix-compute",R_OK)==0){dir("/newroot/usr/local/bin");copy("/chrix-compute","/newroot/usr/local/bin/chrix-compute",0755);}
+    if(wayland&&!safe_reason&&access("/chrix-wayland-relay",X_OK)==0){
+        copy("/chrix-wayland-relay","/newroot/usr/local/lib/chrix/chrix-wayland-relay",0755);
+        copy("/wayland-xterm","/newroot/usr/local/lib/chrix/wayland-xterm",0755);
+        if(virgl&&access("/chrix-virgl-relay",X_OK)==0)
+            copy("/chrix-virgl-relay","/newroot/usr/local/lib/chrix/chrix-virgl-relay",0755);
+    }
+    if(audio&&!safe_reason&&access("/chrix-audio",X_OK)==0){
+        copy("/chrix-audio","/newroot/usr/local/lib/chrix/chrix-audio",0755);
+        copy("/chrix-audio-init.sh","/newroot/usr/local/lib/chrix/chrix-audio-init.sh",0755);
+    }
     if(job)copy("/job","/newroot/usr/local/lib/chrix/job",0600);
     if(sysinit)local_policy();
-    if(sysinit&&!safe_reason){dir("/newroot/etc/systemd/system/multi-user.target.wants");enable("chrix-agent");enable("chrix-services");}
+    if(sysinit&&!safe_reason){dir("/newroot/etc/systemd/system/multi-user.target.wants");enable("chrix-agent");enable("chrix-services");if(wayland&&access("/chrix-wayland.service",R_OK)==0)enable("chrix-wayland");if(audio&&access("/chrix-audio.service",R_OK)==0)enable("chrix-audio");}
     if(sysinit&&!safe_reason){dir("/newroot/etc/cloud");int disabled=open("/newroot/etc/cloud/cloud-init.disabled",O_CREAT|O_NOFOLLOW|O_CLOEXEC|O_WRONLY,0644);if(disabled<0)fail("local cloud policy");close(disabled);
         dir("/newroot/etc/systemd/system-generators");if(symlink("/dev/null","/newroot/etc/systemd/system-generators/cloud-init-generator")&&errno!=EEXIST)fail("local cloud generator policy");
         dir("/newroot/etc/systemd/system/console-setup.service.d");copy("/serial-console.conf","/newroot/etc/systemd/system/console-setup.service.d/chrix-console.conf",0644);}

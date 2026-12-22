@@ -18,8 +18,8 @@ internal sealed class Dma
     internal ushort U16(ulong p){Range(p,2);return test!=null?BinaryPrimitives.ReadUInt16LittleEndian(test.AsSpan((int)p)):(ushort)Marshal.ReadInt16(Addr(p));}
     internal uint U32(ulong p){Range(p,4);return test!=null?BinaryPrimitives.ReadUInt32LittleEndian(test.AsSpan((int)p)):(uint)Marshal.ReadInt32(Addr(p));}
     internal ulong U64(ulong p){Range(p,8);return test!=null?BinaryPrimitives.ReadUInt64LittleEndian(test.AsSpan((int)p)):(ulong)Marshal.ReadInt64(Addr(p));}
-    internal void W16(ulong p,ushort v){Range(p,2);if(test!=null)BinaryPrimitives.WriteUInt16LittleEndian(test.AsSpan((int)p),v);else Marshal.WriteInt16(Addr(p),(short)v);}
-    internal void W32(ulong p,uint v){Range(p,4);if(test!=null)BinaryPrimitives.WriteUInt32LittleEndian(test.AsSpan((int)p),v);else Marshal.WriteInt32(Addr(p),(int)v);}
+    internal void W16(ulong p,ushort v){Range(p,2);if(test!=null)BinaryPrimitives.WriteUInt16LittleEndian(test.AsSpan((int)p),v);else Marshal.WriteInt16(Addr(p),(short)v);OnWrite?.Invoke(p,2);}
+    internal void W32(ulong p,uint v){Range(p,4);if(test!=null)BinaryPrimitives.WriteUInt32LittleEndian(test.AsSpan((int)p),v);else Marshal.WriteInt32(Addr(p),(int)v);OnWrite?.Invoke(p,4);}
     internal void Copy(ulong p,byte[] b,int off,int n,bool toGuest){if(!toGuest&&IsZeroRead(p,(uint)n)){Array.Clear(b,off,n);return;}Range(p,(uint)n);if(test!=null){if(toGuest)Buffer.BlockCopy(b,off,test,(int)p,n);else Buffer.BlockCopy(test,(int)p,b,off,n);}else if(toGuest)Marshal.Copy(b,off,Addr(p),n);else Marshal.Copy(Addr(p),b,off,n);if(toGuest&&n>0)OnWrite?.Invoke(p,n);}
 }
 internal readonly record struct Segment(ulong Address,int Size,bool Write);

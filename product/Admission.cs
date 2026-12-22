@@ -20,15 +20,15 @@ internal static class Admission
     internal const int UnitMiB = 128;
     internal const int PerGuestOverheadMiB = 768;
     internal const int MinGuestRamMiB = 48;
-    // 1536 MiB stays the ARM64 ceiling and the value admission guidance reports, so every
-    // recommended/default size is unchanged. Explicit x64 (amd64) configuration may go to 8 GiB.
+    // Guidance and the demand-paging threshold stay at 1536 MiB. This is not the
+    // explicit configuration ceiling. Keep the legacy x64 status field for callers.
     internal const int MaxGuestRamMiB = 1536;
-    internal const int MaxGuestRamMiBAmd64 = 8192;
+    internal const int MaxSupportedGuestRamMiB = 8192;
+    internal const int MaxGuestRamMiBAmd64 = MaxSupportedGuestRamMiB;
 
-    // Architecture is "arm64" or "amd64" (Workspace.Assets.Architecture); only amd64 is raised.
-    internal static int MaxGuestRamMiBFor(string? arch) => arch == "amd64" ? MaxGuestRamMiBAmd64 : MaxGuestRamMiB;
-    // Win64 machine ids used by the broker/worker handoff: 62 = amd64, 183 = arm64.
-    internal static int MaxGuestRamMiBForMachine(uint machine) => machine == 62u ? MaxGuestRamMiBAmd64 : MaxGuestRamMiB;
+    internal static int MaxGuestRamMiBFor(string? arch) => arch is "amd64" or "arm64" ? MaxSupportedGuestRamMiB : MaxGuestRamMiB;
+    // Guest machine ids used by the broker/worker handoff: 62 = amd64, 183 = arm64.
+    internal static int MaxGuestRamMiBForMachine(uint machine) => machine is 62u or 183u ? MaxSupportedGuestRamMiB : MaxGuestRamMiB;
 
     [StructLayout(LayoutKind.Sequential)]struct Memory {internal uint Size,Load;internal ulong Total,Available,Commit,CommitAvailable,Virtual,VirtualAvailable,Extended;}
     [DllImport("kernel32",SetLastError=true)]static extern bool GlobalMemoryStatusEx(ref Memory status);
@@ -88,7 +88,7 @@ internal static class Admission
         ulong overhead = (ulong)PerGuestOverheadMiB << 20;
         ulong bytes = (ulong)ram << 20, requested = bytes + overhead;
         // Keep full commit and user quota for the worst case. For the reserved
-        // x64 aperture require 75% resident headroom, including the original
+        // RAM aperture require 75% resident headroom, including the original
         // 1536 MiB minimum. Large pages need the whole arena up front.
         ulong resident = demandPaged && ram > MaxGuestRamMiB
             ? Math.Max((ulong)MaxGuestRamMiB << 20, bytes * 3 / 4) : bytes;

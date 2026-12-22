@@ -48,7 +48,7 @@ Expect **`after` in `task-now`** and **`before` in `task-then`**. Each child run
 .\chrix.exe live drop task-then
 ```
 
-Live mode requires an amd64 guest without host shares, port forwards or extra host grants. Restore retains guest tasks and listening sockets, resets established TCP streams and rotates the boot ID. Checkpoints contain sensitive RAM and disk contents. Keep them on the original machine under the same Windows user with a matching runtime. [Live machine guide](https://github.com/iron-water/Chrix/wiki/Live-Machine)
+Live checkpoints on amd64 and ARM64 can include authorized 9P shares, forwarded ports and host grants. Restore verifies directory identity and reissues grants. Forks share the host directory and need a new host port. Use [the live contract](api/live-v1/README.md) for conflict handling. Restore retains guest tasks and listening sockets, resets established TCP streams and rotates the boot ID. Checkpoints contain sensitive RAM and disk contents. Use them on the original machine, under the same Windows user, with the same guest architecture and a matching runtime. [Live machine guide](https://github.com/iron-water/Chrix/wiki/Live-Machine)
 
 ## Choose a workflow
 
@@ -59,18 +59,20 @@ Live mode requires an amd64 guest without host shares, port forwards or extra ho
 | Move files | `upload demo .\in.txt /tmp/in.txt` | `upload` and `download` stream to a new destination. Host directory sharing is a separate grant. |
 | Copy a stopped disk | `snapshot demo clean` then `restore demo clean demo-copy` | New environment with disk contents. Running processes require the live workflow. |
 | Install packages or run services | [Linux software guide](tests/software/README.md) | Check guest architecture, distribution and image prerequisites. |
-| Embed Chrix | [Python](sdk/python/README.md) · [Node.js](sdk/js/README.md) · [Browser](sdk/browser/README.md) | The Windows SDKs use a local broker. Portable Node and browser execution use Wasm. |
+| Embed Chrix | [Python](sdk/python/README.md) · [Node.js](sdk/js/README.md) · [Browser](sdk/browser/README.md) | The Windows SDKs connect to chrixd. Portable Node and browser execution use Wasm. |
 | Integrate an agent | [CLI and SDK examples](https://github.com/iron-water/Chrix/wiki/CLI-and-SDK) · [FuFuCode](https://github.com/iron-water/Chrix/wiki/FuFuCode-Integration) | Opt-in adapters for guest execution, cancellation, workspace history and Git changes. |
 
 ## How it works
 
-The [CLI and broker](product/) own host policy and disk handles. Each environment runs its kernel, devices and user execution engine in a separate [Worker](native/g3/). Guest Linux processes share that Worker. The optional network helper runs on the broker side.
+The CLI, MCP server, [SDKs](sdk/) and [desktop application](ui/Chrix.Desktop/) connect to the per-user [chrixd service](product/Daemon/) through [Machine API v1](api/machine-v1/). The service owns the catalog and connects to each machine’s broker. A capability handshake selects the available features. The [Docker endpoints](api/docker-v1/) keep separate state. `chrix-engine` uses guest dockerd and `chrix` uses host-managed placement. Each environment runs its kernel, devices and user execution engine in a separate [Worker](native/g3/). Guest Linux processes share that Worker. The optional network helper runs on the broker side.
 
 | Execution path | Development coverage | Limits |
 | --- | --- | --- |
 | Linux amd64 on Windows x64 | Ubuntu with glibc, Alpine with musl, Node/npm, systemd and [SMP](tests/smp/README.md) | 1–8 vCPUs, up to 8192 MiB subject to host admission. Live and cold recovery. |
-| Linux ARM64 on Windows x64 | Ubuntu, Alpine, Debian and selected [in-guest container tests](tests/oci/README.md) | Requires ARM64 assets. Up to 1536 MiB. Cold recovery only on Windows. |
+| Linux ARM64 compatibility layer on Windows x64 | Ubuntu, Alpine, Debian and selected [in-guest container tests](tests/oci/README.md) | Requires ARM64 assets. Live checkpoint, fork, restore and cancellation were tested with two vCPUs and 4 GiB. Both Docker modes require matching container assets. |
 | Browser and portable Node | Local Wasm CPU, separate storage and checkpoint format | No snapshot interchange with the Windows Worker. Mobile browsers remain unqualified. |
+
+ARM64 aims for the same features as amd64, without a performance parity target. Windows on Arm is not supported. An A64-to-x64 JIT frontend is deferred unless Android support is pursued.
 
 The [amd64 engine](native/x64/) translates guest instructions into checked host code using [DynJIT](tools/aot/aot_dynjit.h). Code pages are writable during emission and executable after publication. Guest memory accesses go through a software MMU. Kernel mapping hints and frame generations invalidate stale translations. A [broker cache](native/g3/jitcache-broker.hpp) can reuse translations across runs. The C# interpreter, IL blocks, HostMath and matching offline AOT remain available as fallbacks. [Architecture](https://github.com/iron-water/Chrix/wiki/Architecture)
 
@@ -87,11 +89,17 @@ dotnet run --project tests/live/codec/HotSnapshotCodec.Tests.csproj -c Release
 
 For a bootable directory, [the packaging script](tools/chrix-build.ps1) also needs the native toolchain, kernel and matching image inputs. The repository uses Python, MSVC C17/C++20 and optionally Go 1.27 for networking. The [build guide](https://github.com/iron-water/Chrix/wiki/Build-and-Test) covers input paths, `-RequireComplete` and package-level tests. The [codec suite](tests/live/codec/README.md) exercises the snapshot record in memory. [Lifecycle](tests/live/live_machine_test.py) and [busy fork](tests/live/busy_fork.py) tests run a real guest.
 
-**FuFuCode** requires a host build with the [registration hooks](integrations/FuFuCode/Host/README.md), `FUFUCODE_CHRIX=1` and a [managed workspace](integrations/FuFuCode/Workspace/README.md) with `provider` set to `chrix`. Only sessions in the managed view use [guest commands](integrations/FuFuCode/Shell/README.md). A mapping error there fails the command without launching a Windows shell.
+To check ARM64 live recovery and 4 GiB boot, point `--cli` at a matching P8 runtime package with ARM64 guest assets:
+
+```powershell
+python -B tests/live/live_machine_test.py --cli .\package\chrix.exe --arch arm64 --cpus 2 --ram 4096
+```
+
+**FuFuCode** loads the Chrix provider from `ext/chrix/` in the host checkout. Select `chrix` for a managed workspace with a registered NTFS projection pool. A bound session runs commands in the verified Linux instance and rejects stale bindings. Other sessions keep their existing command runner. See the [provider contract](api/provider-v1/README.md) and [end-to-end test](tests/provider-v1/e2e/run.py).
 
 ## What has been tested
 
-The development baseline [568690b](https://github.com/iron-water/Chrix/commit/568690ba1217f946214b376301e71c1443dc9cec) passed local tests for guest process recovery, independent child writes, cancellation and damaged checkpoint rejection. Eight-vCPU compile workloads ran with 4 and 8 GiB. The [performance matrix](tests/perf-matrix/README.md) and [agent operations](tests/agent-ops/README.md) track separate workloads. Formal G5 performance qualification, clean-host testing with virtualization disabled, independent security review and redistribution review remain open. [Security and limitations](https://github.com/iron-water/Chrix/wiki/Security-and-Limitations)
+The amd64 development baseline [568690b](https://github.com/iron-water/Chrix/commit/568690ba1217f946214b376301e71c1443dc9cec) passed local tests for guest process recovery, independent child writes, cancellation and damaged checkpoint rejection. Eight-vCPU compile workloads ran with 4 and 8 GiB. The [performance matrix](tests/perf-matrix/README.md) and [agent operations](tests/agent-ops/README.md) track separate workloads. Formal G5 performance qualification, clean-host testing with virtualization disabled, independent security review and redistribution review remain open. [Security and limitations](https://github.com/iron-water/Chrix/wiki/Security-and-Limitations)
 
 [Local measurements](https://github.com/iron-water/Chrix/wiki/Performance) include the three npm timing pairs and a four-vCPU live fork. [Clean-host checks](tests/clean-host/checks.md) and [bundle inputs](tests/public-build/inputs.md) describe the remaining host and packaging requirements.
 

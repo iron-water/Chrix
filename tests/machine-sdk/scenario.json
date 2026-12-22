@@ -1,0 +1,193 @@
+{
+  "version": 1,
+  "description": "Unified Machine API v1 SDK parity acceptance. One seed, one ordered operation list and one assertion set are shared by the .NET, Python and Node drivers; tests/machine-sdk/run.py runs all three against the same isolated fake pipe (all + none capabilities) or a real chrixd pipe (--pipe), validates each SDK against these assertions and requires the three normalized observations to be identical. Volatile values (instanceId, subscriptionId, event cursor) are observed only through shapes/matches so the three drivers stay comparable.",
+  "seed": {
+    "machinePrefix": "msdk",
+    "payloadSeed": "chrix-machine-sdk-parity-v1",
+    "payloadAlgorithm": "payload[i] = SHA256(UTF8(payloadSeed + ':' + decimal(i // 32)))[i % 32], i = 0..payloadBytes-1",
+    "payloadBytes": 65536,
+    "payloadSha256": "0f9290e0d35e11413324454e533652b275be5f3e83774a345b1771b49b0c0466",
+    "echoText": "msdk-echo",
+    "filePath": "/tmp/msdk-seed.bin",
+    "cancelSleepSeconds": 30,
+    "cancelLocalTimeoutMs": 800,
+    "cancelLocalDelayMs": 150,
+    "cancelPollSeconds": 8,
+    "eventWaitSeconds": 5,
+    "ioTimeoutSeconds": 30
+  },
+  "steps": [
+    { "id": "handshake", "requires": null },
+    { "id": "create", "requires": null },
+    { "id": "create_duplicate", "requires": null },
+    { "id": "observe_second_client", "requires": null },
+    { "id": "expected_id_stale", "requires": null },
+    { "id": "exec_echo_stream", "requires": null },
+    { "id": "exec_cat_stream", "requires": null },
+    { "id": "exec_stderr_stream", "requires": null },
+    { "id": "fs_roundtrip", "requires": "guestFs" },
+    { "id": "errors_surface", "requires": null },
+    { "id": "events_observe", "requires": "events" },
+    { "id": "start_again", "requires": null },
+    { "id": "cancel_cross", "requires": null },
+    { "id": "cancel_local", "requires": null },
+    { "id": "capability_gates", "requires": null },
+    { "id": "cleanup", "requires": null }
+  ],
+  "gates": [
+    {
+      "id": "spawn",
+      "method": "exec.spawn",
+      "params": { "name": "$machine", "argv": ["/bin/true"] },
+      "requires": "execAsync"
+    },
+    {
+      "id": "fs_stat",
+      "method": "fs.stat",
+      "params": { "name": "$machine", "path": "/" },
+      "requires": "guestFs"
+    },
+    {
+      "id": "snapshot_list",
+      "method": "snapshot.list",
+      "params": { "name": "$machine" },
+      "requires": "snapshots"
+    },
+    {
+      "id": "events_subscribe",
+      "method": "events.subscribe",
+      "params": {},
+      "requires": "events"
+    },
+    {
+      "id": "pty_open",
+      "method": "pty.open",
+      "params": { "name": "$machine", "cols": 80, "rows": 24, "stdin": "zz-stream", "stdout": "zz-stream" },
+      "requires": "pty"
+    },
+    {
+      "id": "create_arm64",
+      "method": "machine.create",
+      "params": { "name": "$machine-arm", "arch": "arm64" },
+      "requires": "arch.arm64"
+    },
+    {
+      "id": "create_live",
+      "method": "machine.create",
+      "params": { "name": "$machine-live", "live": true },
+      "requires": "liveFork"
+    }
+  ],
+  "gateExpectation": {
+    "missingErrorCode": -32003
+  },
+  "assertions": {
+    "handshake": {
+      "major": 1,
+      "capabilitiesUnique": true,
+      "capabilitiesStrings": true,
+      "repeatInitializeSame": true,
+      "pipeMatch": true
+    },
+    "create": {
+      "nameMatch": true,
+      "state": "stopped",
+      "instanceIdShape": true,
+      "archValid": true,
+      "cpusPositive": true,
+      "ramPositive": true,
+      "imageNonEmpty": true,
+      "liveBool": true
+    },
+    "create_duplicate": {
+      "errorCode": -32005
+    },
+    "observe_second_client": {
+      "state": "stopped",
+      "instanceIdMatch": true,
+      "listed": true,
+      "listIsArray": true
+    },
+    "expected_id_stale": {
+      "staleErrorCode": -32005,
+      "stateAfterStale": "stopped",
+      "startedState": "running",
+      "instanceIdMatch": true
+    },
+    "exec_echo_stream": {
+      "exit": 0,
+      "stdoutText": "msdk-echo\n",
+      "stdoutBytes": 10,
+      "streamEof": true
+    },
+    "exec_cat_stream": {
+      "exit": 0,
+      "bytesIn": 65536,
+      "bytesOut": 65536,
+      "sha256": "0f9290e0d35e11413324454e533652b275be5f3e83774a345b1771b49b0c0466",
+      "streamEof": true
+    },
+    "exec_stderr_stream": {
+      "exit": 0,
+      "stdoutText": "out",
+      "stderrText": "err",
+      "stdoutEof": true,
+      "stderrEof": true
+    },
+    "fs_roundtrip": {
+      "bytesWritten": 65536,
+      "statKind": "file",
+      "statSizeBytes": 65536,
+      "bytesRead": 65536,
+      "bytesOut": 65536,
+      "sha256": "0f9290e0d35e11413324454e533652b275be5f3e83774a345b1771b49b0c0466",
+      "streamEof": true
+    },
+    "errors_surface": {
+      "unknownMethod": -32601,
+      "unknownMachine": -32004,
+      "missingRequired": -32602,
+      "extraParam": -32602
+    },
+    "events_observe": {
+      "subscriptionShape": true,
+      "headSeqDecimal": true,
+      "headEpochShape": true,
+      "notified": true,
+      "notifiedKind": "machine.stopped",
+      "notifiedNameMatch": true,
+      "subscriptionMatch": true,
+      "otherClientNotifications": 0,
+      "unsubscribeEmpty": true,
+      "unsubscribeAgainCode": -32004,
+      "stopState": "stopped"
+    },
+    "start_again": {
+      "state": "running",
+      "instanceIdMatch": true
+    },
+    "cancel_cross": {
+      "cancelAck": true,
+      "exitSignalRange": true,
+      "runFailed": false,
+      "cancelAfterCompletion": false,
+      "cancelUnknownCode": -32004,
+      "usableAfter": "running"
+    },
+    "cancel_local": {
+      "localCancelled": true,
+      "usableAfter": true
+    },
+    "capability_gates": {
+      "allGatesMatchCapabilities": true
+    },
+    "cleanup": {
+      "stopState": "stopped",
+      "deleted": true,
+      "getAfterDeleteCode": -32004,
+      "listedAfterDelete": false,
+      "listOk": true,
+      "closed": true
+    }
+  }
+}

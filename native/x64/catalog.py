@@ -54,7 +54,10 @@ def gener():
                                 short=bytes.fromhex(pp+esc)+bytes((op,modrm));j=Decoder(64,short+b'\0').decode()
                                 if j.code==i.code and j.len==len(short)+imm:b=short;break
                             implicit=1 if name.startswith(('PCMPISTRM','PCMPESTRM')) else 2 if name.startswith(('PCMPISTRI','PCMPESTRI')) else 0
-                            alignment=16 if sz==16 and not name.startswith(('MOVUPS','MOVUPD','MOVDQU','LDDQU')) else 0
+                            # Intel SDM Vol. 2A, Type 4 exceptions. The four SSE4.2 string
+                            # comparisons permit unaligned m128, including their REX.W forms.
+                            unaligned=('MOVUPS','MOVUPD','MOVDQU','LDDQU','PCMPESTRI','PCMPESTRM','PCMPISTRI','PCMPISTRM')
+                            alignment=16 if sz==16 and not name.startswith(unaligned) else 0
                             key=(p<<20)|(mp<<18)|(op<<10)|(w<<9)|(g<<1)|mem
                             mm=int(K.MM_REG in kinds or K.MM_RM in kinds or K.MM_OR_MEM in kinds)
                             forms[key]=(name,b.hex(),imm,reg,rm,sz,rw,alignment,mask(i.rflags_modified),implicit,max(features[f] for f in i.cpuid_features()),mm)

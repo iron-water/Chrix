@@ -30,13 +30,15 @@ internal sealed partial class Semantics
     internal ulong ReadGuest(ulong a,ulong n)=>Mem.Read(a,(int)n);
     internal void WriteGuest(ulong a,ulong n,ulong v)=>Mem.Write(a,(int)n,v);
     internal void ProbeGuest(ulong a,ulong access)=>Mem.Translate(a,(Access)access);
-    // UP atomic RMW uses bounded private staging; never place a host address in generated semantics.
+    // The standalone G2 UP oracle uses bounded private staging. G3 must dispatch
+    // every RMW to its checked atomic backend; never silently stage a shared write.
     internal ulong BeginRmw(ulong a,ulong n){
+        if(Mem.Ram.Arm64!=null)throw new InvalidDataException("G3 ARM64 atomic missed checked dispatch");
         if(n is not (1 or 2 or 4 or 8 or 16)||rmwBytes!=0||(a&(n-1))!=0)throw new InvalidDataException("bad RMW");
         Mem.Translate(a,Access.Write); rmwAddress=a;
         Put8(Rmw,Mem.Read(a,(int)Math.Min(n,8)));if(n==16)Put8(Rmw+8,Mem.Read(a+8,8));rmwBytes=(int)n;return Rmw;
     }
     internal void FinishRmw(){if(rmwBytes==0)return;Mem.Write(rmwAddress,Math.Min(8,rmwBytes),U64(Rmw));if(rmwBytes==16)Mem.Write(rmwAddress+8,8,U64(Rmw+8));rmwBytes=0;}
     internal void DiscardScratch(){Global0=StackTop;rmwBytes=0;}
-    internal void InvalidateCode(ulong va){/* UP: the JIT validates the actual instruction at every execution, including physical aliases. */}
+    internal void InvalidateCode(ulong va){if(Mem.Ram.Arm64!=null)Mem.InvalidateGuestCode(va);}
 }

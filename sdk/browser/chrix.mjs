@@ -2,8 +2,26 @@
 // Local-only frontend. The Web Worker executes the kernel; no bridge to a host process.
 import {GuestHttpEndpoint} from './guest-http.mjs';
 import {uploadFile,downloadFile} from './files.mjs';
+
+// Machine API v1 subset handshake for the local Wasm backends. These names are
+// the parts of the shared interface this backend actually provides; no daemon
+// capability (guestFs, snapshots, pty, liveFork, ...) is claimed because the
+// named-pipe Machine API method groups are not implemented here.
+export const MACHINE_PROTOCOL_MAJOR=1;
+const WASM_COMMON=Object.freeze(['arch.arm64','wasm.run','wasm.files','wasm.snapshot','wasm.guestHttp']);
+export const WASM_BROWSER_CAPABILITIES=Object.freeze([...WASM_COMMON,'wasm.browser','wasm.console']);
+export const WASM_PORTABLE_CAPABILITIES=Object.freeze([...WASM_COMMON,'wasm.portable']);
+export function wasmHandshake(backend,{major=MACHINE_PROTOCOL_MAJOR}={}){
+  if(major!==MACHINE_PROTOCOL_MAJOR)throw Object.assign(new Error(`unsupported Machine API major ${major}; this Wasm backend implements ${MACHINE_PROTOCOL_MAJOR}`),{code:-32002});
+  if(backend!=='browser'&&backend!=='portable')throw new TypeError('unknown Wasm backend');
+  return {major:MACHINE_PROTOCOL_MAJOR,capabilities:[...(backend==='browser'?WASM_BROWSER_CAPABILITIES:WASM_PORTABLE_CAPABILITIES)]};
+}
+
 export class BrowserMachine extends EventTarget{
   #epoch=0;
+  get capabilities(){return WASM_BROWSER_CAPABILITIES;}
+  supports(name){return WASM_BROWSER_CAPABILITIES.includes(name);}
+  async initialize(params={}){return wasmHandshake('browser',params);}
   constructor(){super();this.worker=new Worker(new URL('./worker.mjs',import.meta.url),{type:'module',name:'Chrix local Linux'});this.seq=0;this.pending=new Map();this.closed=false;
     this.worker.onmessage=({data})=>{if(data.event){this.dispatchEvent(new CustomEvent(data.event,{detail:data.data}));return;}const item=this.pending.get(data.id);if(!item)return;this.pending.delete(data.id);clearTimeout(item.timer);if(data.error)item.fail(new Error(data.error));else item.ok(data.answer);};
     this.worker.onerror=e=>this.close(new Error(e.message||'browser worker failed'));

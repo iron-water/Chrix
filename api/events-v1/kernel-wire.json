@@ -1,0 +1,46 @@
+{
+  "contract": "Chrix P7 kernel event batch",
+  "major": 1,
+  "magicAscii": "CHRXEVT1",
+  "byteOrder": "littleEndian",
+  "headerBytes": 48,
+  "recordBytes": 32,
+  "maxRecords": 8,
+  "maxBatchBytes": 304,
+  "maxPendingBatchesPerRun": 64,
+  "maxVcpus": 8,
+  "maxWritePrefixes": 8,
+  "maxWritePrefixUtf8Bytes": 256,
+  "maxResolvedPathBytes": 4096,
+  "header": [
+    {"offset": 0, "name": "magic", "type": "bytes8"},
+    {"offset": 8, "name": "major", "type": "u16"},
+    {"offset": 10, "name": "headerBytes", "type": "u16"},
+    {"offset": 12, "name": "recordBytes", "type": "u16"},
+    {"offset": 14, "name": "count", "type": "u16"},
+    {"offset": 16, "name": "vcpuId", "type": "u32"},
+    {"offset": 20, "name": "reserved", "type": "u32", "const": 0},
+    {"offset": 24, "name": "captureRevision", "type": "u64"},
+    {"offset": 32, "name": "first", "type": "u64"},
+    {"offset": 40, "name": "through", "type": "u64"}
+  ],
+  "record": [
+    {"offset": 0, "name": "sourceSeq", "type": "u64"},
+    {"offset": 8, "name": "kind", "type": "u8"},
+    {"offset": 9, "name": "family", "type": "u8"},
+    {"offset": 10, "name": "peerScope", "type": "u8"},
+    {"offset": 11, "name": "reserved8", "type": "u8", "const": 0},
+    {"offset": 12, "name": "pid", "type": "u32"},
+    {"offset": 16, "name": "prefixIndex", "type": "u16"},
+    {"offset": 18, "name": "reserved16", "type": "u16", "const": 0},
+    {"offset": 20, "name": "reserved32", "type": "u32", "const": 0},
+    {"offset": 24, "name": "bytesWritten", "type": "u64"}
+  ],
+  "kinds": {
+    "kernel.exec": {"code": 1, "required": [], "zero": ["family", "peerScope", "prefixIndex", "bytesWritten"]},
+    "kernel.fileWrite": {"code": 2, "required": ["prefixIndex", "bytesWritten"], "zero": ["family", "peerScope"]},
+    "kernel.connect": {"code": 3, "required": ["family", "peerScope"], "zero": ["prefixIndex", "bytesWritten"]}
+  },
+  "families": {"ipv4": 4, "ipv6": 6},
+  "peerScopes": {"loopback": 1, "linkLocal": 2, "private": 3, "other": 4}
+}

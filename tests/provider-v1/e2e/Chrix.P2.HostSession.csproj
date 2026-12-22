@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <FuFuCodeRoot Condition="'$(FuFuCodeRoot)' == ''">$(MSBuildThisFileDirectory)../../../../FuFuCode</FuFuCodeRoot>
+    <AssemblyName>FuFuCode.Extensions.Chrix.Tests</AssemblyName>
+    <OutputType>Exe</OutputType>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="$(FuFuCodeRoot)/tests/FuFuCode.Host.Tests/FakeModelServer.cs" Link="FakeModelServer.cs" />
+    <Reference Include="$(ArtifactsPath)/bin/FuFuCode.Extensions.Chrix.Tests/release/*.dll"
+               Exclude="$(ArtifactsPath)/bin/FuFuCode.Extensions.Chrix.Tests/release/FuFuCode.Extensions.Chrix.Tests.dll" />
+  </ItemGroup>
+</Project>

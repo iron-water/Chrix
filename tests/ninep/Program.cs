@@ -183,5 +183,6 @@ internal static partial class Program
         RootIdentity(args[0]);
         RequestEffects(args[0]); QidBudget(args[0]); ShortReplies(args[0]);
         LargeMsize(args[0]); LengthEdits(args[0]); EditorSave(args[0]); Stage6(args[0]);
+        LiveShareRoundTrip(args[0]); LiveShareIdentity(args[0]);
     }
 }

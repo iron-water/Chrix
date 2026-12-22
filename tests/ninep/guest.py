@@ -85,7 +85,10 @@ def run(bundle):
                     time.sleep(0.5)
 
                 def guest(command):
-                    return cli('exec', name, command).stdout.strip()
+                    # ARM64 cold Python imports can exceed the interactive CLI default.
+                    # Keep the four-second readiness checks and all file assertions separate.
+                    args = ('--timeout', '120') if command.startswith('python3 ') else ()
+                    return cli('exec', name, command, *args).stdout.strip()
 
                 check(guest('. /etc/os-release; echo "$ID $VERSION_ID"; uname -m').splitlines() == ['ubuntu 26.04', 'aarch64'], 'wrong guest')
                 row = guest(f'grep " {mount} 9p " /proc/mounts').split()
@@ -137,7 +140,11 @@ def run(bundle):
                         if broker.poll() is None:  # only this invocation's broker/Job
                             broker.terminate()
                             broker.wait(timeout=15)
-        check(broker.returncode == 0 and '[broker] appContainer=true capabilities=0 jobLimit=1' in raw.read_text(encoding='utf-8', errors='replace'), 'worker shutdown/isolation record')
+        records = [line for line in raw.read_text(encoding='utf-8', errors='replace').splitlines()
+                   if line.startswith('[broker] ')]
+        expected = {'appContainer=true', 'capabilities=0', 'workerElevated=False', 'jobLimit=1'}
+        check(broker.returncode == 0 and len(records) == 1 and expected <= set(records[0].split()),
+              'worker shutdown/isolation record')
         results[grant] = ('resize, protected target refusal, temp-file replace and reopen verified in Ubuntu and Windows; revoked rename denied' if grant == 'rw' else 'mkdir, truncate and rename refused, witness unchanged') + '; fresh read denied after revoke'
         print('PASS', grant, results[grant], flush=True)
 

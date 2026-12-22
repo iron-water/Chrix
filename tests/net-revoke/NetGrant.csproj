@@ -1,4 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType><AssemblyName>chrix-net</AssemblyName><TargetFramework>net11.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
   <ItemGroup><Compile Include="../../native/g3/managed/Virtio.cs;../../native/g3/managed/Models.cs;../../native/g3/managed/NineP.cs;../../native/g3/managed/Net.cs;../../native/g3/managed/Rpc.cs" Link="Devices/%(Filename)%(Extension)" /></ItemGroup>
+  <ItemGroup><Compile Include="../../native/g3/managed/HotState.cs;../../native/g3/managed/KernelEvents.cs;../../native/g3/managed/ReplayWire.cs;../../native/g3/managed/Vsock.cs" Link="Devices/%(Filename)%(Extension)" /></ItemGroup>
+  <ItemGroup><Compile Include="../../native/g3/managed/WaylandResource.cs;../../native/g3/managed/AudioResource.cs;../../native/g3/managed/VirglResource.cs" Link="Devices/%(Filename)%(Extension)" /></ItemGroup>
 </Project>

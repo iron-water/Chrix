@@ -13,7 +13,7 @@ internal sealed partial class Cpu
     sealed record Form(int Id,int Imm,int Reg,int Rm,int Size,int Access,int Align,uint Flags,int Implicit,int Isa,bool Mmx,bool NoWait);
     sealed class Catalog {
         readonly Lazy<(Dictionary<int,Form> Simd,Dictionary<int,Form> X87,uint Cookie)> lazyTables;
-        internal uint Cookie=>0x35fed398u;
+        internal uint Cookie=>0x5fdd4946u;
         internal Dictionary<int,Form> Simd=>lazyTables.Value.Simd;
         internal Dictionary<int,Form> X87=>lazyTables.Value.X87;
         internal readonly int Isa;
@@ -23,7 +23,7 @@ internal sealed partial class Cpu
             lazyTables=new(()=>{
                 using var stream=typeof(Cpu).Assembly.GetManifestResourceStream("Chrix.X64.math-forms.tsv")??throw new InvalidDataException("missing x64 source catalog");using var rd=new StreamReader(stream,Encoding.ASCII);string text=rd.ReadToEnd().Replace("\r\n","\n");
                 uint ck=BinaryPrimitives.ReadUInt32LittleEndian(SHA256.HashData(Encoding.ASCII.GetBytes("CHRXMAT1\n"+text)));
-                if(ck!=0x35fed398u)throw new InvalidDataException("math-forms cookie mismatch");
+                if(ck!=Cookie)throw new InvalidDataException("math-forms cookie mismatch");
                 Dictionary<int,Form> simd=[],x87=[];Dictionary<string,int> s=[],x=[];int si=0,xi=0;
                 foreach(var line in text.Split('\n')){if(line==""||line.StartsWith('#'))continue;var f=line.Split(' ');int N(int i)=>int.Parse(f[i],CultureInfo.InvariantCulture);int key=Convert.ToInt32(f[1],16);
                     if(f[0]=="s"){string leaf=f[3]+":"+f[4];if(!s.TryGetValue(leaf,out int id)){id=si;s.Add(leaf,id);si+=N(4)==0?1:256;}

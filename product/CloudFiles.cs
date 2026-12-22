@@ -394,7 +394,7 @@ internal static class CloudFiles
             this.instanceId = instanceId;
             this.guestRoot = guestRoot.TrimEnd('/') is { Length: > 0 } trimmed ? trimmed : "/";
             this.plan = plan;
-            guest = new GuestWorkspaceClient("chrix-" + instanceId, this.guestRoot, cacheMs: 15000);
+            guest = new GuestWorkspaceClient(Workspace.Get(name, instanceId), this.guestRoot, cacheMs: 15000);
         }
 
         internal int Run()

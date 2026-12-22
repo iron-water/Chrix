@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using System.Text;
@@ -36,52 +35,83 @@ internal static class LiveCli
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
     static extern bool CreateProcessW(string executable,StringBuilder command,nint sa,nint ta,bool inherit,uint flags,nint environment,string? cwd,ref StartupInfo si,out ProcessInfo pi);
     [DllImport("kernel32.dll",ExactSpelling=true)]static extern bool CloseHandle(nint handle);
-    static Process Launch(string exe,Instance x,LiveOrigin? origin){
-        static string Id(string id)=>Guid.ParseExact(id,"N").ToString("N");
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]static extern uint WaitForSingleObject(SafeProcessHandle handle,uint milliseconds);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]static extern bool GetExitCodeProcess(SafeProcessHandle handle,out uint exitCode);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]static extern bool TerminateProcess(SafeProcessHandle handle,uint exitCode);
+
+    static SafeProcessHandle Launch(string exe,Instance x,out uint pid){
+        if(!LiveGrants.ValidId(x.Id))throw new InvalidDataException("invalid instance ID");
         var args=new StringBuilder().Append('"').Append(exe).Append('"');
         if(Path.GetFileNameWithoutExtension(exe).Equals("dotnet",StringComparison.OrdinalIgnoreCase))
             args.Append(" \"").Append(Path.Combine(AppContext.BaseDirectory,"chrix.dll")).Append('"');
-        args.Append(" live --serve ").Append(Workspace.Name(x.Name)).Append(' ').Append(Id(x.Id));
-        if(origin!=null)args.Append(' ').Append(Workspace.Name(origin.Parent)).Append(' ').Append(Id(origin.ParentId)).Append(' ').Append(Workspace.Name(origin.Label));
+        args.Append(" --internal-app live --serve ").Append(Workspace.Name(x.Name)).Append(' ').Append(x.Id);
         StartupInfo si=new(){Size=(uint)Marshal.SizeOf<StartupInfo>()};
         if(!CreateProcessW(exe,args,0,0,false,0x08000000,0,null,ref si,out var info))
             throw new IOException("cannot launch live broker",new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()));
-        using var handle=new SafeProcessHandle(info.Process,true);
-        CloseHandle(info.Thread);
-        var child=Process.GetProcessById((int)info.Pid);
-        _=child.SafeHandle;
-        return child;
+        CloseHandle(info.Thread);pid=info.Pid;
+        return new SafeProcessHandle(info.Process,true);
     }
-    internal static JsonElement StartDetached(Instance x,LiveOrigin? origin){
+    static bool Alive(SafeProcessHandle process)=>WaitForSingleObject(process,0) switch{
+        0=>false,258=>true,_=>throw new IOException("cannot wait for owned live broker")};
+
+    internal static JsonElement StartDetached(Instance x,LiveOrigin? origin,CancellationToken cancellation=default,Action? publish=null){
         if(!Workspace.IsIdle(x.Name))throw new IOException("destination is busy");
-        string exe=Environment.ProcessPath??throw new IOException("missing CLI executable");
-        using var p=Launch(exe,x,origin);
-        long deadline=Environment.TickCount64+120000;
+        cancellation.ThrowIfCancellationRequested();
+        using var child=Launch(Environment.ProcessPath??throw new IOException("missing CLI executable"),x,out uint pid);
+        using var budget=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        budget.CancelAfter(TimeSpan.FromSeconds(x.Architecture=="arm64" ? 270 : 120));
+        string pipe=Workspace.Pipe(x);
+        Outcome Probe(Operation operation, int ms){
+            using var timeout=CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
+            timeout.CancelAfter(ms);
+            _=Workspace.Get(x.Name,x.Id);
+            return Control.Request(pipe,operation,timeout.Token,pid).GetAwaiter().GetResult();
+        }
         try{
-            while(!p.HasExited&&Environment.TickCount64<deadline){
+            while(Alive(child)&&!budget.IsCancellationRequested){
+                JsonElement? verified=null;
                 try{
-                    var s=Request(x,"live-status","status");
-                    if(s.GetProperty("instanceId").GetString()==x.Id&&s.GetProperty("running").GetBoolean()&&s.GetProperty("restored").GetBoolean()==(origin!=null)){
-                        // A restored child is usable only after the guest agent has
-                        // reconnected on the new transport and handled a command.
-                        var response=Workspace.Call(x.Name,GuestProgram.Pack("/bin/sh",["-c","exit 0"],"/",[],3),default,x.Id);
-                        if(response.Exit==0&&!p.HasExited)return s;
+                    var agent=Probe(new("daemon-run-id","agent-ready",Timeout:1),1500);
+                    if(agent.Exit!=0){budget.Token.WaitHandle.WaitOne(100);continue;}
+                    var status=Probe(new("live-status","status",Timeout:1),1600);
+                    if(status.Exit==0){
+                        var s=JsonSerializer.Deserialize<JsonElement>(Convert.FromBase64String(status.Base64));
+                        if(s.GetProperty("instanceId").ValueEquals(x.Id)&&s.GetProperty("running").GetBoolean()&&
+                           s.GetProperty("restored").GetBoolean()==(origin!=null)&&
+                           Probe(GuestProgram.Pack("/bin/sh",["-c","exit 0"],"/",[],6),7500).Exit==0) verified=s;
                     }
                 }catch(Exception e)when(e is IOException or TimeoutException or OperationCanceledException){}
-                Thread.Sleep(100);
+                if(verified is {} ready&&Alive(child)){
+                    budget.Token.ThrowIfCancellationRequested();
+                    publish?.Invoke();
+                    return ready;
+                }
+                budget.Token.WaitHandle.WaitOne(100);
             }
-            throw new IOException(p.HasExited?$"live broker exited ({p.ExitCode}) before guest readiness":"guest did not become ready");
+            cancellation.ThrowIfCancellationRequested();
+            bool expired=Alive(child);
+            string reason=!expired&&GetExitCodeProcess(child,out var code)?$" exit=0x{code:x8}":"";
+            Console.Error.WriteLine($"[live] phase={(expired?"readiness-deadline":"early-exit")} arch={x.Architecture} restored={origin!=null}{reason}");
+            throw new IOException(expired?"live guest did not become ready":"live broker exited before guest readiness");
         }catch{
-            if(!p.HasExited){p.Kill(entireProcessTree:true);p.WaitForExit(5000);}
+            // Only the exact CreateProcess handle can be terminated. Its runtime job owns the worker/helper lifetime.
+            if(Alive(child)&&((!TerminateProcess(child,1)&&Alive(child))||WaitForSingleObject(child,5000)!=0))
+                throw new IOException("cannot retire failed live broker");
             throw;
         }
     }
     static int Serve(string[] a){
+        if(!LiveGrants.ValidId(a[2]))throw new ArgumentException("invalid live broker instance ID");
         var x=Workspace.Get(a[1],a[2]);
-        LiveOrigin? origin=a.Length==6?new(Workspace.Name(a[3]),a[4],Workspace.Name(a[5])):null;
+        string dir=Workspace.ExistingDir(x.Name);
+        var origin=Workspace.PendingLive(dir)?.Origin;
         if(origin!=null){
-            var record=Workspace.Read<BranchRecord>(Path.Combine(Workspace.ExistingDir(x.Name),"branch.json"));
-            if(record.Name!=x.Name||record.BaseKind!="live"||record.Parent!=origin.Parent||record.ParentId!=origin.ParentId||record.BaseLabel!=origin.Label)
+            string branch=Path.Combine(dir,"branch.json");
+            HotMachineStore.RejectLink(branch);
+            var record=Workspace.Read<BranchRecord>(branch);
+            if(!LiveMetadata.Digest(origin.EnvelopeSha)||!LiveGrants.ValidId(origin.ParentId)||record.Name!=x.Name||record.BaseKind!="live"||
+               record.Parent!=origin.Parent||record.ParentId!=origin.ParentId||record.BaseLabel!=origin.Label||
+               record.Architecture!=x.Architecture||record.RootSha!=x.RootSha)
                 throw new InvalidDataException("live branch binding mismatch");
         }
         string log=Path.Combine(Workspace.ExistingDir(x.Name),$"live-{Guid.NewGuid():N}.log");
@@ -91,13 +121,13 @@ internal static class LiveCli
         try{
             Console.SetError(output);
             return Workspace.Start(x.Name,"jit",0,86400,live:true,resume:origin,liveId:x.Id,liveOutput:guest);
-        }catch(Exception e){output.WriteLine(e.Message);throw;}
+        }catch(Exception e){output.WriteLine("[live] broker launch failed: "+e.GetType().Name);throw;}
         finally{Console.SetError(original);}
     }
     internal static int Run(string[] a){
         if(a.Length<2)throw new ArgumentException("live action and environment required");
         if(a[0] is "exec" or "cancel")return LiveCommand.Run(a);
-        if(a[0]=="--serve"&&a.Length is 3 or 6)return Serve(a);
+        if(a[0]=="--serve"&&a.Length==3)return Serve(a);
         string name=Workspace.Name(a[1]);
         if(a[0]=="start"&&a.Length==2)return Workspace.Start(name,"jit",0,86400,live:true);
         object result=a[0] switch{

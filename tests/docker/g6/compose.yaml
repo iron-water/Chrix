@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Stock Compose fixture for G6 isolated DNS, cross-project denial and
+# per-container placement override. Use explicit -p and a preseeded BusyBox.
+services:
+  server:
+    image: busybox:1.38.0
+    pull_policy: never
+    platform: linux/amd64
+    command: ["sh", "-c", "mkdir -p /www && printf G6-COMPOSE-OK >/www/index.html && exec httpd -f -p 8080 -h /www"]
+    ports:
+      - target: 8080
+        host_ip: 127.0.0.1
+  client:
+    image: busybox:1.38.0
+    pull_policy: never
+    platform: linux/amd64
+    command: ["wget", "-qO-", "http://server:8080/"]
+  private:
+    image: busybox:1.38.0
+    pull_policy: never
+    platform: linux/amd64
+    network_mode: none
+    labels:
+      chrix.placement: container
+    command: ["sh", "-c", "sleep 300"]

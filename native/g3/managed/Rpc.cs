@@ -109,7 +109,7 @@ internal sealed class RemoteBlock(ResourceClient client,int disk,long length):IB
     public byte[] Batch(ReadOnlySpan<byte> payload)=>client.Begin(15,0,(uint)payload.Length,payload).WaitBody();
     public int BatchInto(ReadOnlySpan<byte> payload,byte[] dst,int maxLen)=>client.CallIntoVariable(15,payload,dst,maxLen);
 }
-internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Guid session,Func<byte[],byte[]> control,NetworkBackend? network=null,Func<byte[],byte[]>? hostCmd=null,Func<byte[],byte[]>? shm=null,uint cpus=1,Func<byte[],byte[]>? compute=null,Func<ushort,byte[],byte[]>? hot=null)
+internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Guid session,Func<byte[],byte[]> control,NetworkBackend? network=null,Func<byte[],byte[]>? hostCmd=null,Func<byte[],byte[]>? shm=null,uint cpus=1,Func<byte[],byte[]>? compute=null,Func<ushort,byte[],byte[]>? hot=null,Func<byte[],byte[]>? docker=null,Func<byte[],byte[]>? engineShare=null,WaylandDispatch? wayland=null,AudioDispatch? audio=null,Func<ushort,byte[],byte[]>? events=null,Func<ushort,byte[],Func<ushort,ulong,uint,byte[],byte[]>,byte[]>? replay=null,VirglDispatch? virgl=null)
 {
     const int Max=2*1024*1024;uint seq;internal long Calls,Denied;readonly object grants=new();bool shareRevoked,hostCmdRevoked,shmRevoked,computeRevoked;
     internal long BlkCalls,BlkTicks,BlkIoTicks;
@@ -142,7 +142,7 @@ internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Gu
             if(got<48)input.ReadExactly(h.AsSpan(got));
             uint id=BinaryPrimitives.ReadUInt32LittleEndian(h.AsSpan(24)),len=BinaryPrimitives.ReadUInt32LittleEndian(h.AsSpan(28)),size=BinaryPrimitives.ReadUInt32LittleEndian(h.AsSpan(40));ulong off=BinaryPrimitives.ReadUInt64LittleEndian(h.AsSpan(32));ushort op=BinaryPrimitives.ReadUInt16LittleEndian(h.AsSpan(6));
             if(BinaryPrimitives.ReadUInt32LittleEndian(h)!=0x58524843||BinaryPrimitives.ReadUInt16LittleEndian(h.AsSpan(4))!=1||new Guid(h.AsSpan(8,16))!=session||id!=checked(++seq)||len>Max||size>Max||BinaryPrimitives.ReadUInt32LittleEndian(h.AsSpan(44))!=0)throw new InvalidDataException("RPC header rejected");
-            if(op is 2 or 3 or 4 or 5 or 15){
+            if(replay==null&&op is (2 or 3 or 4 or 5 or 15)){
                 byte[]? payload=null;
                 if(len!=0){payload=ArrayPool<byte>.Shared.Rent((int)len);input.ReadExactly(payload.AsSpan(0,(int)len));}
                 var w=new BlockWork{Header=h,Op=op,Off=off,Size=size,Len=(int)len,Payload=payload};
@@ -306,7 +306,18 @@ internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Gu
             lock(replyLock){output.Write(frame,0,48+payload.Length);}
         }finally{ArrayPool<byte>.Shared.Return(frame);}
     }
+    // Frame-length admission happens here, before the owner sees bytes; the owner still
+    // validates every field and never echoes rejected input.
+    bool EventLength(ushort op,int len)=>op switch{
+        EventWire.Hello=>len==3,EventWire.Poll=>len==1,EventWire.Batch=>len>=EventWire.HeaderBytes&&len<=EventWire.BatchBytes,
+        EventWire.Ack or EventWire.Report=>len is >0 and <=EventWire.ReportBytes,EventWire.Warn=>len==4,
+        EventWire.End=>len==12||len==20+8*(int)cpus,_=>false};
     internal byte[] Dispatch(ushort op,ulong off,uint size,byte[] bytes){
+        if(op is >=ReplayWire.Open and <=ReplayWire.Seal){
+            if(replay==null||off!=0||size!=0)throw new UnauthorizedAccessException();
+            return replay(op,bytes,ReplayResource);
+        }
+        if(replay!=null&&op!=1&&op is not (LiveWire.Prepare or LiveWire.Ready))throw new UnauthorizedAccessException();
         if(op is 8 or 9 or 14 or 16){if(network==null||off!=0||size!=0)throw new UnauthorizedAccessException();
             if(op==8){switch(network.Offer(bytes)){case NetworkBackend.Admission.Accepted:return [];case NetworkBackend.Admission.Busy:return [NetworkBackend.Retry];}}
             else if(op==16){
@@ -319,6 +330,12 @@ internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Gu
             // Running guest still has an adapter: link-down is a consumed TX/empty RX, not a fatal RPC error.
             Interlocked.Increment(ref Denied);return [];
         }
+        if(op==VsockDevice.DockerRelayOp){
+            if(docker==null||off!=0||size!=0||bytes.Length is <17 or >16401)throw new UnauthorizedAccessException();
+            return docker(bytes);
+        }
+        if(op==6&&engineShare!=null&&off==0&&size==0&&bytes.Length is >=7 and <=(int)NinePShare.MaxMsize)
+            return engineShare(bytes);
         // 9P data path: NinePShare serialises itself on its own gate and fails closed (EACCES) once revoke
         // disposes it, so only the revoke flag snapshot is needed here; share I/O never runs under grants.
         if(op==6&&share!=null&&off==0&&size==0&&bytes.Length<=NinePShare.MaxMsize){
@@ -330,12 +347,34 @@ internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Gu
             if(hot==null||bytes.Length>LiveWire.MaxFrame){Interlocked.Increment(ref Denied);throw new UnauthorizedAccessException();}
             return hot(op,bytes);
         }
+        if(op==WaylandResource.Op){
+            if(wayland==null||!WaylandResource.Valid(off,size,bytes.Length))throw new UnauthorizedAccessException();
+            return wayland(off,size,bytes);
+        }
+        if(op==AudioResource.Op){
+            if(audio==null||!AudioResource.Valid(off,size,bytes.Length))throw new UnauthorizedAccessException();
+            return audio(off,size,bytes);
+        }
+        if(op==VirglResource.Op){
+            if(virgl==null||!VirglResource.Valid(off,size,bytes.Length))throw new UnauthorizedAccessException();
+            return virgl(off,size,bytes);
+        }
+        // P7 telemetry is owner-to-broker only. It never travels through guest control, a
+        // guest syscall, or a caller-supplied handle; malformed frames stay generic denials.
+        if(op>=EventWire.Hello&&op<=EventWire.End&&off==0&&size==0){
+            if(events==null||!EventLength(op,bytes.Length))throw new UnauthorizedAccessException();
+            try{return events(op,bytes);}
+            catch(Exception ex)when(ex is InvalidDataException or System.Text.Json.JsonException){throw new UnauthorizedAccessException();}
+        }
+        lock(grants)return DispatchLocked(op,off,size,bytes);
+    }
+    byte[] ReplayResource(ushort op,ulong off,uint size,byte[] bytes){
         lock(grants)return DispatchLocked(op,off,size,bytes);
     }
     byte[] DispatchLocked(ushort op,ulong off,uint size,byte[] bytes){
         if(op==10&&off==0&&size==0&&bytes.Length==0){var r=new byte[4];BinaryPrimitives.WriteInt32LittleEndian(r,Volatile.Read(ref geometry));return r;}
         if(op==11&&off==0&&size==0&&bytes.Length==24){var sink=Observe;if(sink==null)return [0];sink(bytes);return [1];}
-        if(op==1&&bytes.Length==0&&off==0&&size==0){var r=new byte[24];BinaryPrimitives.WriteInt64LittleEndian(r,ro?.Length??0);BinaryPrimitives.WriteInt64LittleEndian(r.AsSpan(8),rw?.Length??0);r[16]=(byte)(share==null||shareRevoked?0:1);r[17]=(byte)(network?.Enabled==true?1:0);r[18]=(byte)(Observe==null?0:1);r[19]=(byte)(hostCmd==null||hostCmdRevoked?0:1);r[20]=(byte)(shm==null||shmRevoked?0:1);r[21]=(byte)Math.Clamp(cpus,1U,8U);r[22]=(byte)(compute==null||computeRevoked?0:1);r[23]=(byte)(hot==null?0:1);return r;}
+        if(op==1&&bytes.Length==0&&off==0&&size==0){var r=new byte[virgl==null||replay!=null?26:VirglResource.AvailabilityIndex+1];if(r.Length>VirglResource.AvailabilityIndex)r[VirglResource.AvailabilityIndex]=1;BinaryPrimitives.WriteInt64LittleEndian(r,ro?.Length??0);BinaryPrimitives.WriteInt64LittleEndian(r.AsSpan(8),rw?.Length??0);r[16]=(byte)((share==null||shareRevoked?0:1)|(engineShare==null?0:docker==null?VsockDevice.IsolatedShareLimitBit:VsockDevice.DockerLimitBit));r[17]=(byte)(network?.Enabled==true?1:0);r[18]=(byte)(Observe==null?0:1);r[19]=(byte)(hostCmd==null||hostCmdRevoked?0:1);r[20]=(byte)(shm==null||shmRevoked?0:1);r[21]=(byte)Math.Clamp(cpus,1U,8U);r[22]=(byte)(compute==null||computeRevoked?0:1);r[23]=(byte)((hot==null?0:1)|(events==null?0:EventWire.LimitFlag)|(replay==null?0:ReplayWire.LimitFlag));r[WaylandResource.AvailabilityIndex]=(byte)(wayland==null?0:1);r[AudioResource.AvailabilityIndex]=(byte)(audio==null?0:1);return r;}
         if(op is 2 or 3 or 4){IBlock d=(op==2?ro:rw)??throw new UnauthorizedAccessException();if(off>(ulong)d.Length||size>(ulong)d.Length-off||off%512!=0||size%512!=0||size>Max||bytes.Length!=(op==4?size:0))throw new UnauthorizedAccessException();if(op==4){d.Write((long)off,bytes);return [];}var r=new byte[size];d.Read((long)off,r);return r;}
         if(op==5&&rw!=null&&bytes.Length==0&&off==0&&size==0){rw.Flush();return [];}
         if(op==7&&off==0&&size==0&&bytes.Length<=256*1024)return control(bytes);

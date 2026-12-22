@@ -13,7 +13,9 @@ internal static class Cases
     {
         LayoutOffsets();
         RoundTrips();
+        Arm64Abi();
         DeviceRings();
+        DeviceBusCases.Run();
         Lengths();
         Digests();
         Duplicates();
@@ -67,8 +69,8 @@ internal static class Cases
             Eq64("eth ring1 done",Bytes.U64(b,Layout.RingAt(eth,1)+Layout.Q.Done),d.Devices[0].Rings[1].Done);
             Eq32("eth ring0 ready",Bytes.U32(b,Layout.RingAt(eth,0)+Layout.Q.Ready),1);
             Eq32("vsock ring2 index",Bytes.U32(b,Layout.RingAt(vsock,2)+Layout.Q.Index),2);
-            True(b.AsSpan(Layout.VcpuAt(0)+Layout.V.Packet,HotSnapshot.PacketBytes).SequenceEqual(d.Vcpus[0].Packet),"vcpu packet offset");
-            True(b.AsSpan(Layout.VcpuAt(0)+Layout.V.Aot,HotSnapshot.AotStateBytes).SequenceEqual(d.Vcpus[0].AotState),"vcpu aot offset");
+            True(b.AsSpan(Layout.VcpuAt(0)+Layout.V.Packet,CpuAbi.PacketBytes).SequenceEqual(d.Vcpus[0].Packet),"vcpu packet offset");
+            True(b.AsSpan(Layout.VcpuAt(0)+Layout.V.Aot,CpuAbi.Amd64StateBytes).SequenceEqual(d.Vcpus[0].State),"vcpu aot offset");
         });
     }
 
@@ -134,6 +136,77 @@ internal static class Cases
                 Bytes.W32(blob,Layout.DeviceAt(1)+Layout.D.Status,status);   // Serialize does not police status
                 Refused(Bytes.Resign(blob),"device-state",$"status {status}");
             }
+        });
+    }
+
+    static void Arm64Abi()
+    {
+        static byte[] Arm()=>HotSnapshot.Serialize(Fixtures.WithDevices(2,8192,183));
+        Case("arm64.abi.4gib",()=>{
+            var d=Fixtures.WithDevices(2,4096,183);
+            Check(d);
+            var b=HotSnapshot.Serialize(d);
+            Eq32("machine",Bytes.U32(b,Layout.H.Machine),183);
+            Eq32("unchanged format",Bytes.U32(b,Layout.H.Version),2);
+            Eq32("state size",Bytes.U32(b,Layout.H.AotBytes),800);
+            Eq32("packet size",Bytes.U32(b,Layout.H.PacketBytes),1624);
+            Eq32("second vcpu",Bytes.U32(b,Layout.ArmVcpuAt(1)),1);
+            int packet=Layout.ArmPacketAt(0);
+            Eq64("one-past RAM end",Bytes.U64(b,packet+72),0x1_0000_0000);
+            True(b.AsSpan(packet+120,800).SequenceEqual(d.Vcpus[0].State),"packet kw_regs must exactly match ARM state");
+        });
+        Case("arm64.abi.8gib.smp",()=>{
+            var d=Fixtures.WithDevices(8,8192,183);Check(d);
+            var b=HotSnapshot.Serialize(d);
+            Eq64("high PGD",Bytes.U64(b,Layout.ArmPacketAt(0)+8),0x1_FFFF_F000);
+            int countAt=Layout.ArmVcpuAt(8);
+            Eq32("table count after 8 ARM banks",Bytes.U32(b,countAt),5);
+            True(d.Devices[0].Rings[0].Desc>=0x1_0000_0000,"DMA tables above 4 GiB");
+        });
+        Case("arm64.abi.refuses-relabeled-x64",()=>{
+            byte[] b=Good();
+            Bytes.W32(b,Layout.H.Machine,183);Bytes.W32(b,Layout.Header+Layout.R.Machine,183);
+            Refused(Bytes.Resign(b),"abi","x64 AOT is not ARM64 state");
+        });
+        Case("arm64.abi.refuses-header-prefix-only",()=>{
+            byte[] b=Arm();Bytes.W32(b,Layout.H.PacketBytes,920);
+            Refused(Bytes.Resign(b),"abi","120-byte header plus registers is not the full native packet");
+        });
+        Case("arm64.abi.refuses-no-boundary",()=>{
+            byte[] b=Arm();Bytes.W32(b,Layout.H.Flags,0);
+            Refused(Bytes.Resign(b),"flags","missing machine boundary");
+            var d=Fixtures.Snapshot(1,48,183,flags:0);
+            Throws(()=>HotSnapshot.Serialize(d),"hot snapshot shape","cannot emit ARM without boundary");
+        });
+        void RejectPacket(string name,Action<byte[]> edit)=>Case("arm64.abi."+name,()=>{
+            byte[] b=Arm();edit(b);Refused(Bytes.Resign(b),"vcpu-abi",name);
+        });
+        int p=Layout.ArmPacketAt(0);
+        RejectPacket("packet-version",b=>Bytes.W32(b,p,2));
+        RejectPacket("packet-size",b=>Bytes.W32(b,p+4,920));
+        RejectPacket("missing-park",b=>Bytes.W32(b,Layout.ArmVcpuAt(1)+Layout.V.Flags,HotVcpuState.FlagValid));
+        RejectPacket("register-mismatch",b=>b[p+120+799]^=1);
+        RejectPacket("host-origin-mismatch",b=>Bytes.W64(b,p+56,Fixtures.HeapBase+(1UL<<32)));
+        RejectPacket("truncated-aperture",b=>Bytes.W64(b,p+72,(uint)Fixtures.RamEnd(8192)));
+        RejectPacket("pgd-at-end",b=>Bytes.W64(b,p+8,Fixtures.RamEnd(8192)));
+        RejectPacket("pgd-wrap",b=>Bytes.W64(b,p+8,ulong.MaxValue-4095));
+        Case("arm64.abi.refuses-wrapping-host-range",()=>{
+            byte[] b=Arm();Bytes.W64(b,Layout.Header+Layout.R.HeapOrigin,ulong.MaxValue-4095);
+            Refused(Bytes.Resign(b),"ram-range","host base + guest end must not overflow");
+            var d=Fixtures.Snapshot(1,8192,183);
+            d.Ram.HeapOrigin=(ulong)long.MaxValue-4095;
+            Throws(()=>HotSnapshot.Serialize(d),"hot ram range","host address bound");
+        });
+        Case("arm64.abi.refuses-inconsistent-state-on-encode",()=>{
+            var d=Fixtures.Snapshot(1,48,183);
+            d.Vcpus[0].State[0]^=1;
+            Throws(()=>HotSnapshot.Serialize(d),"hot vcpu abi","ARM state must come from the same packet");
+        });
+        Case("arm64.abi.aperture-checks-full-width",()=>{
+            var w=new RamWindow(Fixtures.HeapBase,0x1_0000_0000,0x2_0000_0000);
+            True(w.IsValid&&w.Contains(0x1_FFFF_F000,4096),"last complete page above 4 GiB");
+            True(!w.Contains(0xFFFF_F000,4096)&&!w.Contains(0x1_FFFF_F000,4097),"below first or past end");
+            True(!w.Contains(ulong.MaxValue-4095,4096)&&!w.Contains(w.First,ulong.MaxValue),"overflow must not enter the aperture");
         });
     }
 
@@ -415,7 +488,7 @@ internal static class Cases
         G("cpus-nine",d=>d.Cpus=9,"hot snapshot shape");
         G("vcpu-count",d=>d.Vcpus.RemoveAt(0),"hot snapshot shape");
         G("device-count",d=>{for(int i=0;i<12;i++)d.Devices.Add(new HotDeviceState());},"hot snapshot shape");
-        G("aot-bytes",d=>d.AotStateBytes=831,"hot snapshot shape");
+        G("aot-bytes",d=>d.StateBytes=831,"hot snapshot shape");
         G("packet-bytes",d=>d.PacketBytes=1623,"hot snapshot shape");
         G("machine",d=>d.Machine=63,"hot snapshot shape");
         G("ram-mib-low",d=>d.RamMib=47,"hot snapshot shape");
@@ -423,7 +496,7 @@ internal static class Cases
         G("flags",d=>d.Flags=8,"hot snapshot shape");
         G("vcpu-id-duplicate",d=>d.Vcpus[1].VcpuId=0,"hot vcpu shape");
         G("vcpu-flags",d=>d.Vcpus[0].Flags=HotVcpuState.FlagValid|4u,"hot vcpu shape");
-        G("vcpu-aot-length",d=>d.Vcpus[0].AotState=d.Vcpus[0].AotState[..831],"hot vcpu shape");
+        G("vcpu-aot-length",d=>d.Vcpus[0].State=d.Vcpus[0].State[..831],"hot vcpu shape");
         G("vcpu-packet-length",d=>d.Vcpus[0].Packet=[],"hot vcpu shape");
         G("device-slot-duplicate",d=>d.Devices[1].Slot=0,"hot device slot");
         G("device-slot-range",d=>d.Devices[0].Slot=16,"hot device slot");
@@ -442,7 +515,7 @@ internal static class Cases
         G("ram-page-size",d=>d.Ram.PageSize=8192,"hot ram shape");
         G("ram-machine",d=>d.Ram.Machine=183,"hot ram shape");
         G("ram-cpus",d=>d.Ram.Cpus=1,"hot ram shape");
-        G("ram-aot-bytes",d=>d.Ram.AotStateBytes=831,"hot ram shape");
+        G("ram-aot-bytes",d=>d.Ram.StateBytes=831,"hot ram shape");
         G("ram-packet-bytes",d=>d.Ram.PacketBytes=1623,"hot ram shape");
         G("ram-end",d=>d.Ram.RamEnd+=4096,"hot ram range");
         G("ram-bytes",d=>d.Ram.RamBytes-=4096,"hot ram range");

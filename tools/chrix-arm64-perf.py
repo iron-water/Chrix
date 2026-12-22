@@ -102,6 +102,24 @@ def tree_digest(pkg):
     return hashlib.sha256(json.dumps(sorted(headers),separators=(',',':')).encode()).hexdigest()
 
 
+def broker_ok(raw):
+    # The current broker reports elevation and post-exit scheduling fields.
+    # Legacy receipts omit elevation. Never accept conflicting duplicate fields.
+    lines = [line for line in raw.splitlines() if line.startswith(b'[broker] ')]
+    if len(lines) != 1:
+        return False
+    fields = {}
+    for token in lines[0].split()[1:]:
+        key, sep, value = token.partition(b'=')
+        if sep:
+            if key in fields:
+                return False
+            fields[key] = value
+    return (fields.get(b'appContainer') == b'true' and fields.get(b'capabilities') == b'0'
+            and fields.get(b'jobLimit') == b'1' and fields.get(b'exit') == b'0'
+            and fields.get(b'workerElevated', b'False').lower() == b'false')
+
+
 def trial(argv,env,log,markers,is_chrix,mode):
     stamps=[];startup={};start=time.perf_counter_ns()
     with log.open('xb') as f:
@@ -122,7 +140,7 @@ def trial(argv,env,log,markers,is_chrix,mode):
     valid=rc==0 and j['markers']==markers
     if is_chrix:
         reports=re.findall(rb'^\[devices\] (.+)$',raw,re.M);v=json.loads(reports[0]) if len(reports)==1 else {}
-        valid=valid and v.get('rc')==0 and v.get('machine')==183 and v.get('mode')==mode and (mode!='jit' or v.get('compiled',0)>0) and bool(re.search(rb'^\[broker\] appContainer=true capabilities=0 jobLimit=1 .* exit=0\s*$',raw,re.M)) and [x['Id'] for x in v.get('devices',[])]==[3,19] and all(not x['Rejects'] for x in v['devices']);j['devices']=v
+        valid=valid and v.get('rc')==0 and v.get('machine')==183 and v.get('mode')==mode and (mode!='jit' or v.get('compiled',0)>0) and broker_ok(raw) and [x['Id'] for x in v.get('devices',[])]==[3,19] and all(not x['Rejects'] for x in v['devices']);j['devices']=v
         diag=re.findall(rb'^\[perf\] (.*)$',raw,re.M)
         if diag:j['diagnostic']=json.loads(diag[-1])
     else:valid=valid and b'[host] kernel exited: halt (code 0)' in raw
@@ -199,7 +217,8 @@ def main(a):
     elif a.candidate_runtime and a.idle_window:raise ValueError('candidate build receipt required for formal window')
     save(d/'report.json',report)
     env={k:v for k,v in os.environ.items() if not k.upper().startswith(('CHRIX_','UNKERNEL_','KW_','COMPLUS_','DOTNET_','NODE_OPTIONS'))}
-    env.update(CHRIX_HOME=str(d/'home'),UNKERNEL_CACHE_DIR=str(d/'reference-cache'))
+    env.update(CHRIX_HOME=str(d/'home'),UNKERNEL_CACHE_DIR=str(d/'reference-cache'),
+               CHRIX_PIPE='chrix-arm-perf-'+uuid.uuid4().hex,CHRIX_DAEMON_IDLE_SECONDS='1')
     perms=list(itertools.permutations(labels));perms=perms[::2]+perms[1::2] if len(labels)==3 else perms
     for pair in range(a.pairs+1):
         for order,k in enumerate(perms[pair%len(perms)]):

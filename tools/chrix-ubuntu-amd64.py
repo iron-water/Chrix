@@ -98,10 +98,18 @@ def build(a):
             ('chrix-host','native/g3/guest/chrix-host.c'),
             ('chrix-shm','native/g3/guest/chrix-shm.c'),
             ('chrix-compute','native/g3/guest/chrix-compute.c'),
+            ('chrix-wayland-relay','native/g3/guest/wayland-relay.c'),
+            ('chrix-audio','native/g3/guest/chrix-audio.c'),
+            ('chrix-virgl-relay','native/g3/guest/chrix-virgl-relay.c'),
         ]:
             exe=work/n;subprocess.run([a.zig,'cc','-target','x86_64-linux-musl','-mcpu=baseline','-static','-Os','-s','-Wall','-Wextra','-Werror',ROOT/source,'-o',exe],check=True);items.append((n,0o100755,exe.read_bytes()))
         for name,program in [('chrix-agent','agent'),('chrix-services','service --daemon')]:
             unit=f'[Unit]\nDescription={name} on native amd64\nAfter=local-fs.target\n[Service]\nExecStart=/usr/local/lib/chrix/{program}\nEnvironment=PATH=/opt/chrix-node/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin\nRestart=on-failure\nTimeoutStopSec=8s\n[Install]\nWantedBy=multi-user.target\n';items.append((name+'.service',0o100644,unit.encode()))
+        guest=ROOT/'native/g3/guest'
+        items.append(('chrix-wayland.service',0o100644,(guest/'chrix-wayland.service').read_bytes()))
+        items.append(('chrix-audio.service',0o100644,(guest/'chrix-audio.service').read_bytes()))
+        items.append(('chrix-audio-init.sh',0o100755,(guest/'chrix-audio-init.sh').read_bytes()))
+        items.append(('wayland-xterm',0o100755,(guest/'wayland-xterm.sh').read_bytes()))
         items.append(('serial-console.conf',0o100644,b'[Unit]\n# This machine exposes hvc0, not a Linux virtual video console.\nConditionPathExists=/sys/class/vtconsole/vtcon0\n'));(out/'native.cpio').write_bytes(append(b'',items));
         if a.job:(out/'job.cpio').write_bytes(append((out/'native.cpio').read_bytes(),[('job',0o100644,a.job.read_bytes())]));
         # mksquashfs receives regular tar streams only, preserving the complete original
@@ -160,7 +168,7 @@ def build(a):
         blank=out/'blank.ext4';
         with blank.open('xb') as f:f.truncate(256<<20)
         subprocess.run(['mke2fs','-q','-F','-t','ext4','-L','chrix-g1-rw','-m','0','-E','lazy_itable_init=0,nodiscard',blank],check=True)
-    m={'Version':1,'Architecture':'amd64','Initrd':'native.cpio','Root':'ubuntu-amd64.squashfs','Blank':'blank.ext4'}
+    m={'Version':1,'Architecture':'amd64','Initrd':'native.cpio','Root':'ubuntu-amd64.squashfs','Blank':'blank.ext4','WaylandRelay':True,'AudioRelay':True,'VirglRelay':True}
     for k in ('Root','Initrd','Blank'):m[k+'Sha']=sha(out/m[k]);
     if deb_records:m['OverlayDebs']={r['name']:r['sha256'] for r in deb_records}
     (out/'manifest.json').write_text(json.dumps(m,indent=2)+'\n');print('Chrix native amd64 assets:',sha(out/'manifest.json'),flush=True)

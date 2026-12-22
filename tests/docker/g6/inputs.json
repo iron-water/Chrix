@@ -1,0 +1,69 @@
+{
+  "platform": "linux/amd64",
+  "testcontainers": {
+    "version": "v0.39.0",
+    "revision": "da47f5d8e652a9a76d7adada8e37240044ce7424",
+    "modules": {
+      "github.com/testcontainers/testcontainers-go": {
+        "sum": "h1:uCUJ5tA+fcxbFAB0uP3pIK3EJ2IjjDUHFSZ1H1UxAts=",
+        "goModSum": "h1:qmHpkG7H5uPf/EvOORKvS6EuDkBUPE3zpVGaH9NL7f8="
+      },
+      "github.com/testcontainers/testcontainers-go/modules/postgres": {
+        "sum": "h1:REJz+XwNpGC/dCgTfYvM4SKqobNqDBfvhq74s2oHTUM=",
+        "goModSum": "h1:4K2OhtHEeT+JSIFX4V8DkGKsyLa96Y2vLdd3xsxD5HE=",
+        "test": "^TestPostgres$/^Postgres$",
+        "pass": "TestPostgres/Postgres"
+      },
+      "github.com/testcontainers/testcontainers-go/modules/redis": {
+        "sum": "h1:p54qELdCx4Gftkxzf44k9RJRRhaO/S5ehP9zo8SUTLM=",
+        "goModSum": "h1:P1mTbHruHqAU2I26y0RADz1BitF59FLbQr7ceqN9bt4=",
+        "test": "^TestIntegrationSetGet$",
+        "pass": "TestIntegrationSetGet"
+      }
+    }
+  },
+  "images": {
+    "postgres": {
+      "repository": "library/postgres",
+      "tag": "15.2-alpine",
+      "indexDigest": "sha256:d9c304353c031b21e9a7e33dc4781e272a9fa802a2ab9703fe4199d72ba1422c",
+      "manifestDigest": "sha256:07ec36ad2d5ab9250f38c8ef749239b662cf15d03c9ddb7167422edbbdf71156",
+      "configDigest": "sha256:ddc12ac7fa27279bfcc41deaccd1368291ab7d71ca7cee0420b41f9974e9a468"
+    },
+    "redis": {
+      "repository": "library/redis",
+      "tag": "7",
+      "indexDigest": "sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669",
+      "manifestDigest": "sha256:f8dada23a30c9fb17a076b41caffd5e0fa2f9cb8e8d4fbd6a433fff301b7a102",
+      "configDigest": "sha256:a2b507fe6b2e82fcb18886555c8366638942bc435c61b4d93d76296dd34ae500"
+    },
+    "ryuk": {
+      "repository": "testcontainers/ryuk",
+      "tag": "0.13.0",
+      "indexDigest": "sha256:31b31269d06603366cbfd0284708dcd2e281e8a4188e53fce3d3304439d0df3d",
+      "manifestDigest": "sha256:9f74979cb9d95b5dd3f695e567cd5cd1806a006895d80fa9002a9e68f607f495",
+      "configDigest": "sha256:b75bc7ce94c36dfb9349cf8b10111504a60119b51a0ac47ae9f6be9006f72f72"
+    },
+    "busybox": {
+      "repository": "library/busybox",
+      "tag": "1.38.0",
+      "indexDigest": "sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5",
+      "manifestDigest": "sha256:60b3536cdae28c42a469bc8291dbedbf721fee7507b4ddb0f6e1b8a79e88e339",
+      "configDigest": "sha256:62fb3ecf4ae7be92598fb8f9baabdfe99be22799b3785ae9eb8e84969982ecc8"
+    }
+  },
+  "clients": {
+    "docker.exe": {
+      "version": "29.10.2",
+      "sha256": "d58d66ec686881d41e15250569eb7054b108477d0be4fe9dbe7db6b3d17d1eaa",
+      "url": "https://download.docker.com/win/static/stable/x86_64/docker-29.10.2.zip",
+      "archiveSha256": "3438bfa948dbdc580c02d2f8679589a3ff18876192ee5ec999275b27a67b54bf",
+      "member": "docker/docker.exe"
+    },
+    "docker-compose.exe": {
+      "version": "5.8.1",
+      "sha256": "7a0e8c884521adfb5dbf7c6250f89172cd7f5cb68ce284c401cc3fe1a116f988",
+      "url": "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-windows-x86_64.exe"
+    }
+  }
+}

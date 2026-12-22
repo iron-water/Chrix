@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "status": "requirementsOnly",
+  "existingFixture": {
+    "arch": "arm64",
+    "scope": "Guest-only OCI checks, not Docker CLI against a Chrix API pipe",
+    "evidence": [
+      {"source": "tests/oci/builder-inputs.sh:7-20", "proves": "Architecture, APT state and pinned signed archive are isolated and arm64-specific."},
+      {"source": "tests/oci/engine-inputs.py:6-26", "proves": "Signed resolute package indexes and explicit docker.io/containerd/runc version+SHA256 pins; download/extract only."},
+      {"source": "tests/oci/prepare.sh:20-46", "proves": "AArch64 runc/witness/probes; guest ext4 overlay and manifest tied to candidate root/initrd."},
+      {"source": "tests/oci/run.py:11-25", "proves": "Independently supplied bundle inventory and fixture manifest pins; root/initrd/blank hashes; arm64-only provenance check."},
+      {"source": "tests/oci/engine.py:6-21,83-100", "proves": "In-guest Unix API; ARM64 assertion; local tar import and container run across dockerd restart."},
+      {"source": "tests/oci/network.py:35-53,69-85", "proves": "Specific offline bridge with static addresses/userspace proxy, not Compose DNS, general NAT, or host-directory mounts."},
+      {"source": "tests/oci/run.py:56-77", "proves": "Windows loopback double publication/revocation is exercised separately; it does not prove chrixd Docker endpoints."},
+      {"source": "native/g3/build-linux.sh:61-74,120", "proves": "amd64 containers profile and config gates exist; configuration alone is not runtime evidence."},
+      {"source": "native/g3/managed/Vsock.cs:5-29,73-89", "proves": "The baseline has CID 3→2 and only ports 4040–4043; reserving 4045 does not prove a working Docker relay."}
+    ],
+    "cannotSubstituteFor": ["amd64EngineFixture", "actualWindowsClients", "desktopCoexistence", "isolatedRuntime", "testcontainersAndRyuk"]
+  },
+  "assets": {
+    "verifiedWindowsBundle": {"requiredEvidence":["buildId","bundleInventorySha256Pin","kernelIdentity","assetManifestSha256Pin"],"requirements":"Non-elevated candidate bundle with independently recorded pins; preserve input artifacts and use disposable workspace/storage."},
+    "amd64EngineFixture": {"requiredEvidence":["arch=amd64","kernelProfile=containers","signedAptIndexOrEquivalentPin","dockerPackageVersionAndSha256","containerdPackageVersionAndSha256","runcPackageVersionAndSha256","fixtureManifestSha256Pin","entrypointAndProbeSha256","persistentDiskBacking"],"requirements":"Matched amd64 engine overlay/image and probe assets, initialized guest dockerd/containerd/runc, vsock relay and persistent ext4 data disk; obtain amd64 pins from verified metadata (never rename or reuse arm64 binaries/pins)."},
+    "actualWindowsClients": {"requiredEvidence":["dockerCliVersion","composePluginVersion","buildxPluginVersion","discoveredServerApiRange","workingApiVersion=1.48","perContextEndpointIdentity"],"requirements":"Unmodified standard Docker CLI/Compose/Buildx; select a Chrix endpoint explicitly (isolated per-run client config or process environment), not the system default pipe. Include an explicit 1.48 probe in addition to normal negotiation."},
+    "buildComposeBindWorkload": {"requiredEvidence":["buildContextSha256","baseImageDigest","composeFixtureSha256","bindFixtureAndGrant","localPortAndExpectedResponse"],"requirements":"Deterministic Dockerfile/context and pinned image inputs; two-service Compose project with HTTP or TCP proof and service-name DNS; temporary existing Windows bind directory with positive and denied grants; explicit 127.0.0.1 publication and teardown."},
+    "desktopCoexistence": {"requiredEvidence":["dockerDesktopPresent","beforeAfterDefaultContext","beforeAfterDockerEnginePipeBehavior","noSystemConfigurationChanges"],"requirements":"An authorized existing Desktop installation or designated lab machine; observe separately that both daemons remain distinct. Do not install Desktop, change system contexts or reconfigure the default pipe just to obtain G1 evidence."},
+    "isolatedRuntime": {"requiredEvidence":["chrixdBuildId","containerdRuntimeIdentity","buildKitWorkerVersionAndDigest","ociLayerAndErofsProvenance","liveCheckpointCompatibility"],"requirements":"G5 prerequisites plus chrixd-owned resource store, guest containerd, P1 network/share services, verified OCI+erofs cache, BuildKit builder and P1/P8 live checkpoint/fork support."},
+    "testcontainersAndRyuk": {"requiredEvidence":["testcontainersImplementationAndVersion","testSuiteRevision","clientApiVersion","postgresPlatformManifestDigest","redisPlatformManifestDigest","ryukPlatformManifestDigest","registryOrOfflineSeedProvenance"],"requirements":"Stock module tests and real Ryuk, their dependencies/toolchain and image pins for the tested guest platform. Pre-seed verified artifacts for offline tests or use a separately authorized registry; do not disable/substitute Ryuk or patch tests. Use an explicit endpoint per process."},
+    "postgresTemplateFixture": {"requiredEvidence":["postgresPlatformManifestDigest","normalizedTemplateConfigReference","guestHealthcheckOrAuthorizedReadinessMark","freshAndPrepopulatedMountFixtures"],"requirements":"Separate controlled Postgres readiness witness; complete the first in-guest health check or an authorized mark before the first external client request. Repeat same key/scope with fresh private data and repeat with pre-existing data as a cold-control case."}
+  },
+  "gates": {
+    "G1": {"requires": [], "checks": [
+      {"id":"contractVectors","proof":["offlineRouteVersionAndFramingChecks","consistentContextModesAndOwners","lifecyclePortAndTemplateVectors"]}
+    ]},
+    "G5": {"requires": ["verifiedWindowsBundle","amd64EngineFixture","actualWindowsClients","buildComposeBindWorkload","desktopCoexistence"], "checks": [
+      {"id":"engineIdentityAndPersistence","proof":["pipeTargetsOnlyGuestDockerd","authorizedGuestRelayConnectsToVsock2Port4045","noInheritedOrCrossWorkerRelayStreams","versionArchIsAmd64","containerAndVolumeDataSurviveDaemonRestart"]},
+      {"id":"engineBuildRunBind","proof":["dockerBuildAndRunVerifiedArtifact","windowsLoopbackTcpRoundTrip","portReleasedAfterStop","rwBindChangesExpectedHostFile","roAndDeniedBindDoNotWrite","fixedPortCollisionIsExplicit"]},
+      {"id":"engineComposeAndDesktop","proof":["twoServiceComposeUpAndServiceDns","dockerDesktopContinuesUsingSameDefaultAndPipe","contextsDoNotShareResources"]},
+      {"id":"engineLiveFork","proof":["childServiceContinuesAfterLiveFork","persistentWritesIsolated","parentContextUnchanged","childHasNoInheritedWindowsListeners"]}
+    ]},
+    "G6": {"dependsOn": ["G5"], "requires": ["verifiedWindowsBundle","actualWindowsClients","buildComposeBindWorkload","isolatedRuntime","testcontainersAndRyuk","postgresTemplateFixture"], "checks": [
+      {"id":"isolatedWireAgainstEngine","proof":["sameCliOperationsOnDeclaredSubset","versionedAndUnversionedHandshake","unsupported501VersusResource404","multiplexedAndTtyExecLogs","attachWriteEofDrainsOutput","attachDisconnectDoesNotKillWorkload","eventsAndImageProgressFraming","buildKitResultInIsolatedImageStore"]},
+      {"id":"postgresRedisRyuk","proof":["unchangedPostgresAndRedisModuleTestsPass","randomPortReportedAndReachable","realRyukRetiresOnlyItsSessionResources","unrelatedResourcesSurvive"]},
+      {"id":"isolatedComposeDns","proof":["twoServicesResolveAliasesWithinProject","secondProjectCannotResolveOrReachFirstProjectAutomatically","containerPlacementOverrideCreatesPerContainerMachine"]},
+      {"id":"templateReuse","proof":["firstPostgresHealthyColdStartRecorded","machineReadyMarkRespectsCaptureGuards","nextSameKeyStartupRestores","elapsedMsForColdAndRestoredRuns","noInheritedExternalRequestState","existingMountDataForcesColdStart","distinctKeyDoesNotHitTemplate"]}
+    ]}
+  },
+  "resultRules": {"sourceOnlyDoesNotPassRuntimeGate":true,"missingAssets":"blocked with named missing inputs","retain":["exitCode","buildAndAssetPins","endpointIdentity","observedResults","cleanupResult"],"redact":["registryAuth","mountGrantSecrets","templateEnvironment","privateHostPaths"],"performance":"Record elapsed time and cold/restore outcome; G1 assigns no performance threshold."}
+}

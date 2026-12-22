@@ -9,6 +9,8 @@ internal delegate byte[] SpanRpc(ReadOnlySpan<byte> payload);
 
 internal sealed class EthernetDevice(Func<byte[],byte[]> submit,Func<byte[]> receive,Func<byte[]>? receiveBatch=null,Func<byte[],byte[]>? submitBatch=null,SpanRpc? submitBatchSpan=null,Func<uint>? getWakeSeq=null,Func<uint>? pollWakeSeq=null):Virtio(1,2,1u<<5)
 {
+    // Frame counts exclude the 12-byte virtio header and batch length prefixes.
+    internal Action<int>? RxDelivered, TxAccepted;
     static readonly byte[] Mac=[2,0,0,0,3,1];
     static readonly long BackoffTicks=Math.Max(1L,Stopwatch.Frequency/5000); // ~0.2 ms backoff; bypassed immediately on RX doorbell
     // TX batch (op 16): one RPC carries up to MaxTxBatch frames packed as [u16 len][frame]; the reply
@@ -52,6 +54,11 @@ internal sealed class EthernetDevice(Func<byte[],byte[]> submit,Func<byte[]> rec
                 if(accepted>count)throw new InvalidDataException("network TX batch reply count");
             }catch{q.Next=unchecked((ushort)(q.Next-count));txChains.Clear();throw;}
             q.Next=unchecked((ushort)(q.Next-(count-accepted)));
+            if(accepted>0 && TxAccepted is { } account){
+                int end=0;
+                for(int i=0;i<accepted;i++)end+=2+BinaryPrimitives.ReadUInt16LittleEndian(txPacked.AsSpan(end));
+                account(end-2*accepted);
+            }
             for(int i=0;i<accepted;i++){q.CompleteClaimed(mem,txChains[i],0);Completions++;Sent++;}
             if(accepted>0){if((mem.U16(q.Avail)&1)==0)Volatile.Write(ref Irq,Irq|1u);if(pollWakeSeq==null)nextCheck=0;}
             TxBatches++;if(count>TxMaxBatch)TxMaxBatch=count;
@@ -115,7 +122,7 @@ internal sealed class EthernetDevice(Func<byte[],byte[]> submit,Func<byte[]> rec
         if(index==1){long now=Stopwatch.GetTimestamp();if(now<nextTx)return null;
             if(c.Count(true)!=0)throw new InvalidDataException("network TX direction");var b=c.Read();if(b.Length<26||b.Length>1530||b[0]!=0||b[1]!=0||!b.AsSpan(18,6).SequenceEqual(Mac))throw new InvalidDataException("network TX envelope");
             var result=submit(b[12..]);if(result is [NetworkBackend.Retry]){nextTx=now+BackoffTicks;return null;} // keep this descriptor; no duplicate admission
-            if(result.Length!=0)throw new InvalidDataException("network TX reply");Sent++;return 0;}
+            if(result.Length!=0)throw new InvalidDataException("network TX reply");TxAccepted?.Invoke(b.Length-12);Sent++;return 0;}
         if(c.Count(false)!=0||c.Count(true)<26)throw new InvalidDataException("network RX direction");
         if(receiveBatch!=null&&frame==null){
             if(!EnsureRxBatch())return null;
@@ -126,7 +133,7 @@ internal sealed class EthernetDevice(Func<byte[],byte[]> submit,Func<byte[]> rec
             c.Write(rxScratch,0,retLen);
             rxBatchPos+=2+len;
             if(rxBatchPos>=rxBatchBlob!.Length){rxBatchBlob=null;rxBatchPos=0;}
-            Received++;return retLen;
+            RxDelivered?.Invoke(len);Received++;return retLen;
         }
         if(frame==null){
             if(!ShouldCheckRx())return null;
@@ -140,7 +147,7 @@ internal sealed class EthernetDevice(Func<byte[],byte[]> submit,Func<byte[]> rec
         if(c.Count(true)<singleLen)throw new InvalidDataException("network RX short buffer");
         Buffer.BlockCopy(frame,0,rxScratch,12,frame.Length);
         c.Write(rxScratch,0,singleLen);
-        frame=null;Received++;return singleLen;
+        RxDelivered?.Invoke(frame.Length);frame=null;Received++;return singleLen;
     }
 }
 internal sealed class NetworkBackend:IDisposable
@@ -154,6 +161,7 @@ internal sealed class NetworkBackend:IDisposable
     const int ShmHeaderSize=4096, ShmRingSize=2*1024*1024, ShmRingMask=ShmRingSize-1, ShmTotalSize=ShmHeaderSize+2*ShmRingSize;
     static readonly byte[] SourceMac=[2,0,0,0,3,1];
     readonly Process proc;
+    internal int ProcessId => proc.Id;
     readonly Channel<byte[]>? inbound,outbound;
     readonly CancellationTokenSource stop=new();readonly object gate=new();
     readonly Task tx,rx;Task? closing;readonly int maxInFlight;int inFlight; // includes frames currently in the pipe write

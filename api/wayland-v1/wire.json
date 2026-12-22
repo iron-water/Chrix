@@ -1,0 +1,137 @@
+{
+  "format": "chrix.wayland.wire/1",
+  "byteOrder": "little",
+  "major": 1,
+  "transport": {"guestCid": 3, "hostCid": 2, "hostPort": 4044, "socketType": "stream", "mode": "requestReply", "maxInFlight": 1},
+  "frame": {"prefix": "u32", "prefixCounts": "headerAndPayload", "header": "header", "minBytes": 24, "maxBytes": 262140},
+  "limits": {
+    "clientsPerSession": 16,
+    "eventsPerReply": 32,
+    "queuedEventsPerSession": 256,
+    "queuedEventBytesPerSession": 2097152,
+    "queuedRequestBytesPerSession": 2097152,
+    "objectsPerClient": 4096,
+    "waylandBytes": 65532,
+    "keymapBytes": 65536,
+    "poolsPerClient": 32,
+    "poolBytes": 134217728,
+    "poolBytesPerSession": 268435456,
+    "bufferDimension": 8192,
+    "bufferStrideBytes": 65536,
+    "bufferBytes": 67108864,
+    "stagingBytesPerSession": 134217728,
+    "pixelReadsPerClient": 4,
+    "pixelReadsPerSession": 16,
+    "pixelChunkBytes": 245760,
+    "clipboardTransfersPerClientPerDirection": 1,
+    "clipboardTransfersPerSession": 4,
+    "clipboardBytes": 1048576,
+    "clipboardChunkBytes": 16384,
+    "helloTimeoutMs": 5000,
+    "replyTimeoutMs": 5000,
+    "pollIdleMaxMs": 100,
+    "eventStallTimeoutMs": 5000,
+    "pixelReadTimeoutMs": 5000,
+    "clipboardTimeoutMs": 5000
+  },
+  "features": {"softwareShm": 1, "clipboardText": 2, "textInputV3": 4},
+  "requiredFeatures": ["softwareShm"],
+  "pixelFormats": {"argb8888": 0, "xrgb8888": 1},
+  "clipboardMimeTypes": ["text/plain;charset=utf-8", "text/plain"],
+  "clipboardFlags": {"data": 0, "end": 1, "cancel": 2},
+  "globals": {
+    "wl_compositor": {"version": 4, "feature": "softwareShm"},
+    "wl_subcompositor": {"version": 1, "feature": "softwareShm"},
+    "wl_shm": {"version": 1, "feature": "softwareShm"},
+    "wl_output": {"version": 3, "feature": "softwareShm"},
+    "wl_seat": {"version": 7, "feature": "softwareShm"},
+    "xdg_wm_base": {"version": 3, "feature": "softwareShm"},
+    "wl_data_device_manager": {"version": 3, "feature": "clipboardText"},
+    "zwp_text_input_manager_v3": {"version": 1, "feature": "textInputV3"}
+  },
+  "status": {"ok": 0, "versionMismatch": 1, "denied": 2, "busy": 3, "limit": 4, "noClient": 5, "unsupported": 6, "badState": 7, "badBuffer": 8, "revoked": 9, "closed": 10},
+  "fdKinds": {
+    "shmPool": {"id": 1, "direction": "guestToHost", "objectInterface": "wl_shm", "opcode": 0, "message": "create_pool", "inline": false},
+    "keymap": {"id": 2, "direction": "hostToGuest", "objectInterface": "wl_keyboard", "opcode": 0, "message": "keymap", "inline": true},
+    "clipboardSink": {"id": 3, "direction": "guestToHost", "objectInterface": "wl_data_offer", "opcode": 1, "message": "receive", "inline": false, "feature": "clipboardText"},
+    "clipboardSource": {"id": 4, "direction": "hostToGuest", "objectInterface": "wl_data_source", "opcode": 1, "message": "send", "inline": false, "feature": "clipboardText"}
+  },
+  "requests": {
+    "hello": {"id": 1, "scope": "session", "record": "hello"},
+    "poll": {"id": 2, "scope": "session", "record": "empty"},
+    "openClient": {"id": 3, "scope": "client", "record": "empty"},
+    "closeClient": {"id": 4, "scope": "client", "record": "empty"},
+    "wayland": {"id": 5, "scope": "client", "record": "wayland"},
+    "pixelData": {"id": 6, "scope": "client", "record": "pixelData"},
+    "clipboardData": {"id": 7, "scope": "client", "record": "clipboardData", "feature": "clipboardText"}
+  },
+  "reply": {"id": 32768, "record": "reply", "subrecord": "event", "subrecordCountField": "eventCount"},
+  "events": {
+    "wayland": {"id": 1, "record": "wayland"},
+    "readPixels": {"id": 2, "record": "readPixels"},
+    "forgetPool": {"id": 3, "record": "forgetPool"},
+    "clientClosed": {"id": 4, "record": "clientClosed"},
+    "clipboardData": {"id": 5, "record": "clipboardData", "feature": "clipboardText"}
+  },
+  "records": {
+    "header": [
+      {"name": "magic", "type": "bytes", "length": 4, "constHex": "43574c44"},
+      {"name": "major", "type": "u16"},
+      {"name": "kind", "type": "u16"},
+      {"name": "seq", "type": "u32", "min": 1},
+      {"name": "clientId", "type": "u32"},
+      {"name": "epoch", "type": "u64"}
+    ],
+    "empty": [],
+    "hello": [{"name": "features", "type": "u32"}],
+    "reply": [
+      {"name": "status", "type": "u16"},
+      {"name": "eventCount", "type": "u16", "max": "eventsPerReply"},
+      {"name": "features", "type": "u32"}
+    ],
+    "event": [
+      {"name": "kind", "type": "u16"},
+      {"name": "reserved", "type": "u16", "const": 0},
+      {"name": "clientId", "type": "u32", "min": 1},
+      {"name": "payloadBytes", "type": "u32", "max": 262140},
+      {"name": "payload", "type": "bytes", "length": "payloadBytes"}
+    ],
+    "wayland": [
+      {"name": "waylandBytes", "type": "u32", "min": 8, "max": "waylandBytes"},
+      {"name": "fdCount", "type": "u16", "max": 1},
+      {"name": "reserved", "type": "u16", "const": 0},
+      {"name": "message", "type": "bytes", "length": "waylandBytes"},
+      {"name": "fds", "type": "fd", "count": "fdCount"}
+    ],
+    "fd": [
+      {"name": "kind", "type": "u16"},
+      {"name": "reserved", "type": "u16", "const": 0},
+      {"name": "id", "type": "u32"},
+      {"name": "inlineBytes", "type": "u32", "max": "keymapBytes"},
+      {"name": "data", "type": "bytes", "length": "inlineBytes"}
+    ],
+    "readPixels": [
+      {"name": "readId", "type": "u32", "min": 1},
+      {"name": "poolId", "type": "u32", "min": 1},
+      {"name": "offset", "type": "u64"},
+      {"name": "byteCount", "type": "u32", "min": 1, "max": "pixelChunkBytes"}
+    ],
+    "pixelData": [
+      {"name": "readId", "type": "u32", "min": 1},
+      {"name": "status", "type": "u16"},
+      {"name": "reserved", "type": "u16", "const": 0},
+      {"name": "byteCount", "type": "u32", "max": "pixelChunkBytes"},
+      {"name": "data", "type": "bytes", "length": "byteCount"}
+    ],
+    "forgetPool": [{"name": "poolId", "type": "u32", "min": 1}],
+    "clientClosed": [{"name": "reason", "type": "u16"}, {"name": "reserved", "type": "u16", "const": 0}],
+    "clipboardData": [
+      {"name": "transferId", "type": "u32", "min": 1},
+      {"name": "offset", "type": "u32", "max": "clipboardBytes"},
+      {"name": "flags", "type": "u16"},
+      {"name": "reserved", "type": "u16", "const": 0},
+      {"name": "byteCount", "type": "u32", "max": "clipboardChunkBytes"},
+      {"name": "data", "type": "bytes", "length": "byteCount"}
+    ]
+  }
+}

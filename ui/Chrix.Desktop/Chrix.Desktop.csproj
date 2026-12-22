@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Chrix.Ui/Chrix.Ui.csproj" />
+    <ProjectReference Include="../Chrix.Wayland/Avalonia/Chrix.Wayland.Avalonia.csproj" />
+    <ProjectReference Include="../Chrix.Audio/Chrix.Audio.csproj" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.1.3" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.3" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="12.1.3" />
+    <InternalsVisibleTo Include="Chrix.Ui.Tests" />
+  </ItemGroup>
+</Project>

@@ -49,6 +49,24 @@ await vm.sync();
 
 Guest RPC uses an ephemeral, worker-local AF_VSOCK connection; it is not bridged to the host. A fresh worker after restore must establish a fresh connection. Host input and output are bounded, with separate result streams, real program exit status, explicit cancellation, and no shell interpolation. `run()` accepts an `AbortSignal`. Persistent disk state is flushed by the guest; *running* memory state is saved only via `snapshot()` and resumed with `boot(name,{restore:true,cpus})`. These trusted-workload interfaces are not a security certification.
 
+### Machine API subset handshake
+
+`BrowserMachine` (and the Node `PortableMachine`) answer the Machine API v1 handshake with the subset
+this Wasm backend actually provides; the direct methods above are unchanged:
+
+```js
+const vm = new BrowserMachine();
+const { major, capabilities } = await vm.initialize({ major: 1 }); // {major:1, capabilities:[...]}
+vm.supports('wasm.console');                                        // true in the browser, false in Node
+```
+
+`initialize({major})` rejects any major other than 1 with code `-32002`; `capabilities` and
+`supports(name)` expose the same frozen list without constructing a Worker. The subset is
+`arch.arm64`, `wasm.run`, `wasm.files`, `wasm.snapshot`, `wasm.guestHttp`, plus `wasm.browser` and
+`wasm.console` (browser) or `wasm.portable` (Node). No named-pipe daemon capability (`guestFs`,
+`snapshots`, `pty`, `liveFork`, `events`, ...) is claimed, so clients can tell from the handshake that
+these machines do not implement the daemon method groups and must use the backend methods instead.
+
 For larger files, `await vm.uploadFile('/root/new.dat', blob, {signal})` streams fixed-size frames and atomically publishes without replacing an existing guest file. `await vm.downloadFile('/root/new.dat', {writable, signal})` writes to a `WritableStream`; a failure aborts instead of committing it. Without `writable` it returns a Blob, limited to 64 MiB. Per-file protocol limit 1 GiB, subject to guest disk space; the default browser data disk is **16 MiB**, not 1 GiB. A live transfer prevents a checkpoint. The portable Node SDK uses the same methods. An in-place sink that cannot roll back earlier chunks is not an atomic destination.
 
 The [real desktop-browser acceptance test](../../tests/browser/run.py) uses fresh headless profiles, page reloads, the installed browser executable and isolated local-only fixtures. Test-only receipt routes are not present on the product server.

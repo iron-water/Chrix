@@ -1,0 +1,252 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$ref": "#/definitions/EventNotification",
+  "title": "Chrix Machine API v1 / P7 event contract",
+  "x-chrix-major": 1,
+  "x-chrix-limits": {
+    "itemUtf8Bytes": 2048,
+    "journalItems": 4096,
+    "journalUtf8Bytes": 8388608,
+    "subscriptionsPerConnection": 4,
+    "subscriptionsPerDaemon": 64,
+    "writeDeadlineMs": 5000,
+    "meterPublishIntervalMs": 1000,
+    "ownerQueueItemsPerRun": 64,
+    "activeMeteredTasksPerRun": 64
+  },
+  "x-chrix-methods": {
+    "events.subscribe": {"params": "#/definitions/EventSubscribeParams", "result": "#/definitions/EventSubscribeResult"},
+    "events.unsubscribe": {"params": "#/definitions/EventUnsubscribeParams", "result": "#/definitions/EventUnsubscribeResult"},
+    "events.query": {"params": "#/definitions/EventQueryParams", "result": "#/definitions/EventQueryResult"},
+    "events.configure": {"params": "#/definitions/EventConfigureParams", "result": "#/definitions/EventConfigureResult"}
+  },
+  "x-chrix-event-kind-capabilities": {
+    "kernel.exec": "kernelEvents", "kernel.fileWrite": "kernelEvents", "kernel.connect": "kernelEvents",
+    "meter.sample": "resourceBudgets", "budget.exceeded": "resourceBudgets", "budget.unavailable": "resourceBudgets"
+  },
+  "definitions": {
+    "MachineName": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,39}(?![\\s\\S])",
+      "not": {"enum": ["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"]}
+    },
+    "InstanceId": {
+      "type": "string",
+      "description": "Opaque nonzero registration identity. Stable across start/stop; never reused after delete/recreate.",
+      "pattern": "^[0-9a-f]{32}(?![\\s\\S])",
+      "not": {"const": "00000000000000000000000000000000"}
+    },
+    "EventOpaqueId": {"type": "string", "pattern": "^[0-9a-f]{32}(?![\\s\\S])"},
+    "EventCorrelationId": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(?![\\s\\S])"},
+    "EventU64": {
+      "type": "string",
+      "description": "Canonical unsigned 64-bit decimal; compare as an integer, never as a JSON or JS number.",
+      "maxLength": 20,
+      "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|18446744073709550[0-9]{3}|18446744073709551[0-5][0-9]{2}|1844674407370955160[0-9]|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])"
+    },
+    "EventPositiveU64": {"allOf": [{"$ref": "#/definitions/EventU64"}, {"not": {"const": "0"}}]},
+    "EventCursor": {
+      "type": "object", "additionalProperties": false, "required": ["epoch", "seq"],
+      "properties": {"epoch": {"$ref": "#/definitions/EventOpaqueId"}, "seq": {"$ref": "#/definitions/EventU64"}}
+    },
+    "EventPositiveCursor": {"allOf": [{"$ref": "#/definitions/EventCursor"}, {"properties": {"seq": {"$ref": "#/definitions/EventPositiveU64"}}}]},
+    "EventKind": {
+      "enum": ["machine.created", "machine.configured", "machine.started", "machine.paused", "machine.resumed", "machine.stopped", "machine.failed", "machine.deleted", "exec.started", "exec.exited", "exec.lost", "snapshot.created", "snapshot.restored", "snapshot.forked", "snapshot.dropped", "kernel.exec", "kernel.fileWrite", "kernel.connect", "meter.sample", "budget.exceeded", "budget.unavailable"]
+    },
+    "EventKinds": {"type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true, "items": {"$ref": "#/definitions/EventKind"}},
+    "EventSubscribeParams": {
+      "type": "object", "additionalProperties": false,
+      "properties": {"name": {"$ref": "#/definitions/MachineName"}, "kinds": {"$ref": "#/definitions/EventKinds"}, "after": {"$ref": "#/definitions/EventCursor"}}
+    },
+    "EventSubscribeResult": {
+      "type": "object", "additionalProperties": false, "required": ["subscriptionId", "head"],
+      "properties": {"subscriptionId": {"$ref": "#/definitions/EventOpaqueId"}, "head": {"$ref": "#/definitions/EventCursor"}}
+    },
+    "EventUnsubscribeParams": {
+      "type": "object", "additionalProperties": false, "required": ["subscriptionId"],
+      "properties": {"subscriptionId": {"$ref": "#/definitions/EventOpaqueId"}}
+    },
+    "EventUnsubscribeResult": {"$ref": "#/definitions/EventEmptyData"},
+    "EventQueryParams": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "name": {"$ref": "#/definitions/MachineName"}, "kinds": {"$ref": "#/definitions/EventKinds"},
+        "after": {"$ref": "#/definitions/EventCursor"}, "limit": {"type": "integer", "minimum": 1, "maximum": 64, "default": 32}
+      }
+    },
+    "EventQueryResult": {
+      "type": "object", "additionalProperties": false, "required": ["items", "next", "head", "hasMore"],
+      "properties": {
+        "items": {"type": "array", "maxItems": 64, "items": {"$ref": "#/definitions/EventItem"}},
+        "next": {"$ref": "#/definitions/EventCursor"}, "head": {"$ref": "#/definitions/EventCursor"}, "hasMore": {"type": "boolean"}
+      }
+    },
+    "EventWritePrefix": {
+      "type": "string", "description": "Canonical absolute guest path; strict UTF-8 encoding must also fit 256 bytes.", "maxLength": 256,
+      "pattern": "^/(?:(?!\\.{1,2}(?:/|$))[^/\\\\\\u0000-\\u001f\\u007f]+(?:/(?!\\.{1,2}(?:/|$))[^/\\\\\\u0000-\\u001f\\u007f]+)*)?(?![\\s\\S])"
+    },
+    "EventWritePrefixes": {"type": "array", "uniqueItems": true, "maxItems": 8, "items": {"$ref": "#/definitions/EventWritePrefix"}, "default": []},
+    "EventRetentionSeconds": {"type": "integer", "minimum": 1, "maximum": 86400, "default": 3600},
+    "EventConfigureParams": {
+      "type": "object", "additionalProperties": false, "required": ["name", "enabled"],
+      "properties": {
+        "name": {"$ref": "#/definitions/MachineName"}, "enabled": {"type": "boolean", "default": false},
+        "writePrefixes": {"$ref": "#/definitions/EventWritePrefixes"}, "retentionSeconds": {"$ref": "#/definitions/EventRetentionSeconds"},
+        "expectedId": {"$ref": "#/definitions/InstanceId"}
+      }
+    },
+    "EventConfigureResult": {
+      "type": "object", "additionalProperties": false, "required": ["name", "enabled", "writePrefixes", "retentionSeconds"],
+      "properties": {
+        "name": {"$ref": "#/definitions/MachineName"}, "enabled": {"type": "boolean"},
+        "writePrefixes": {"$ref": "#/definitions/EventWritePrefixes"}, "retentionSeconds": {"$ref": "#/definitions/EventRetentionSeconds"}
+      }
+    },
+    "EventCapturePolicy": {
+      "type": "object", "additionalProperties": false, "required": ["enabled", "writePrefixes", "captureRevision"],
+      "properties": {
+        "enabled": {"type": "boolean"}, "writePrefixes": {"$ref": "#/definitions/EventWritePrefixes"},
+        "captureRevision": {"$ref": "#/definitions/EventPositiveU64"}
+      }
+    },
+    "EventOwnerReport": {
+      "type": "object", "additionalProperties": false, "required": ["runId", "reportSeq", "kind", "data"],
+      "properties": {
+        "runId": {"$ref": "#/definitions/EventOpaqueId"}, "reportSeq": {"$ref": "#/definitions/EventPositiveU64"},
+        "kind": {"enum": ["meter.sample", "budget.exceeded", "budget.unavailable"]}, "data": {"type": "object"}
+      },
+      "allOf": [
+        {"if": {"properties": {"kind": {"const": "meter.sample"}}}, "then": {"properties": {"data": {"$ref": "#/definitions/EventMeterData"}}}},
+        {"if": {"properties": {"kind": {"const": "budget.exceeded"}}}, "then": {"properties": {"data": {"$ref": "#/definitions/EventBudgetExceededData"}}}},
+        {"if": {"properties": {"kind": {"const": "budget.unavailable"}}}, "then": {"properties": {"data": {"$ref": "#/definitions/EventBudgetUnavailableData"}}}}
+      ]
+    },
+    "EventNotificationParams": {
+      "type": "object", "additionalProperties": false, "required": ["subscriptionId", "item"],
+      "properties": {"subscriptionId": {"$ref": "#/definitions/EventOpaqueId"}, "item": {"$ref": "#/definitions/EventItem"}}
+    },
+    "EventNotification": {
+      "type": "object", "additionalProperties": false, "required": ["jsonrpc", "method", "params"],
+      "properties": {"jsonrpc": {"const": "2.0"}, "method": {"const": "events.item"}, "params": {"$ref": "#/definitions/EventNotificationParams"}}
+    },
+    "EventItem": {
+      "type": "object", "additionalProperties": false, "required": ["cursor", "timeUnixMs", "kind", "data"],
+      "properties": {
+        "cursor": {"$ref": "#/definitions/EventCursor"}, "timeUnixMs": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "kind": {"anyOf": [{"$ref": "#/definitions/EventKind"}, {"const": "stream.gap"}]},
+        "name": {"$ref": "#/definitions/MachineName"}, "runId": {"$ref": "#/definitions/EventOpaqueId"}, "data": {"type": "object"}
+      },
+      "allOf": [
+        {"if": {"properties": {"kind": {"not": {"const": "stream.gap"}}}}, "then": {"required": ["name"], "properties": {"cursor": {"$ref": "#/definitions/EventPositiveCursor"}}}},
+        {"if": {"properties": {"kind": {"enum": ["machine.created", "machine.configured", "machine.deleted", "snapshot.created", "snapshot.restored", "snapshot.forked", "snapshot.dropped"]}}}, "then": {"not": {"required": ["runId"]}}},
+        {"if": {"properties": {"kind": {"enum": ["machine.started", "machine.paused", "machine.resumed", "machine.stopped", "machine.failed", "exec.started", "exec.exited", "exec.lost", "kernel.exec", "kernel.fileWrite", "kernel.connect", "meter.sample", "budget.exceeded", "budget.unavailable"]}}}, "then": {"required": ["runId"]}},
+        {"if": {"properties": {"kind": {"enum": ["machine.created", "machine.configured", "machine.started", "machine.paused", "machine.resumed", "machine.stopped", "machine.failed", "machine.deleted"]}}}, "then": {"properties": {"data": {"$ref": "#/definitions/EventEmptyData"}}}},
+        {"if": {"properties": {"kind": {"enum": ["snapshot.created", "snapshot.dropped"]}}}, "then": {"properties": {"data": {"$ref": "#/definitions/EventSnapshotData"}}}},
+        {"if": {"properties": {"kind": {"const": "snapshot.forked"}}}, "then": {"properties": {"data": {"$ref": "#/definitions/EventForkData"}}}},
+        {"if": {"properties": {"kind": {"const": "snapshot.restored"}}}, "then": {"properties": {"data": {"allOf": [{"$ref": "#/definitions/EventForkData"}, {"required": ["tag"]}]}}}},
+        {"if": {"properties": {"kind": {"enum": ["exec.started", "exec.lost"]}}}, "then": {"properties": {"data": {"$ref": "#/definitions/EventExecData"}}}},
+        {"if": {"properties": {"kind": {"const": "exec.exited"}}}, "then": {"properties": {"data": {"$ref": "#/definitions/EventExitData"}}}},
+        {"if": {"properties": {"kind": {"const": "kernel.exec"}}}, "then": {"properties": {"data": {"$ref": "#/definitions/EventKernelExecData"}}}},
+        {"if": {"properties": {"kind": {"const": "kernel.fileWrite"}}}, "then": {"properties": {"data": {"$ref": "#/definitions/EventKernelWriteData"}}}},
+        {"if": {"properties": {"kind": {"const": "kernel.connect"}}}, "then": {"properties": {"data": {"$ref": "#/definitions/EventKernelConnectData"}}}},
+        {"if": {"properties": {"kind": {"const": "meter.sample"}}}, "then": {"properties": {"data": {"$ref": "#/definitions/EventMeterData"}}}},
+        {"if": {"properties": {"kind": {"const": "budget.exceeded"}}}, "then": {"properties": {"data": {"$ref": "#/definitions/EventBudgetExceededData"}}}},
+        {"if": {"properties": {"kind": {"const": "budget.unavailable"}}}, "then": {"properties": {"data": {"$ref": "#/definitions/EventBudgetUnavailableData"}}}},
+        {"if": {"properties": {"kind": {"const": "stream.gap"}}}, "then": {"oneOf": [
+          {"required": ["name", "runId"], "properties": {"cursor": {"$ref": "#/definitions/EventPositiveCursor"}, "data": {"oneOf": [{"$ref": "#/definitions/EventSourceGapData"}, {"$ref": "#/definitions/EventOwnerGapData"}]}}},
+          {"not": {"anyOf": [{"required": ["name"]}, {"required": ["runId"]}]}, "properties": {"data": {"$ref": "#/definitions/EventJournalGapData"}}}
+        ]}}
+      ]
+    },
+    "EventEmptyData": {"type": "object", "additionalProperties": false},
+    "EventSnapshotData": {
+      "type": "object", "additionalProperties": false, "required": ["tag"],
+      "properties": {"tag": {"$ref": "#/definitions/MachineName"}}
+    },
+    "EventForkData": {
+      "type": "object", "additionalProperties": false, "required": ["target"],
+      "properties": {"tag": {"$ref": "#/definitions/MachineName"}, "target": {"$ref": "#/definitions/MachineName"}}
+    },
+    "EventExecData": {
+      "type": "object", "additionalProperties": false, "required": ["executionId"],
+      "properties": {"executionId": {"$ref": "#/definitions/EventCorrelationId"}, "taskId": {"$ref": "#/definitions/EventCorrelationId"}}
+    },
+    "EventExitData": {
+      "type": "object", "additionalProperties": false, "required": ["executionId", "exit"],
+      "properties": {"executionId": {"$ref": "#/definitions/EventCorrelationId"}, "taskId": {"$ref": "#/definitions/EventCorrelationId"}, "exit": {"type": "integer", "minimum": 0, "maximum": 255}}
+    },
+    "EventVcpuId": {"type": "integer", "minimum": 0, "maximum": 7},
+    "EventPid": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+    "EventPrefixIndex": {"type": "integer", "minimum": 0, "maximum": 7},
+    "EventKernelExecData": {
+      "type": "object", "additionalProperties": false, "required": ["vcpuId", "pid", "captureRevision"],
+      "properties": {"vcpuId": {"$ref": "#/definitions/EventVcpuId"}, "pid": {"$ref": "#/definitions/EventPid"}, "captureRevision": {"$ref": "#/definitions/EventPositiveU64"}}
+    },
+    "EventKernelWriteData": {
+      "type": "object", "additionalProperties": false, "required": ["vcpuId", "pid", "captureRevision", "prefixIndex", "bytesWritten"],
+      "properties": {
+        "vcpuId": {"$ref": "#/definitions/EventVcpuId"}, "pid": {"$ref": "#/definitions/EventPid"}, "captureRevision": {"$ref": "#/definitions/EventPositiveU64"},
+        "prefixIndex": {"$ref": "#/definitions/EventPrefixIndex"}, "bytesWritten": {"type": "integer", "minimum": 1, "maximum": 2147483647}
+      }
+    },
+    "EventKernelConnectData": {
+      "type": "object", "additionalProperties": false, "required": ["vcpuId", "pid", "captureRevision", "family", "peerScope"],
+      "properties": {
+        "vcpuId": {"$ref": "#/definitions/EventVcpuId"}, "pid": {"$ref": "#/definitions/EventPid"}, "captureRevision": {"$ref": "#/definitions/EventPositiveU64"},
+        "family": {"enum": ["ipv4", "ipv6"]}, "peerScope": {"enum": ["loopback", "linkLocal", "private", "other"]}
+      }
+    },
+    "EventJournalGapData": {
+      "type": "object", "additionalProperties": false, "required": ["reason"],
+      "properties": {"reason": {"enum": ["retention", "epochChanged"]}}
+    },
+    "EventSourceGapData": {
+      "type": "object", "additionalProperties": false, "required": ["reason", "vcpuId", "captureRevision"],
+      "properties": {"reason": {"const": "sourceLoss"}, "vcpuId": {"$ref": "#/definitions/EventVcpuId"}, "captureRevision": {"$ref": "#/definitions/EventPositiveU64"}, "lost": {"$ref": "#/definitions/EventPositiveU64"}}
+    },
+    "EventOwnerGapData": {
+      "type": "object", "additionalProperties": false, "required": ["reason"],
+      "properties": {"reason": {"const": "ownerLoss"}, "lost": {"$ref": "#/definitions/EventPositiveU64"}}
+    },
+    "EventBudgetScope": {"enum": ["machine", "task"]},
+    "EventBudgetMetric": {"enum": ["cpuTimeNs", "retiredInstructions", "memoryBytes", "diskWriteBytes", "networkRxBytes", "networkTxBytes"]},
+    "EventBudgetAction": {"enum": ["pause", "terminate"]},
+    "EventBudgetOutcome": {"enum": ["applied", "failed"]},
+    "EventTaskBinding": {
+      "if": {"properties": {"scope": {"const": "task"}}},
+      "then": {"required": ["taskId", "accountingId"]}, "else": {"not": {"anyOf": [{"required": ["taskId"]}, {"required": ["accountingId"]}]}}
+    },
+    "EventCounters": {
+      "type": "object", "additionalProperties": false, "minProperties": 1,
+      "properties": {
+        "cpuTimeNs": {"$ref": "#/definitions/EventU64"}, "retiredInstructions": {"$ref": "#/definitions/EventU64"}, "memoryBytes": {"$ref": "#/definitions/EventU64"},
+        "diskWriteBytes": {"$ref": "#/definitions/EventU64"}, "networkRxBytes": {"$ref": "#/definitions/EventU64"}, "networkTxBytes": {"$ref": "#/definitions/EventU64"}
+      }
+    },
+    "EventMeterData": {
+      "type": "object", "additionalProperties": false, "required": ["scope", "elapsedMs", "counters"],
+      "properties": {
+        "scope": {"$ref": "#/definitions/EventBudgetScope"}, "taskId": {"$ref": "#/definitions/EventCorrelationId"}, "accountingId": {"$ref": "#/definitions/EventOpaqueId"},
+        "elapsedMs": {"$ref": "#/definitions/EventU64"}, "counters": {"$ref": "#/definitions/EventCounters"}
+      },
+      "allOf": [{"$ref": "#/definitions/EventTaskBinding"}]
+    },
+    "EventBudgetExceededData": {
+      "type": "object", "additionalProperties": false, "required": ["scope", "budgetRevision", "metric", "limit", "observed", "action", "outcome"],
+      "properties": {
+        "scope": {"$ref": "#/definitions/EventBudgetScope"}, "taskId": {"$ref": "#/definitions/EventCorrelationId"}, "accountingId": {"$ref": "#/definitions/EventOpaqueId"}, "budgetRevision": {"$ref": "#/definitions/EventPositiveU64"},
+        "metric": {"$ref": "#/definitions/EventBudgetMetric"}, "limit": {"$ref": "#/definitions/EventPositiveU64"}, "observed": {"$ref": "#/definitions/EventU64"},
+        "action": {"$ref": "#/definitions/EventBudgetAction"}, "outcome": {"$ref": "#/definitions/EventBudgetOutcome"}
+      },
+      "allOf": [{"$ref": "#/definitions/EventTaskBinding"}]
+    },
+    "EventBudgetUnavailableData": {
+      "type": "object", "additionalProperties": false, "required": ["scope", "budgetRevision", "metric", "action", "outcome"],
+      "properties": {
+        "scope": {"$ref": "#/definitions/EventBudgetScope"}, "taskId": {"$ref": "#/definitions/EventCorrelationId"}, "accountingId": {"$ref": "#/definitions/EventOpaqueId"}, "budgetRevision": {"$ref": "#/definitions/EventPositiveU64"},
+        "metric": {"$ref": "#/definitions/EventBudgetMetric"}, "action": {"$ref": "#/definitions/EventBudgetAction"}, "outcome": {"$ref": "#/definitions/EventBudgetOutcome"}
+      },
+      "allOf": [{"$ref": "#/definitions/EventTaskBinding"}]
+    }
+  }
+}

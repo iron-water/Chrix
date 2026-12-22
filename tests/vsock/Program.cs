@@ -4,13 +4,13 @@ using Chrix.Devices;
 
 // One real split virtqueue completion at a time, backed only by an owned byte array.
 // No guest process, OS sockets, or changes to the production entry points.
-sealed class Fixture(Func<byte[], byte[]> service, Func<byte[], byte[]>? compute = null, uint port = 4040)
+sealed class Fixture(Func<byte[], byte[]> service, Func<byte[], byte[]>? compute = null, uint port = 4040, VirglDispatch? virgl = null)
 {
     const int Header = 44;
     readonly uint Port = port;
     const uint Window = 256 * 1024;
     readonly byte[] ram = new byte[160 * 1024];
-    readonly VsockDevice device = new(service, compute: compute);
+    readonly VsockDevice device = new(service, compute: compute, virgl: virgl);
     readonly ushort[] next = [0, 0];
     uint lastForward;
     Dma mem = null!;
@@ -121,5 +121,40 @@ sealed class Fixture(Func<byte[], byte[]> service, Func<byte[], byte[]>? compute
         fOn.Rx(5301, 3, Header); // live revoke must send RST
         Console.WriteLine("PASS compute port 4043 default-RST, authorized round-trip, and revoke-RST");
     }
-    static int Main() { try { Sizes(); CreditAndClose(); FramingAndFailure(); ComputePortRouting(); return 0; } catch(Exception e) {Console.Error.WriteLine(e.Message);return 1;} }
+    static void VirglStreams()
+    {
+        const uint peer=5590;
+        var disabled=new Fixture(_=>throw new Exception("unexpected control request"),port:VsockDevice.VirglPort);
+        disabled.Init(); disabled.Tx(peer,1); disabled.Rx(peer,3,Header);
+        var received=new List<byte>();
+        ulong current=0;
+        uint consumed=0;
+        byte[] pending=[];
+        int closes=0;
+        byte[] Render(ulong stream,uint command,byte[] data)
+        {
+            Check(VirglResource.Valid(stream,command,data.Length),"invalid VirGL resource request");
+            if(command==VirglResource.Open){Check(stream>current,"stream ID reused");current=stream;consumed=0;return [1];}
+            Check(stream==current,"wrong renderer session");
+            if(command==VirglResource.Close){closes++;return [1];}
+            if(command==VirglResource.Write){received.AddRange(data);return [1];}
+            byte[] result=[1,0,0,0,0,..pending]; W(result,1,consumed); pending=[]; return result;
+        }
+        var f=new Fixture(_=>throw new Exception("unexpected control request"),port:VsockDevice.VirglPort,virgl:Render);
+        f.Init();f.Connect(peer);
+        byte[] bytes=Payload(9234);f.Tx(peer,5,bytes[..2]);f.Tx(peer,5,bytes[2..]);
+        Check(received.SequenceEqual(bytes),"vtest upload gained a length prefix");
+        f.Tx(peer,7);f.Rx(peer,6,Header);Check(f.lastForward==0,"credit before consumption");
+        consumed=(uint)bytes.Length;pending=bytes;Thread.Sleep(20);
+        var got=new List<byte>();while(got.Count<bytes.Length)got.AddRange(f.Rx(peer,5,Header+3000));
+        Check(got.SequenceEqual(bytes)&&f.lastForward==consumed,"raw readback or credit mismatch");
+        f.device.RebindAfterFork();Check(closes==1,"renderer survived fork");
+        f.Connect(peer);f.Tx(peer,5,[42]);consumed=1;Thread.Sleep(20);f.Rx(peer,6,Header);
+        Check(f.lastForward==1,"pure upload did not regain credit");
+        consumed=2;Thread.Sleep(20);f.Rx(peer,3,Header);Check(closes==2,"bad renderer credit accepted");
+        f.Connect(peer);f.Tx(peer,5,Payload(131072));f.Tx(peer,5,Payload(131072));f.Tx(peer,5,[1]);
+        f.Rx(peer,3,Header);Check(closes==3,"window overrun accepted");
+        Console.WriteLine("PASS VirGL default denial, raw fragments, credit, fork retirement and bounds");
+    }
+    static int Main() { try { Sizes(); CreditAndClose(); FramingAndFailure(); ComputePortRouting(); VirglStreams(); return 0; } catch(Exception e) {Console.Error.WriteLine(e.Message);return 1;} }
 }

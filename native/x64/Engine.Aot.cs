@@ -139,6 +139,15 @@ internal sealed partial class Cpu
         }
     }
 
+    // The worker and all its vCPUs share one loaded library for this activation.
+    // A pre-metering AOT library charges REP iterations, so its scheduling count
+    // cannot be exposed through the public retiredInstructions counter.
+    internal static bool HasArchitecturalSteps()
+    {
+        if (!PreloadAot()) return true;
+        return NativeLibrary.TryGetExport(SharedAot!.Handle, "chrix_aot_architectural_steps_v1", out nint address) && address != 0;
+    }
+
     internal static void TriggerAotPrefetchAsync(nint handle)
     {
         if (handle == IntPtr.Zero || Interlocked.CompareExchange(ref SharedAotPrefetched, 1, 0) != 0) return;

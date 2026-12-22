@@ -168,50 +168,56 @@ internal sealed class GuestStream
         var head = Convert.FromBase64String(hello.Base64);
         if (head.Length != 24) throw new IOException("guest file stream framing");
         long total = BinaryPrimitives.ReadInt64LittleEndian(head.AsSpan(16));
-        if (total < 0 || total > maxBytes) throw new IOException($"guest file too large to read ({total} bytes)");
-        return ReadHandle(guestPath, Convert.ToHexStringLower(head.AsSpan(0, 16)), total, 0, total);
+        return ReadHandle(guestPath, Convert.ToHexStringLower(head.AsSpan(0, 16)), total, 0, total, maxBytes);
     }
 
-    // Reads [offset, offset+length) of one guest file, clamped to the real size, for lazy hydration.
+    // The guest file agent is a sequential block transport, not pread. Retain
+    // only the intersection of each real block with the hydration window.
     internal byte[] ReadRange(string guestPath, long offset, long length)
     {
         Require(guestPath);
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
         var hello = Call(new Operation("file-read", guestPath));
         if (hello.Exit != 0) throw new IOException($"guest open failed ({hello.Exit}) for {guestPath}");
         var head = Convert.FromBase64String(hello.Base64);
         if (head.Length != 24) throw new IOException("guest file stream framing");
         long total = BinaryPrimitives.ReadInt64LittleEndian(head.AsSpan(16));
-        if (total < 0) throw new IOException("invalid guest file length");
-        long start = Math.Clamp(offset, 0, total), end = Math.Clamp(offset + length, start, total);
-        return ReadHandle(guestPath, Convert.ToHexStringLower(head.AsSpan(0, 16)), total, start, end);
+        long start = Math.Min(offset, total);
+        return ReadHandle(guestPath, Convert.ToHexStringLower(head.AsSpan(0, 16)), total,
+            start, start + Math.Min(length, total - start), Array.MaxLength);
     }
 
-    byte[] ReadHandle(string guestPath, string handle, long total, long start, long end)
+    byte[] ReadHandle(string guestPath, string handle, long total, long start, long end, long maximum)
     {
-        byte[] data = new byte[end - start];
-        bool complete = start >= total;
-        long offset = start;
+        bool released = false;
         try
         {
-            while (offset < end)
+            if (total < 0 || end - start > Math.Min(maximum, Array.MaxLength))
+                throw new IOException("invalid or excessive guest read length");
+            byte[] data = new byte[end - start];
+            long offset = 0;
+            while (data.Length != 0 && offset < end)
             {
-                int want = (int)Math.Min(Block, end - offset);
+                int want = (int)Math.Min(Block, total - offset);
                 var reply = Call(new Operation("file-data", handle, Convert.ToBase64String(Size(offset))));
                 if (reply.Exit != 0) throw new IOException($"guest read failed ({reply.Exit}) for {guestPath}");
                 byte[] chunk = Convert.FromBase64String(reply.Base64);
                 if (chunk.Length != want) throw new IOException("short guest read");
-                chunk.CopyTo(data, offset - start);
+                long first = Math.Max(offset, start), last = Math.Min(offset + want, end);
+                if (first < last)
+                    chunk.AsSpan((int)(first - offset), (int)(last - first)).CopyTo(data.AsSpan((int)(first - start)));
                 offset += want;
             }
-            complete = true;
+            if (offset == total)
+            {
+                var done = Call(new Operation("file-seal", handle));
+                if (done.Exit != 0) throw new IOException($"guest file changed while reading ({done.Exit})");
+                released = true;
+            }
+            return data;
         }
-        finally
-        {
-            // The guest keeps the file open until it expires; every exit path releases the transfer
-            // explicitly, including a successful partial window.
-            if (!complete || end != total) Abort(handle);
-        }
-        return data;
+        finally { if (!released) Abort(handle); }
     }
 
     internal string ReadText(string guestPath, long maxBytes = 1L << 20) => Encoding.UTF8.GetString(ReadFile(guestPath, maxBytes));

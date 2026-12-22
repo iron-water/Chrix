@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Run a live workload, require both processes to finish, then verify snapshot rejection.
 
-Requires a local amd64 Ubuntu image with Python 3 and loopback networking. Uses only a
-new temporary CHRIX_HOME and guest loopback. No host listeners or external traffic.
+Requires a local matching amd64 or ARM64 Ubuntu image with Python 3 and loopback networking.
+Uses only a new temporary CHRIX_HOME and guest loopback. No host listeners or external traffic.
 """
 import argparse
 import json
 from pathlib import Path
 import sys
 import time
-from live_machine_test import LiveTest
+from live_machine_test import LiveTest, add_guest_options, corrupt_first_byte
 
 WORKLOAD = r'''
 import errno, json, os, socket, time
@@ -78,12 +78,13 @@ def memory(s, suffix):
     return sum(s[k+suffix] for k in ('broker','worker'))
 
 
-def run(t, cpus, ram):
+def run(t, cpus, ram, arch='amd64'):
     parent, child = 'active', 'split'
     t.envs.update((parent, child))
     t.children.add(child)
-    t.run('create',parent,'restricted','--arch','amd64','--offline','--cpus',str(cpus),'--ram',str(ram))
+    t.run('create',parent,'restricted','--arch',arch,'--offline','--cpus',cpus,'--ram',ram)
     t.start_foreground(parent)
+    t.require_guest_shape(parent,arch,ram)
     t.live_exec(parent, "cat > /tmp/busy.py <<'BUSY_EOF'\n" + WORKLOAD +
         "\nBUSY_EOF\n/usr/bin/python3 /tmp/busy.py </dev/null >/tmp/busy.err 2>&1 &")
     pid=int(wait_file(t,parent,'ready'))
@@ -104,7 +105,7 @@ def run(t, cpus, ram):
     for item in (a,b):
         n=item['count']
         check(item['pid']==pid and item['consistent'] and n>512 and item['total']==n*(n+1)*(n+2)//3, 'lost active work or dirty data')
-    summary=dict(cpus=cpus,ramMiB=ram,requestToReadyMs=elapsed,child=clone,parentBefore=before,parentAfter=after,
+    summary=dict(architecture=arch,cpus=cpus,ramMiB=ram,requestToReadyMs=elapsed,child=clone,parentBefore=before,parentAfter=after,
         parentIterations=a['count'],childIterations=b['count'],tcpReset=True,listenerRetained=True,entropyDiverged=True)
     for kind in ('PrivateBytes','WorkingSetBytes'):
         summary['delta'+kind]=memory(after,kind)+memory(clone,kind)-memory(before,kind)
@@ -112,13 +113,8 @@ def run(t, cpus, ram):
     t.run('live','checkpoint',child,'again',timeout=180)
     t.run('stop',child)
     image=t.home/child/'hot'/'again'/'kernel.bin'
-    with image.open('r+b') as data:
-        first=data.read(1)[0]
-        data.seek(0);data.write(bytes([first^1]))
-    bad=t.run('live','restore',child,'again','damaged',timeout=145,check=False)
-    check(bad.returncode!=0 and not (t.home/'damaged').exists(), 'corrupted image was accepted or leaked a child')
-    with image.open('r+b') as data:
-        data.write(bytes([first]))
+    with corrupt_first_byte(image):
+        t.require_restore_rejected(child,'again','damaged')
     t.children.add('again')
     t.envs.add('again')
     restored=t.run_json('live','restore',child,'again','again',timeout=180)
@@ -134,12 +130,11 @@ if __name__=='__main__':
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--cli',required=True,type=Path)
     ap.add_argument('--out',type=Path,required=True)
-    ap.add_argument('--cpus',type=int,default=2)
-    ap.add_argument('--ram',type=int,default=512)
+    add_guest_options(ap)
     opt=ap.parse_args()
     test=LiveTest(opt.cli.resolve())
     try:
-        result=run(test,opt.cpus,opt.ram)
+        result=run(test,opt.cpus,opt.ram,opt.arch)
         opt.out.parent.mkdir(parents=True,exist_ok=True)
         opt.out.write_text(json.dumps(result,indent=2)+'\n',encoding='utf-8')
         print('PASS',opt.out,result['requestToReadyMs'],'ms',result['deltaWorkingSetBytes'],'working set bytes')

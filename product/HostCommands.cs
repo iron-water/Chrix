@@ -13,7 +13,7 @@ namespace Chrix.Product;
 internal sealed class HostCommandBroker : IDisposable
 {
     const int MaxCommands = 32, MaxArgs = 32, MaxPayload = 64 * 1024, MaxTimeoutSec = 15;
-    static readonly Regex NameRx = new("^[A-Za-z0-9_+][A-Za-z0-9._+-]{0,63}$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    static readonly Regex NameRx = new(@"\A[A-Za-z0-9_+][A-Za-z0-9._+-]{0,63}\z", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     static readonly HashSet<string> ReservedNames = new(StringComparer.OrdinalIgnoreCase)
         { "kwcmd", "kwbox", "chrix-host", "sh", "bash", "cmd", "powershell", "pwsh" };
 
@@ -23,9 +23,13 @@ internal sealed class HostCommandBroker : IDisposable
     internal sealed record HostCmdReply(int Exit, string StdoutBase64, string StderrBase64, bool Denied = false);
 
     readonly ConcurrentDictionary<string, Entry> allowlist = new(StringComparer.Ordinal);
-    readonly ConcurrentQueue<PendingCall> callbackQueue = [];
-    readonly ConcurrentDictionary<uint, PendingCall> inflight = [];
-    readonly SemaphoreSlim callbackSignal = new(0);
+    sealed record Claim(PendingCall Call, string Owner, string Ref);
+    internal sealed record Callback(string CallId, string Command, string[] Argv, string Cwd, string StdinBase64);
+    readonly object callbacks = new();
+    readonly Dictionary<uint, PendingCall> inflight = [];
+    readonly Dictionary<string, Claim> claimed = new(StringComparer.Ordinal);
+    readonly HashSet<uint> picked = [];
+    const int MaxPending = 64;
     int nextId;
     volatile bool revoked;
 
@@ -73,53 +77,102 @@ internal sealed class HostCommandBroker : IDisposable
 
     internal void RevokeAll()
     {
-        revoked = true;
-        allowlist.Clear();
-        while (callbackQueue.TryDequeue(out var c))
-            c.Tcs.TrySetResult(DenyReply("host commands revoked"));
-        foreach (var kv in inflight)
-            if (inflight.TryRemove(kv.Key, out var c))
-                c.Tcs.TrySetResult(DenyReply("host commands revoked"));
+        lock (callbacks)
+        {
+            revoked = true;
+            allowlist.Clear();
+            foreach (var item in inflight.Values) item.Tcs.TrySetResult(DenyReply("host commands revoked"));
+            claimed.Clear();
+            picked.Clear();
+            inflight.Clear();
+            Monitor.PulseAll(callbacks);
+        }
     }
 
     static HostCmdReply DenyReply(string msg) =>
         new(126, "", Convert.ToBase64String(Encoding.UTF8.GetBytes(msg + "\n")), Denied: true);
 
-    static byte[] Encode(HostCmdReply reply) => JsonSerializer.SerializeToUtf8Bytes(reply);
+    // chrix-host reads literal Base64 on the private vsock wire. JSON HTML escaping
+    // would turn '+' into a six-byte escape and truncate the guest decoder's output.
+    static readonly JsonSerializerOptions ReplyJson = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+    static byte[] Encode(HostCmdReply reply) => JsonSerializer.SerializeToUtf8Bytes(reply, ReplyJson);
 
-    // Called from Control pipe by SDK to pull the next callback-backed invocation.
-    internal byte[] PollCallback(int timeoutMs, CancellationToken cancel)
+    // Selection and claim are serialized. An unauthorized poll must never consume
+    // or reveal another handler's call, even if it is first in arrival order.
+    PendingCall? Pick(int timeoutMs, CancellationToken cancel, string[]? aliases)
     {
-        if (revoked) return JsonSerializer.SerializeToUtf8Bytes(new { pending = false, revoked = true });
-        if (!callbackQueue.TryDequeue(out var item))
+        long end = Environment.TickCount64 + Math.Clamp(timeoutMs, 50, 5000);
+        while (!revoked && !cancel.IsCancellationRequested)
         {
-            try { callbackSignal.Wait(Math.Clamp(timeoutMs, 50, 5000), cancel); }
-            catch (OperationCanceledException) { return JsonSerializer.SerializeToUtf8Bytes(new { pending = false }); }
-            if (!callbackQueue.TryDequeue(out item))
-                return JsonSerializer.SerializeToUtf8Bytes(new { pending = false });
+            foreach (var item in inflight.Values)
+                if (!picked.Contains(item.Id) && (aliases == null || aliases.Contains(item.Name, StringComparer.Ordinal)))
+                {
+                    picked.Add(item.Id);
+                    return item;
+                }
+            long left = end - Environment.TickCount64;
+            if (left <= 0) break;
+            Monitor.Wait(callbacks, (int)Math.Min(left, 100));
         }
-        return JsonSerializer.SerializeToUtf8Bytes(new
-        {
-            pending = true,
-            id = item.Id,
-            name = item.Name,
-            args = item.Args,
-            cwd = item.Cwd,
-            stdinBase64 = item.StdinBase64,
-        });
+        return null;
     }
 
-    // Called from Control pipe by SDK to complete a polled callback invocation.
+    internal Callback? PollBound(string owner, string grant, string[] aliases, int timeoutMs, CancellationToken cancel)
+    {
+        lock (callbacks)
+        {
+            var item = Pick(timeoutMs, cancel, aliases);
+            if (item == null) return null;
+            string id = Guid.NewGuid().ToString("N");
+            claimed.Add(id, new(item, owner, grant));
+            return new(id, item.Name, item.Args, item.Cwd, item.StdinBase64);
+        }
+    }
+
+    internal bool CompleteBound(string owner, string id, int exit, string stdout, string stderr,
+                                Func<string, string, bool> authorized)
+    {
+        lock (callbacks)
+        {
+            if (revoked || !claimed.TryGetValue(id, out var claim) || claim.Owner != owner ||
+                !authorized(claim.Ref, claim.Call.Name)) return false;
+            claimed.Remove(id);
+            return Complete(claim.Call.Id, exit, stdout, stderr);
+        }
+    }
+
+    internal byte[] PollCallback(int timeoutMs, CancellationToken cancel)
+    {
+        lock (callbacks)
+        {
+            var item = Pick(timeoutMs, cancel, null);
+            if (revoked) return JsonSerializer.SerializeToUtf8Bytes(new { pending = false, revoked = true });
+            if (item == null) return JsonSerializer.SerializeToUtf8Bytes(new { pending = false });
+            return JsonSerializer.SerializeToUtf8Bytes(new { pending = true, id = item.Id,
+                name = item.Name, args = item.Args, cwd = item.Cwd, stdinBase64 = item.StdinBase64 });
+        }
+    }
+
     internal bool CompleteCallback(uint id, int exit, string stdoutB64, string stderrB64)
     {
-        if (!inflight.TryRemove(id, out var item)) return false;
-        if (stdoutB64.Length > 90000 || stderrB64.Length > 90000)
+        lock (callbacks)
         {
-            item.Tcs.TrySetResult(DenyReply("callback output exceeded 64 KiB limit"));
+            if (claimed.Values.Any(c => c.Call.Id == id)) return false;
+            return Complete(id, exit, stdoutB64, stderrB64);
+        }
+    }
+
+    bool Complete(uint id, int exit, string stdoutB64, string stderrB64)
+    {
+        if (!picked.Contains(id) || !inflight.TryGetValue(id, out var item)) return false;
+        static bool Fits(string value) => value.Length <= 87384 &&
+            Convert.TryFromBase64String(value, new byte[MaxPayload], out _);
+        if (exit is < 0 or > 255 || !Fits(stdoutB64) || !Fits(stderrB64))
+        {
+            item.Tcs.TrySetResult(DenyReply("invalid callback output"));
             return false;
         }
-        item.Tcs.TrySetResult(new HostCmdReply(exit, stdoutB64, stderrB64, false));
-        return true;
+        return item.Tcs.TrySetResult(new HostCmdReply(exit, stdoutB64, stderrB64));
     }
 
     // Called by ResourceSession on vsock port 4041 (RPC op 12).
@@ -156,9 +209,12 @@ internal sealed class HostCommandBroker : IDisposable
         uint id = checked((uint)Interlocked.Increment(ref nextId));
         var tcs = new TaskCompletionSource<HostCmdReply>(TaskCreationOptions.RunContinuationsAsynchronously);
         var pending = new PendingCall(id, req.Name, args, req.Cwd ?? "/", req.StdinBase64 ?? "", tcs);
-        inflight[id] = pending;
-        callbackQueue.Enqueue(pending);
-        callbackSignal.Release();
+        lock (callbacks)
+        {
+            if (revoked || inflight.Count >= MaxPending) return Encode(DenyReply("callback unavailable"));
+            inflight.Add(id, pending);
+            Monitor.PulseAll(callbacks);
+        }
         try
         {
             var reply = tcs.Task.WaitAsync(TimeSpan.FromSeconds(MaxTimeoutSec)).GetAwaiter().GetResult();
@@ -166,8 +222,17 @@ internal sealed class HostCommandBroker : IDisposable
         }
         catch (TimeoutException)
         {
-            inflight.TryRemove(id, out _);
             return Encode(new HostCmdReply(124, "", Convert.ToBase64String("host command callback timed out\n"u8)));
+        }
+        finally
+        {
+            lock (callbacks)
+            {
+                inflight.Remove(id);
+                picked.Remove(id);
+                foreach (var key in claimed.Where(kv => kv.Value.Call.Id == id).Select(kv => kv.Key).ToArray())
+                    claimed.Remove(key);
+            }
         }
     }
 
@@ -237,6 +302,5 @@ internal sealed class HostCommandBroker : IDisposable
     public void Dispose()
     {
         RevokeAll();
-        callbackSignal.Dispose();
     }
 }

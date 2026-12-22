@@ -52,6 +52,28 @@ class TelemetryModuleTests(unittest.TestCase):
             self.assertNotIn(key, env)
 
 
+class MeasurementOwnerTests(unittest.TestCase):
+    def test_private_daemon_requires_handshake_clean_retirement_and_telemetry(self):
+        for owner, valid, expected in [({'major': 1, 'exit': 0}, True, True),
+                                       ({'major': 1, 'exit': 0}, False, False),
+                                       ({'major': 1}, True, False),
+                                       ({'major': 1, 'exit': 1}, True, False),
+                                       ({'major': 2, 'exit': 0}, True, False)]:
+            with self.subTest(owner=owner, valid=valid):
+                report = {'privateDaemon': owner, 'telemetry': {'ok': valid}, 'passed': True, 'status': 'pass'}
+                run.check_measurement_owner(report)
+                self.assertEqual(report['passed'], expected)
+                self.assertEqual(report['status'], 'pass' if expected else 'fail')
+
+    def test_legacy_exam_and_existing_failure_are_preserved(self):
+        report = {'passed': True, 'status': 'pass', 'telemetry': {'ok': False}}
+        run.check_measurement_owner(report)
+        self.assertTrue(report['passed'])
+        report.update(privateDaemon={}, passed=False, status='fail', error='fixture drift')
+        run.check_measurement_owner(report)
+        self.assertEqual(report['error'], 'fixture drift')
+
+
 class ExecutionSampleTests(unittest.TestCase):
     def test_real_execution_json_is_collected_and_validated(self):
         sample = run.execution_sample(NEW_LOG, '1-start.log')

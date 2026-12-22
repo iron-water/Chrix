@@ -178,6 +178,22 @@ internal sealed partial class Cpu(Physical ram)
     void Locked(byte op){if(op==0x0f){byte second=Next();if(second==0xc7){CompareExchange8();return;}if(second is 0xc0 or 0xc1){Xadd(second,true);return;}if(second is 0xba or 0xab or 0xb3 or 0xbb){BitString(second,true);return;}if(second is not (0xb0 or 0xb1))throw new Unsupported();CompareExchange(second,true);return;}
         if(op<=0x31&&(op&7)<=1){byte m=Next();if(m>=0xc0)throw new Unsupported();var dest=Mod(m);if((op&1)==0)width=1;ulong right=Get(new(Ext(m),0));ProbeWrite(dest);if(!TryLockedAluMem(op>>3,dest,right))Alu(op>>3,dest,right);return;}
         if(op is 0xff or 0xfe){byte m=Next();int sub=m>>3&7;if(m>=0xc0||sub>1)throw new Unsupported();if(op==0xfe)width=1;var dest=Mod(m);ProbeWrite(dest);if(!TryLockedAluMem(sub==0?0:5,dest,1,true))Alu(sub==0?0:5,dest,1,true);return;}
+        if(op is 0xf6 or 0xf7){
+            byte spec0=Next();
+            if(spec0>=0xc0||(spec0>>3&7)!=2)throw new Unsupported();
+            if(op==0xf6)width=1;
+            var dest=Mod(spec0);ProbeWrite(dest);
+            // LOCK NOT leaves every flag unchanged. On SMP use the existing checked
+            // native RMW operation (10=NOT); do not degrade to an unlocked load/store.
+            if(M.Ram.IsSmp){
+                ulong ea=segment+Addr(dest);
+                if((ea&4095)+(uint)width>4096)throw new Unsupported();
+                ulong p=M.TranslateWrite(ea);
+                if(M.Ram.AtomicRmw(p,width,10U,0,out _,out _)!=1)throw new Unsupported();
+                M.Modified(p);
+            }else Set(dest,~Get(dest));
+            return;
+        }
         if(op is not (0x80 or 0x81 or 0x83))throw new Unsupported();byte spec=Next();int k=spec>>3&7;if(spec>=0xc0||k==7)throw new Unsupported();var rm=Mod(spec);
         if(op==0x80)width=1;int n=op is 0x80 or 0x83?1:Math.Min(4,width);ulong b=Sign(Imm(n),n);ProbeWrite(rm);if(!TryLockedAluMem(k,rm,b))Alu(k,rm,b);}
     // AMD64 XMM0..15 occupy kw_regs.v[0..15] in the kernel-owned 800-byte task packet.
@@ -303,7 +319,9 @@ internal sealed partial class Cpu(Physical ram)
     // First 16 wire vector slots are XMM. The next ten preserve the legacy FPU
     // environment and 8x80-bit aliased ST/MM slots for FXSAVE/signal round trips.
     // MMX is enumerated only with the matching trap ABI; there is no full x87, XSAVE or AVX unit.
-    const int FxEnv=544,FxStack=576;const uint MxcsrMask=0xffbf;
+    // The scalar and vector FP paths implement DAZ. Keep this mask in sync
+    // with the XSAVE signal frame and the DynJIT LDMXCSR reserved-bit test.
+    const int FxEnv=544,FxStack=576;const uint MxcsrMask=0xffff;
     void FxState(){byte spec=Next();int group=spec>>3&7;if(spec>=0xc0){if(group is 5 or 6 or 7)return;throw new Unsupported();}var rm=Mod(spec);ulong a=segment+Addr(rm);
         if(group is 4 or 5 or 6){if(!V3Active)throw new Unsupported();ExecXsave(group,a);return;}
         if(group>3)throw new Unsupported();

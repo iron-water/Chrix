@@ -187,7 +187,7 @@ internal static class ExplorerMount
     {
         var inst = Workspace.Get(envName);
         var plan = ResolveMountPlan(envName, backendReq, mountDir);
-        using var fs = new GuestWorkspaceClient(Workspace.Pipe(inst), guestRoot);
+        using var fs = new GuestWorkspaceClient(inst, guestRoot);
 
         using var cts = new CancellationTokenSource();
         ConsoleCancelEventHandler onCancel = (_, e) => { e.Cancel = true; cts.Cancel(); };

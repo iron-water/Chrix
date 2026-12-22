@@ -40,14 +40,9 @@ extern "C" __declspec(dllimport) int chrix_query_worker_metrics_ex(
 
 namespace {
 
-// Guest RAM ceilings (MiB). The native amd64 engine may be configured explicitly up to 8 GiB;
-// arm64 stays at 1536 MiB. Defaults are unchanged - these are upper bounds only.
+// This is the physical arena bound, independent of guest ISA; defaults are unchanged.
 constexpr uint32_t CHRIX_RAM_MIN_MIB = 48;
-constexpr uint32_t CHRIX_RAM_MAX_ARM64_MIB = 1536;
-constexpr uint32_t CHRIX_RAM_MAX_AMD64_MIB = 8192;
-static inline uint32_t chrix_ram_max_mib(uint32_t machine) {
-    return machine == 62u ? CHRIX_RAM_MAX_AMD64_MIB : CHRIX_RAM_MAX_ARM64_MIB;
-}
+constexpr uint32_t CHRIX_RAM_MAX_MIB = 8192;
 
 struct HandleCloser {
     HANDLE v = nullptr;
@@ -310,9 +305,7 @@ static bool parse_fast_boot(int argc, wchar_t **argv, FastBootArgs &out) {
     if (!get_full_file(argv[2], out.initrdFull)) return false;
     if (!is_valid_hex64(argv[3])) return false;
     if (!is_valid_cmdline(argv[4])) return false;
-    // Syntactic bound first; the architecture ceiling (amd64 8192 MiB, arm64 1536 MiB) is
-    // enforced below once --arch has been parsed into out.machine.
-    if (!parse_u32_exact(argv[5], CHRIX_RAM_MIN_MIB, CHRIX_RAM_MAX_AMD64_MIB, out.ramMiB)) return false;
+    if (!parse_u32_exact(argv[5], CHRIX_RAM_MIN_MIB, CHRIX_RAM_MAX_MIB, out.ramMiB)) return false;
     if (wcscmp(argv[6], L"interp") != 0 && wcscmp(argv[6], L"jit") != 0) return false;
 
     out.digestW = argv[3];
@@ -337,7 +330,6 @@ static bool parse_fast_boot(int argc, wchar_t **argv, FastBootArgs &out) {
         }
     }
     if (!offline) return false;
-    if (out.ramMiB > chrix_ram_max_mib(out.machine)) return false;
 
     if (out.machine == 62 && !env_equals(L"CHRIX_NO_WARM_POOL", L"1")) {
         if (WaitNamedPipeW(L"\\\\.\\pipe\\chrix-warm-pool-v1", 1) || GetLastError() == ERROR_PIPE_BUSY || GetLastError() == ERROR_SEM_TIMEOUT) {

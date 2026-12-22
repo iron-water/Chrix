@@ -5,7 +5,12 @@
  */
 #include <intrin.h>
 #define CHRIX_MAX_CPUS 8U
+#define CHRIX_MACHINE_AMD64 62U
+#define CHRIX_MACHINE_ARM64 183U
 struct g3_io_box {uint32_t version,size,slot,off,width,write,value,tag;uint64_t base,first,end;};
+_Static_assert(sizeof(struct g3_io_box)==56&&offsetof(struct g3_io_box,tag)==28&&
+               offsetof(struct g3_io_box,base)==32&&offsetof(struct g3_io_box,first)==40&&offsetof(struct g3_io_box,end)==48,
+               "G3 MMIO handoff ABI");
 static __declspec(thread) struct g3_io_box io_box;
 static __declspec(thread) void *io_fiber;
 static __declspec(thread) uint64_t io_answer;
@@ -28,7 +33,7 @@ static __declspec(thread) int tls_hr_timer_init=0;
 static volatile LONG g_pause_request;
 static volatile LONG *g_live_irq;
 static SRWLOCK g_snapshot_lock=SRWLOCK_INIT;
-enum snapshot_phase { SNAP_NONE, SNAP_REQUEST, SNAP_FROZEN, SNAP_FAILED, SNAP_DRAIN };
+enum snapshot_phase { SNAP_NONE, SNAP_REQUEST, SNAP_FROZEN, SNAP_FAILED, SNAP_DRAIN, SNAP_BUSY };
 static volatile LONG g_snapshot_phase;
 static volatile LONG g_snapshot_result;
 /* Owned by KW_PARK until its callback returns. No Windows stack or handles are saved. */
@@ -218,7 +223,7 @@ static void *chrix_alloc_guest_ram(size_t need_bytes,const char *args){
     return VirtualAlloc(NULL,need_bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
 }
 
-__declspec(dllexport) int g3_select_machine(uint32_t id){if(machine||(id!=62&&id!=183))return 0;machine=id;return 1;}
+__declspec(dllexport) int g3_select_machine(uint32_t id){if(machine||(id!=CHRIX_MACHINE_AMD64&&id!=CHRIX_MACHINE_ARM64))return 0;machine=id;return 1;}
 __declspec(dllexport) int g3_set_cpus(uint32_t count){
     if(count<1U||count>CHRIX_MAX_CPUS)return 0;
     smp_cpus=count;
@@ -317,7 +322,10 @@ static int chrix_snapshot_point(int result,const char *blocker,const unsigned lo
     }
     if(result||vcpu_tls.cpu_id||chrix_is_halted()){
         fprintf(stderr,"[live] park failed (%d) blocker=%.32s\n",result,blocker?blocker:"-");
-        InterlockedExchange(&g_snapshot_phase,SNAP_FAILED);
+        /* Linux reported EBUSY before issuing a freeze generation. The worker
+         * may request another rendezvous, but must not seal this attempt. */
+        InterlockedExchange(&g_snapshot_phase,
+            result == -16 && !vcpu_tls.cpu_id && !chrix_is_halted() ? SNAP_BUSY : SNAP_FAILED);
         ReleaseSRWLockExclusive(&g_snapshot_lock);return -16;
     }
     LONG gen=InterlockedIncrement(&g_pause_generation);
@@ -359,7 +367,9 @@ __declspec(dllexport) int g3_hot_resume(int success){
 __declspec(dllexport) uint32_t g3_hot_parked_mask(void){
     uint32_t mask=0;
     LONG gen=InterlockedCompareExchange(&g_pause_request,0,0);
-    if(chrix_is_halted()||InterlockedCompareExchange(&g_snapshot_phase,0,0)==SNAP_FAILED)return UINT32_MAX;
+    LONG phase=InterlockedCompareExchange(&g_snapshot_phase,0,0);
+    if(chrix_is_halted()||phase==SNAP_FAILED)return UINT32_MAX;
+    if(phase==SNAP_BUSY)return UINT32_MAX-1u;
     if(!gen)return 0;
     for(unsigned i=0;i<smp_cpus;i++)if(InterlockedCompareExchange(&g_vcpu_parked[i],0,0)==gen)mask|=1u<<i;
     return mask;
@@ -914,7 +924,11 @@ static int g2_warmup_kernel_only(uint32_t id) {
     DWORD kn = GetModuleFileNameW(hm, kp, 4096);
     if (kn > 0 && kn < 4096) {
         wchar_t *sl = wcsrchr(kp, L'\\');
-        if (sl) { chrix_resolve_kernel_path(kp, 4096, sl); return LoadLibraryW(kp) != NULL ? 1 : 0; }
+        if (sl) {
+            chrix_resolve_kernel_path(kp, 4096, sl);
+            warm_kernel_image=LoadLibraryW(kp);
+            return warm_kernel_image!=NULL;
+        }
     }
     return 1;
 }
@@ -1514,34 +1528,55 @@ static void chrix_hot_packet_to_aot(const struct g2_packet *p,g3_aot_state *s){
     s->legacy_first=(uint32_t)p->first;s->legacy_end=(uint32_t)p->end;s->legacy_zero=(uint32_t)p->zero;
     s->ram_first=p->first;s->ram_end=p->end;s->ram_zero=p->zero;
 }
-__declspec(dllexport) int g3_hot_capture_aotstate(uint32_t vcpu, void *out, uint32_t cap){
-    if(!out||cap<sizeof(g3_aot_state)||vcpu>=CHRIX_MAX_CPUS)return 0;
-    if(!(g3_hot_parked_mask()&(1u<<vcpu)))return 0;
+_Static_assert(sizeof(g3_aot_state)==832&&sizeof(((struct g2_packet *)0)->regs)==800&&
+               offsetof(struct g2_packet,pgd)==8&&offsetof(struct g2_packet,pend)==48&&
+               offsetof(struct g2_packet,base)==56&&offsetof(struct g2_packet,first)==64&&
+               offsetof(struct g2_packet,end)==72&&offsetof(struct g2_packet,zero)==80&&
+               offsetof(struct g2_packet,regs)==120&&sizeof(struct g2_packet)==1624,"G3 live vCPU ABI");
+static size_t chrix_hot_state_size(void){
+    if(machine==CHRIX_MACHINE_AMD64)return sizeof(g3_aot_state);
+    if(machine==CHRIX_MACHINE_ARM64)return sizeof(((struct g2_packet *)0)->regs);
+    return 0;
+}
+static const struct g2_packet *chrix_hot_packet(uint32_t vcpu){
+    if(vcpu>=smp_cpus||g3_hot_parked_mask()!=((1u<<smp_cpus)-1u))return NULL;
     const struct g2_packet *p=&g_hot_box[vcpu];
-    if(p->version!=1u||p->size!=sizeof(struct g2_packet))return 0;
-    g3_aot_state s;chrix_hot_packet_to_aot(p,&s);s.vcpu_id=vcpu;
-    memcpy(out,&s,sizeof(s));
+    return p->version==1u&&p->size==sizeof(*p)?p:NULL;
+}
+__declspec(dllexport) int g3_hot_copy_vcpu_state(uint32_t vcpu, void *out, uint32_t cap){
+    size_t n=chrix_hot_state_size();
+    if(!out||!n||cap<n)return 0;
+    const struct g2_packet *p=chrix_hot_packet(vcpu);
+    if(!p)return 0;
+    if(machine==CHRIX_MACHINE_ARM64)memcpy(out,p->regs,n);
+    else{
+        g3_aot_state s;chrix_hot_packet_to_aot(p,&s);s.vcpu_id=vcpu;
+        memcpy(out,&s,sizeof(s));
+    }
     return 1;
 }
+/* Keep the original AMD64 export for workers using the v2 x64 wire ABI. */
+__declspec(dllexport) int g3_hot_capture_aotstate(uint32_t vcpu, void *out, uint32_t cap){
+    return machine==CHRIX_MACHINE_AMD64&&g3_hot_copy_vcpu_state(vcpu,out,cap);
+}
 __declspec(dllexport) int g3_hot_copy_packet(uint32_t vcpu, void *out, uint32_t cap){
-    if(!out||cap<sizeof(struct g2_packet)||vcpu>=CHRIX_MAX_CPUS)return 0;
-    if(!(g3_hot_parked_mask()&(1u<<vcpu)))return 0;
-    const struct g2_packet *p=&g_hot_box[vcpu];
-    if(p->version!=1u||p->size!=sizeof(struct g2_packet))return 0;
-    memcpy(out,p,sizeof(struct g2_packet));
+    if(!out||cap<sizeof(struct g2_packet))return 0;
+    const struct g2_packet *p=chrix_hot_packet(vcpu);
+    if(!p)return 0;
+    memcpy(out,p,sizeof(*p));
     return 1;
 }
 /* RAM section metadata: [0] host base of PA 0, [1] ram_lo, [2] ram_hi, [3] zero page PA,
  * [4] ram bytes, [5] large pages active, [6] large page bytes, [7] reserved arena, [8] reserved size,
- * [9] machine, [10] cpus, [11] AotState bytes, [12] packet bytes, [13] DMA write epoch,
+ * [9] machine, [10] cpus, [11] ISA state bytes, [12] packet bytes, [13] DMA write epoch,
  * [14] aperture first (ram_lo-base), [15] aperture end (ram_hi-base). */
 __declspec(dllexport) int g3_hot_ram_meta(uint64_t *out, uint32_t count){
-    if(!out||count<16u)return 0;
+    if(!out||count<16u||!live_restart)return 0;
     out[0]=ops.heap_origin;out[1]=(uint64_t)ram_lo;out[2]=(uint64_t)ram_hi;out[3]=(uint64_t)zero_pa;
     out[4]=(uint64_t)(ram_hi-ram_lo);out[5]=(uint64_t)g_large_pages_active;out[6]=(uint64_t)g_large_page_bytes;
     out[7]=g_reserved_ram?1ULL:0ULL;out[8]=(uint64_t)g_reserved_size;
     out[9]=(uint64_t)machine;out[10]=(uint64_t)smp_cpus;
-    out[11]=(uint64_t)sizeof(g3_aot_state);out[12]=(uint64_t)sizeof(struct g2_packet);
+    out[11]=(uint64_t)chrix_hot_state_size();out[12]=(uint64_t)sizeof(struct g2_packet);
     out[13]=(uint64_t)InterlockedCompareExchange64(&g_dma_write_epoch,0,0);
     out[14]=(uint64_t)(ram_lo-ops.heap_origin);out[15]=(uint64_t)(ram_hi-ops.heap_origin);
     return 1;

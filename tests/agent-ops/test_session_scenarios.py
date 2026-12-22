@@ -155,6 +155,21 @@ class ScenarioTests(unittest.TestCase):
             marker=run.SCENARIOS['typescript']['marker'].encode()
             self.assertEqual(ops[0]['expect'],{'exit':0,'bytes':len(marker),'sha256':run.sha(marker)})
 
+    def test_fui_runtime_has_entrypoint_permissions_after_windows_staging(self):
+        import tarfile
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td) / 'source'
+            (source / '.dotnet').mkdir(parents=True)
+            files = ['.dotnet/dotnet', 'FumoHost', 'fui', 'FumoHost.dll']
+            for name in files:
+                (source / name).write_bytes(b'fixture')
+                (source / name).chmod(0o644)
+            archive = run.create_scenario_archive(source, Path(td) / 'stage.tar.gz')
+            with tarfile.open(archive) as tar:
+                for name in files[:3]:
+                    self.assertEqual(tar.getmember('./'+name).mode, 0o755)
+                self.assertEqual(tar.getmember('./FumoHost.dll').mode & 0o111, 0)
+
     def test_scenario_archive_and_scripts_exist(self):
         with tempfile.TemporaryDirectory() as td:
             src=Path(td)/'src';src.mkdir();(src/'a.txt').write_text('hello',encoding='utf-8')

@@ -3837,6 +3837,11 @@ static void dyn_decode_one_buf(const uint8_t *page, uint32_t buf_lim, uint32_t s
 
     /* REP MOVS / STOS */
     if (f3 && !locked && (op == 0xA4u || op == 0xA5u || op == 0xAAu || op == 0xABu) && !addr32 && seg == 0) {
+#if defined(CHRIX_ARCHITECTURAL_STEPS) && CHRIX_ARCHITECTURAL_STEPS
+        /* The native helper charges iteration fuel. Leave DOP_FALLBACK so
+           StringMove handles partial progress and only retires on completion. */
+        return;
+#endif
         di->w = (op == 0xA4u || op == 0xAAu) ? 1u : w;
         FINISH((op == 0xA4u || op == 0xA5u) ? DOP_REP_MOVS : DOP_REP_STOS);
     }
@@ -9323,9 +9328,9 @@ retry_emit:
                     if (di->sub == 3u) { /* STMXCSR m32 */
                         em_ld32(&eb, HR_R9, HR_RBP, (int32_t)offsetof(AotState, mxcsr));
                         if (!dyn_emit_write(&eb, colds, &ncold, 4, ins_va, next_va, idx, 0, next_va)) goto fail_emit;
-                    } else { /* LDMXCSR m32: check reserved bits (~0xFFBF) -> exact #GP via C# fallback */
+                    } else { /* LDMXCSR m32: check reserved bits (~0xFFFF) -> exact #GP via C# fallback */
                         if (!dyn_emit_read(&eb, colds, &ncold, 4, ins_va, idx)) goto fail_emit;
-                        em_test32_ri(&eb, HR_RAX, ~0xFFBFu);
+                        em_test32_ri(&eb, HR_RAX, ~0xFFFFu);
                         uint32_t jbad = em_jcc_rel32(&eb, 5);
                         if (ncold >= DYN_MAX_COLD) goto fail_emit;
                         DynColdFixup *mf = &colds[ncold++];

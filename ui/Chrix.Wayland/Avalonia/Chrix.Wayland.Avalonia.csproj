@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <IsPackable>false</IsPackable>
+    <ChrixUiProject Condition="'$(ChrixUiProject)' == ''">$(MSBuildThisFileDirectory)../../Chrix.Ui/Chrix.Ui.csproj</ChrixUiProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Chrix.Wayland.Tests" />
+    <ProjectReference Include="../Protocol/Chrix.Wayland.Protocol.csproj" />
+    <ProjectReference Include="$(ChrixUiProject)" />
+  </ItemGroup>
+</Project>

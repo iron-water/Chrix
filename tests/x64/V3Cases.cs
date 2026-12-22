@@ -546,7 +546,55 @@ internal static class V3Cases
         Need(RunBytes(ram,cpu,0xc4,0xe2,0xe1,0x2c,0x27)==Kind.Illegal,"VMASKMOVPS rejects W=1");
     }
 
+    static void TestExtractPs(){
+        foreach(bool il in new[]{false,true}){
+            var (ram,cpu)=NewMachine(il);
+            const uint lane=0xffc12345U;
+            const ulong expectedLow=((ulong)lane<<32)|0x11223344U;
+            const ulong expectedHigh=0x2233445566778899UL;
+            SYmm(cpu,0,expectedLow,expectedHigh,0xbaadbeef,0xfeedface);
+            S64(cpu,264,0x8d7);
+            S64(cpu,0,0x10000);
+            int data=17*4096;
+            BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(data),0x0123456789abcdefUL);
+            Need(RunBytes(ram,cpu,0xc4,0xe3,0x79,0x17,0x00,1)==Kind.Budget&&
+                BinaryPrimitives.ReadUInt64LittleEndian(ram.AsSpan(data))==0x01234567ffc12345UL,"VEXTRACTPS stores exactly four raw bytes");
+            S64(cpu,80,ulong.MaxValue);
+            Need(RunBytes(ram,cpu,0xc4,0xe3,0xf9,0x17,0xc1,0xfd)==Kind.Budget&&G64(cpu,80)==lane&&
+                G64(cpu,264)==0x8d7&&GYmm(cpu,0)==(expectedLow,expectedHigh,0xbaadbeefUL,0xfeedfaceUL),"VEXTRACTPS ignores W and high immediate bits and preserves flags and the vector");
+            Need(RunBytes(ram,cpu,0xc4,0xe3,0x7d,0x17,0xc1,1)==Kind.Illegal,"VEXTRACTPS rejects L=1");
+            Need(RunBytes(ram,cpu,0xc4,0xe3,0x71,0x17,0xc1,1)==Kind.Illegal,"VEXTRACTPS rejects reserved vvvv");
+            S64(cpu,0,0x1bffe);
+            ram[29*4096-2]=0x12;
+            ram[29*4096-1]=0x34;
+            Need(RunBytes(ram,cpu,0xc4,0xe3,0x79,0x17,0x00,1)==Kind.Fault&&cpu.Address==0x1c000&&
+                G64(cpu,256)==0x4000&&ram[29*4096-2]==0x12&&ram[29*4096-1]==0x34,"VEXTRACTPS split write fault has no partial store");
+        }
+    }
+
+    static void TestMxcsr(){
+        foreach (bool il in new[]{false,true}){
+            var (ram,cpu)=NewMachine(il);
+            S64(cpu,0,0x10000);
+            var state=ram.AsSpan(17*4096,512);
+            BinaryPrimitives.WriteUInt32LittleEndian(state,0x9fc0);
+            Need(RunBytes(ram,cpu,0x0f,0xae,0x10)==Kind.Budget,"ldmxcsr accepts DAZ+FTZ");
+            Need(RunBytes(ram,cpu,0x0f,0xae,0x00)==Kind.Budget,"fxsave mxcsr");
+            Need(BinaryPrimitives.ReadUInt32LittleEndian(state[24..])==0x9fc0 &&
+                 BinaryPrimitives.ReadUInt32LittleEndian(state[28..])==0xffff,"fxsave DAZ mask");
+            SXmm(cpu,0,1,0,0,0);SXmm(cpu,1,0x7e800000,0,0,0);
+            Need(RunBytes(ram,cpu,0xf3,0x0f,0x59,0xc1)==Kind.Budget && GXmm(cpu,0).W0==0,"DAZ subnormal times large normal");
+            BinaryPrimitives.WriteUInt32LittleEndian(state,0x19fc0);
+            Need(RunBytes(ram,cpu,0x0f,0xae,0x10)==Kind.Misaligned && G64(cpu,256)==0x4000,
+                 "ldmxcsr rejects bit 16 without advancing RIP");
+            Need(RunBytes(ram,cpu,0x0f,0xae,0x18)==Kind.Budget && BinaryPrimitives.ReadUInt32LittleEndian(state)==0x9fc0,
+                 "rejected ldmxcsr preserves the prior value");
+        }
+    }
+
     internal static void Run(){
+        TestMxcsr();
+        TestExtractPs();
         TestShaNi(false);
         TestShaNi(true);
         TestCpuidAndDowngrade();

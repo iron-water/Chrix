@@ -39,7 +39,7 @@ MEMORY_PINS = (
     'if((va&4095)<=4092){',
     'if((va&4095)<=4088){',
     'if((va&4095)<=4080){',
-    'if(touchedCode||IsSmp){Interlocked.Increment(ref DmaWriteEpoch);'
+    'if(touchedCode||IsSmp||Volatile.Read(ref arm64)!=null){Interlocked.Increment(ref DmaWriteEpoch);'
     'if(Origin!=IntPtr.Zero)g3_note_dma_write();}',
     'Interlocked.Increment(ref SharedFrameGen[pg]);',
     'Interlocked.Increment(ref GlobalSmcEpoch);',

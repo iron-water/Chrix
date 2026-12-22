@@ -15,6 +15,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../managed/Engine.cs" Link="Cpu/Engine.cs" />
+    <Compile Include="../managed/ArmAtomics.cs" Link="Cpu/ArmAtomics.cs" />
     <Compile Include="../managed/BlockJit.cs" Link="Cpu/BlockJit.cs" />
     <Compile Include="../managed/Fast.cs" Link="Cpu/Fast.cs" />
     <Compile Include="../managed/Semantics.cs" Link="Cpu/Semantics.cs" />

@@ -14,12 +14,12 @@ Covers PDF 11.1-2 / phase 6 lifecycle requirements for the persistent worker:
 import argparse
 import base64
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import time
+
+from session_fixture import session_fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -81,13 +81,7 @@ def main():
     worker_dir = (args.runtime / "worker").resolve(strict=True)
     assets_manifest = args.assets.resolve(strict=True)
 
-    with tempfile.TemporaryDirectory(prefix="chrix-worker-lifecycle-") as td:
-        td = Path(td)
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("CHRIX_", "KW_", "UNKERNEL_"))}
-        env["CHRIX_HOME"] = str(td / "home")
-        env["CHRIX_RUNTIME"] = str(worker_dir)
-        env["CHRIX_ASSETS"] = str(assets_manifest)
-
+    with session_fixture('chrix-worker-lifecycle-', worker_dir, assets_manifest) as (td, env):
         name = "lifecycle"
         run_cli(exe, ["create", name, "restricted", "--arch", "amd64", "--offline"], env)
         boot_log = (td / "boot.log").open("xb")

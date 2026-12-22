@@ -21,8 +21,7 @@ internal sealed class Physical
     internal long FillCount=>0;internal long FillTicks=>0;internal long CommitCount=>0;internal long CommitTicks=>0;internal bool TrackStats;
     internal readonly byte[]? Bytes;
     internal readonly IntPtr Origin;
-    // W4: physical byte addresses are 64-bit. The x64 arena may span 8192 MiB; the
-    // ARM64 bound (1536 MiB) stays enforced by the ARM64 worker/Program argument check.
+    // The architecture-independent physical address space is a byte offset in an up-to-8 GiB arena.
     internal const ulong MaxArenaBytes=8192UL<<20;
     internal readonly ulong First,End,Zero;
     internal bool IsSmp{get;set;}
@@ -34,6 +33,11 @@ internal sealed class Physical
     internal ref int SharedCodeMarkEpoch=>ref SharedFrameEpochs[1];
     internal Action<ulong>? NativeInvalidate; // owns bit, frame generation and both native cache epochs
     internal long DmaWriteEpoch;
+    Arm64Ram? arm64;
+    internal Arm64Ram? Arm64=>arm64; // Set before a vCPU's first guest instruction, never cleared.
+    internal void EnableArm64(){
+        if(Volatile.Read(ref arm64)==null)Interlocked.CompareExchange(ref arm64,new Arm64Ram(this),null);
+    }
     internal Action<ulong>? OnDmaInvalidateCodeFrame{get;set;}
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void InvalidateCodeRange(ulong p,int len){
@@ -54,7 +58,7 @@ internal sealed class Physical
             }
             if(f>=end)break;
         }
-        if(touchedCode||IsSmp){Interlocked.Increment(ref DmaWriteEpoch);if(Origin!=IntPtr.Zero)g3_note_dma_write();}
+        if(touchedCode||IsSmp||Volatile.Read(ref arm64)!=null){Interlocked.Increment(ref DmaWriteEpoch);if(Origin!=IntPtr.Zero)g3_note_dma_write();}
     }
     [DllImport("chrix-device-shim",ExactSpelling=true)]static extern void g3_note_dma_write();
     [DllImport("chrix-device-shim",ExactSpelling=true)]static extern int g3_ram_cmpxchg(ulong paddr,uint width,ulong expected,ulong desired,out ulong oldOut);
@@ -62,9 +66,13 @@ internal sealed class Physical
     [DllImport("chrix-device-shim",ExactSpelling=true)]static extern int g3_ram_xchg(ulong paddr,uint width,ulong val,out ulong oldOut);
     [DllImport("chrix-device-shim",ExactSpelling=true)]static extern int g3_ram_rmw(ulong paddr,uint width,uint op,ulong arg,out ulong oldOut,out ulong newOut);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]static IntPtr Ptr(IntPtr origin,ulong offset)=>unchecked((IntPtr)((nuint)origin+(nuint)offset));
-    public Physical(byte[] memory){Bytes=memory;End=(ulong)memory.Length;Zero=ulong.MaxValue;uint pages=(uint)((End>>12)+2);SharedCodeFrames=new long[(pages>>6)+2];SharedFrameGen=new int[pages];}
+    public Physical(byte[] memory,ulong first=0){
+        if((first&4095UL)!=0||first>MaxArenaBytes||(ulong)memory.Length>MaxArenaBytes-first)throw new ArgumentException("invalid array aperture");
+        Bytes=memory;First=first;End=first+(ulong)memory.Length;Zero=ulong.MaxValue;
+        int pages=(int)((End+4095UL)>>12);SharedCodeFrames=new long[(pages+63)>>6];SharedFrameGen=new int[pages];
+    }
     public Physical(IntPtr root,ulong first,ulong end,ulong zero){
-        if(root==IntPtr.Zero||first%4096!=0||end%4096!=0||first>=end||end>MaxArenaBytes||zero%4096!=0||zero>=first)throw new ArgumentException("invalid physical arena");
+        if(IntPtr.Size!=8||root==IntPtr.Zero||first%4096!=0||end%4096!=0||first>=end||end>MaxArenaBytes||zero%4096!=0||zero>=first||end>(ulong)nuint.MaxValue-(ulong)(nuint)root)throw new ArgumentException("invalid physical arena");
         Origin=root;First=first;End=end;Zero=zero;
         int pages=checked((int)(end>>12));
         SharedCodeFrames=GC.AllocateArray<long>((pages+63)>>6,pinned:true);
@@ -90,7 +98,7 @@ internal sealed class Physical
     internal void CodeWords(ulong frame,int[] into){
         if(frame==Zero){Array.Clear(into);return;}
         if(!Page(frame)||into.Length!=1024)throw new InvalidDataException("invalid code page");
-        if(Bytes is not null)Buffer.BlockCopy(Bytes,checked((int)frame),into,0,4096);
+        if(Bytes is not null)Buffer.BlockCopy(Bytes,checked((int)(frame-First)),into,0,4096);
         else Marshal.Copy(Ptr(Origin,frame),into,0,1024);
     }
     internal void Begin(){}
@@ -98,18 +106,18 @@ internal sealed class Physical
     [MethodImpl(MethodImplOptions.AggressiveInlining)] internal byte ReadByteFast(ulong p){
         if((p&~4095UL)==Zero)return 0;
         if(p<First||p>=End)throw new InvalidDataException("outside managed physical aperture");
-        return Bytes is not null?Bytes[checked((int)p)]:Marshal.ReadByte(Ptr(Origin,p));
+        return Bytes is not null?Bytes[checked((int)(p-First))]:Marshal.ReadByte(Ptr(Origin,p));
     }
     [MethodImpl(MethodImplOptions.AggressiveInlining)] internal void CopyBytes(ulong paddr,byte[] dst,int len){
         if((paddr&~4095UL)==Zero&&(paddr&4095)+(uint)len<=4096){Array.Clear(dst,0,len);return;}
         if(paddr<First||paddr>End||(uint)len>End-paddr)throw new InvalidDataException("outside managed physical aperture");
-        if(Bytes is not null)Buffer.BlockCopy(Bytes,checked((int)paddr),dst,0,len);
+        if(Bytes is not null)Buffer.BlockCopy(Bytes,checked((int)(paddr-First)),dst,0,len);
         else Marshal.Copy(Ptr(Origin,paddr),dst,0,len);
     }
     [MethodImpl(MethodImplOptions.NoInlining)] internal void ReadPage(ulong frame,byte[] dst){
         if(frame==Zero){Array.Clear(dst,0,4096);return;}
         if(!Page(frame)||dst.Length<4096)throw new InvalidDataException("invalid code page");
-        if(Bytes is not null)Buffer.BlockCopy(Bytes,checked((int)frame),dst,0,4096);
+        if(Bytes is not null)Buffer.BlockCopy(Bytes,checked((int)(frame-First)),dst,0,4096);
         else Marshal.Copy(Ptr(Origin,frame),dst,0,4096);
     }
     [MethodImpl(MethodImplOptions.AggressiveInlining)] internal bool MatchesWords(ulong paddr,ulong[] words,int byteLen){
@@ -118,7 +126,7 @@ internal sealed class Physical
             return true;
         }
         if(paddr<First||paddr>End||(uint)byteLen>End-paddr)throw new InvalidDataException("outside managed physical aperture");
-        int pos=Bytes is not null?checked((int)paddr):0,full=byteLen>>3,rem=byteLen&7;
+        int pos=Bytes is not null?checked((int)(paddr-First)):0,full=byteLen>>3,rem=byteLen&7;
         if(Bytes is not null){
             var span=Bytes.AsSpan(pos,byteLen);
             for(int i=0;i<full;i++)if(BinaryPrimitives.ReadUInt64LittleEndian(span.Slice(i<<3,8))!=words[i])return false;
@@ -150,20 +158,122 @@ internal sealed class Physical
     [MethodImpl(MethodImplOptions.AggressiveInlining)] internal ulong Read(ulong p,int size){
         if((p&~4095UL)==Zero && ((p&4095)+(uint)size)<=4096)return 0;
         if(p<First || p>End||(uint)size>End-p)throw new InvalidDataException("outside managed physical aperture");
-        if(Bytes is not null){var s=Bytes.AsSpan(checked((int)p),size);return size switch {1=>s[0],2=>BinaryPrimitives.ReadUInt16LittleEndian(s),4=>BinaryPrimitives.ReadUInt32LittleEndian(s),8=>BinaryPrimitives.ReadUInt64LittleEndian(s),_=>throw new ArgumentException()};}
+        if(Bytes is not null){var s=Bytes.AsSpan(checked((int)(p-First)),size);return size switch {1=>s[0],2=>BinaryPrimitives.ReadUInt16LittleEndian(s),4=>BinaryPrimitives.ReadUInt32LittleEndian(s),8=>BinaryPrimitives.ReadUInt64LittleEndian(s),_=>throw new ArgumentException()};}
         return size switch {1=>Marshal.ReadByte(Ptr(Origin,p)),2=>(ushort)Marshal.ReadInt16(Ptr(Origin,p)),4=>(uint)Marshal.ReadInt32(Ptr(Origin,p)),8=>(ulong)Marshal.ReadInt64(Ptr(Origin,p)),_=>throw new ArgumentException()};
     }
     [MethodImpl(MethodImplOptions.AggressiveInlining)] internal void Write(ulong p,int size,ulong v){
         if(p<First||p>End||(uint)size>End-p)throw new InvalidDataException("outside writable aperture");
-        if(Bytes is not null){var s=Bytes.AsSpan(checked((int)p),size);switch(size){case 1:s[0]=(byte)v;break;case 2:BinaryPrimitives.WriteUInt16LittleEndian(s,(ushort)v);break;case 4:BinaryPrimitives.WriteUInt32LittleEndian(s,(uint)v);break;case 8:BinaryPrimitives.WriteUInt64LittleEndian(s,v);break;default:throw new ArgumentException();}return;}
+        if(Bytes is not null){var s=Bytes.AsSpan(checked((int)(p-First)),size);switch(size){case 1:s[0]=(byte)v;break;case 2:BinaryPrimitives.WriteUInt16LittleEndian(s,(ushort)v);break;case 4:BinaryPrimitives.WriteUInt32LittleEndian(s,(uint)v);break;case 8:BinaryPrimitives.WriteUInt64LittleEndian(s,v);break;default:throw new ArgumentException();}return;}
         switch(size){case 1:Marshal.WriteByte(Ptr(Origin,p),(byte)v);break;case 2:Marshal.WriteInt16(Ptr(Origin,p),(short)v);break;case 4:Marshal.WriteInt32(Ptr(Origin,p),(int)v);break;case 8:Marshal.WriteInt64(Ptr(Origin,p),(long)v);break;default:throw new ArgumentException();}
+    }
+}
+
+// ARM exclusives track physical granules, not user VAs. Stripe collisions may cause an
+// architecturally permitted spurious STXR failure; they can never make a store succeed at
+// another address. Each stripe serializes the ARM guest stores that may clear its monitor.
+// Actual compare-exchanges on mapped RAM are hardware operations, not protected only by
+// a managed lock: the native Linux kernel does not acquire these locks.
+internal sealed class Arm64Ram(Physical ram)
+{
+    sealed class Stripe { internal ulong Version; }
+    const int StripeMask=4095;
+    readonly Stripe[] stripes=Enumerable.Range(0,StripeMask+1).Select(_=>new Stripe()).ToArray();
+    static int StripeOf(ulong p)=>(int)((p>>4)^(p>>16)^(p>>32))&StripeMask;
+    internal readonly record struct Reservation(ulong Address,int Width,ulong Version,long DmaEpoch,ulong Lo,ulong Hi);
+
+    [DllImport("chrix-device-shim",ExactSpelling=true)]
+    static extern int g3_ram_cmpxchg128(ulong pa,ulong expectedLo,ulong expectedHi,ulong desiredLo,ulong desiredHi,out ulong oldLo,out ulong oldHi);
+    internal static ulong Mask(int width)=>width>=8?ulong.MaxValue:(1UL<<(8*width))-1;
+
+    // With one vCPU the only observer of an ordinary store is its own
+    // exclusive monitor. DMA independently invalidates via DmaWriteEpoch.
+    ulong monitoredGranule = ulong.MaxValue;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void Write(ulong p,int n,ulong value){
+        if(ram.IsSmp){WriteShared(p,n,value);return;}
+        ram.DataWrite(p,n,value);
+        if(monitoredGranule!=ulong.MaxValue &&
+            (p>>4==monitoredGranule || (p+(uint)n-1)>>4==monitoredGranule)){
+            stripes[StripeOf(monitoredGranule<<4)].Version++;
+            monitoredGranule=ulong.MaxValue;
+        }
+    }
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    void WriteShared(ulong p,int n,ulong value){
+        int i=StripeOf(p),j=StripeOf(p+(uint)n-1);
+        var a=stripes[i];var b=stripes[j];
+        if(i==j){lock(a){ram.DataWrite(p,n,value);a.Version++;}return;}
+        // An ordinary unaligned scalar store can overlap two granules. Keep a
+        // single lock order across threads, even if the stripe hash wraps.
+        lock(i<j?a:b)lock(i<j?b:a){ram.DataWrite(p,n,value);a.Version++;b.Version++;}
+    }
+
+    (ulong Lo,ulong Hi) CompareRaw(ulong p,int n,ulong lo,ulong hi,ulong newLo,ulong newHi){
+        if(n is not (1 or 2 or 4 or 8 or 16)||(p&((uint)n-1))!=0||p<ram.First||p>ram.End||(uint)n>ram.End-p)
+            throw new InvalidDataException("invalid ARM64 physical atomic operand");
+        lo&=Mask(n);newLo&=Mask(n);
+        if(ram.Bytes!=null){ // In-memory oracle shares the same stripe protocol.
+            ulong prev=ram.Read(p,Math.Min(n,8)),prevHi=n==16?ram.Read(p+8,8):0;
+            if(prev==lo&&prevHi==hi){ram.Write(p,Math.Min(n,8),newLo);if(n==16)ram.Write(p+8,8,newHi);}
+            return (prev,prevHi);
+        }
+        if(n==16){
+            if(g3_ram_cmpxchg128(p,lo,hi,newLo,newHi,out ulong oldLo,out ulong oldHi)==1)return(oldLo,oldHi);
+        }else if(ram.AtomicCmpxchg(p,n,lo,newLo,out ulong old)==1)return(old,0);
+        throw new InvalidDataException("native ARM64 atomic denied after translation");
+    }
+
+    internal Reservation LoadExclusive(ulong p,int n){
+        if(!ram.IsSmp)monitoredGranule=p>>4;
+        var stripe=stripes[StripeOf(p)];
+        lock(stripe){
+            long dma=Volatile.Read(ref ram.DmaWriteEpoch);
+            var value=n!=16?(ram.Read(p,n),0UL):(p&~4095UL)==ram.Zero?(0UL,0UL):CompareRaw(p,16,0,0,0,0);
+            return new(p,n,stripe.Version,dma,value.Item1,value.Item2);
+        }
+    }
+    internal bool StoreExclusive(Reservation r,ulong p,int n,ulong lo,ulong hi){
+        if(r.Width!=n||r.Address!=p)return false;
+        var stripe=stripes[StripeOf(p)];
+        lock(stripe){
+            if(r.Version!=stripe.Version||r.DmaEpoch!=Volatile.Read(ref ram.DmaWriteEpoch))return false;
+            if(CompareRaw(p,n,r.Lo,r.Hi,lo,hi)!=(r.Lo,r.Hi))return false;
+            stripe.Version++;return true;
+        }
+    }
+    internal (ulong Lo,ulong Hi) CompareExchange(ulong p,int n,ulong lo,ulong hi,ulong newLo,ulong newHi,out bool stored){
+        var stripe=stripes[StripeOf(p)];
+        lock(stripe){
+            var old=CompareRaw(p,n,lo,hi,newLo,newHi);
+            stored=old==(lo&Mask(n),hi);
+            if(stored)stripe.Version++;
+            return old;
+        }
+    }
+    internal ulong Rmw(ulong p,int n,int op,ulong rhs){
+        var stripe=stripes[StripeOf(p)];
+        lock(stripe){
+            ulong cur=ram.Read(p,n),mask=Mask(n);rhs&=mask;
+            int shift=64-8*n;
+            for(;;){
+                long l=(long)(cur<<shift),r=(long)(rhs<<shift);
+                ulong val=op switch{
+                    0=>unchecked(cur+rhs),1=>cur&~rhs,2=>cur^rhs,3=>cur|rhs,
+                    4=>l>=r?cur:rhs,5=>l<=r?cur:rhs,6=>Math.Max(cur,rhs),7=>Math.Min(cur,rhs),8=>rhs,
+                    _=>throw new ArgumentOutOfRangeException(nameof(op))
+                };
+                ulong seen=CompareRaw(p,n,cur,0,val&mask,0).Lo;
+                if(seen==cur){stripe.Version++;return cur;}
+                cur=seen;
+            }
+        }
     }
 }
 
 internal sealed class Mmu
 {
     internal readonly Physical Ram;
-    internal sealed class CodePage {internal readonly int[] Words=new int[1024];internal ulong Frame;internal ulong Slice,Version;}
+    internal sealed class CodePage {internal readonly int[] Words=new int[1024];internal ulong Frame;internal ulong Slice,Version;internal uint Generation;}
     readonly CodePage?[] codeFast=new CodePage[8192];readonly Dictionary<ulong,CodePage> codeAll=new(4096);
     readonly long[] isCodeFrame;readonly int[] frameGen;readonly int[] previous=new int[1024];
     ulong slice=1;ulong lastVa=ulong.MaxValue;CodePage? lastPage;long lastGlobalSmc;long lastSharedCodeMark;
@@ -524,10 +634,15 @@ internal sealed class Mmu
     [MethodImpl(MethodImplOptions.AggressiveInlining)]internal ulong Translate(ulong va,Access access)=>access switch{
         Access.Read=>TranslateRead(va),Access.Write=>TranslateWrite(va),_=>TranslateExec(va)};
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]internal uint FrameGen(ulong frame)=>(uint)Volatile.Read(ref frameGen[(int)(frame>>12)]);
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]internal bool IsCodeFrame(ulong frame){
-        uint pg=(uint)(frame>>12);return pg<frameGen.Length && (Volatile.Read(ref isCodeFrame[pg>>6])&(1L<<(int)(pg&63)))!=0;
+    // Range-check the *full* PFN before narrowing to a managed array index.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]bool TryFrameIndex(ulong address,out int pg){
+        ulong pfn=address>>12;
+        if(pfn>=(ulong)frameGen.Length){pg=0;return false;}
+        pg=(int)pfn;return true;
     }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]internal uint FrameGen(ulong frame)=>TryFrameIndex(frame,out int pg)?(uint)Volatile.Read(ref frameGen[pg]):0;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]internal bool IsCodeFrame(ulong frame)=>
+        TryFrameIndex(frame,out int pg) && (Volatile.Read(ref isCodeFrame[pg>>6])&(1L<<(pg&63)))!=0;
     bool TryPeekWalkFrame(ulong va,out ulong frame){
         if(NativeWalk!=null)return NativeWalk(va,Access.Write,out frame,out _);
         ulong p=root;
@@ -588,8 +703,8 @@ internal sealed class Mmu
         }
     }
     [MethodImpl(MethodImplOptions.AggressiveInlining)]internal void MarkCodeFrame(ulong frame){
-        uint pg=(uint)(frame>>12);if(pg>=frameGen.Length)return;
-        long mask=1L<<(int)(pg&63);
+        if(!TryFrameIndex(frame,out int pg))return;
+        long mask=1L<<(pg&63);
         if((Volatile.Read(ref isCodeFrame[pg>>6])&mask)!=0)return;
         if((Ram.NativeInvalidate==null||OnMarkCodeFrame==null) && (Interlocked.Or(ref isCodeFrame[pg>>6],mask)&mask)==0)
             Interlocked.Increment(ref Ram.SharedCodeMarkEpoch);
@@ -597,14 +712,14 @@ internal sealed class Mmu
         InvalidateWriteTlb();
     }
     [MethodImpl(MethodImplOptions.NoInlining)]internal bool MarkCodeFrameFromAot(ulong frame){
-        uint pg=(uint)(frame>>12);if(pg>=frameGen.Length)return false;
-        long mask=1L<<(int)(pg&63);
+        if(!TryFrameIndex(frame,out int pg))return false;
+        long mask=1L<<(pg&63);
         if((Interlocked.Or(ref isCodeFrame[pg>>6],mask)&mask)!=0)return false;
         Interlocked.Increment(ref Ram.SharedCodeMarkEpoch);InvalidateWriteTlb();return true;
     }
     [MethodImpl(MethodImplOptions.NoInlining)]internal void NotifySmcFromAot(ulong frame){
-        uint pg=(uint)(frame>>12);long mask=1L<<(int)(pg&63);
-        ModifiedSlow(pg,mask);
+        if(!TryFrameIndex(frame,out int pg))return;
+        ModifiedSlow(pg,1L<<(pg&63));
         InvalidateWriteTlb();
     }
     [MethodImpl(MethodImplOptions.AggressiveInlining)]internal bool MatchesCode(ulong paddr,ulong[] words,int byteLen){
@@ -617,29 +732,53 @@ internal sealed class Mmu
     [MethodImpl(MethodImplOptions.AggressiveInlining)]internal byte FetchByte(ulong pc)=>Ram.ReadByteFast(TranslateExec(pc));
     [MethodImpl(MethodImplOptions.AggressiveInlining)]internal ulong FetchExec(ulong pc,int n)=>Ram.Read(TranslateExec(pc),n);
 
-    // ARM64 G2 whole-page code cache (kept intact for Chrix.G2 compatibility)
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]internal CodePage Code(ulong pc)=>lastVa==pc>>12?lastPage!:LoadCode(pc);
+    // ARM64 executable pages use the shared physical-frame registry, including writable aliases.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]internal bool CodeCurrent(CodePage p)=>!Ram.IsSmp||p.Generation==FrameGen(p.Frame);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]internal CodePage Code(ulong pc)=>
+        lastVa==(pc>>12)&&CodeCurrent(lastPage!)?lastPage!:LoadCode(pc);
     [MethodImpl(MethodImplOptions.NoInlining)]CodePage LoadCode(ulong pc){
         ulong frame=TranslateExec(pc)&~4095UL;int idx=(int)(frame>>12)&8191;var p=codeFast[idx];
         if(p==null||p.Frame!=frame){
             if(!codeAll.TryGetValue(frame,out p)){
                 if(codeAll.Count>=24576){codeAll.Clear();Array.Clear(codeFast);}
-                p=new CodePage{Frame=frame,Version=1,Slice=slice};Ram.CodeWords(frame,p.Words);
-                codeAll[frame]=p;MarkCodeFrame(frame);CodeReloads++;
+                p=new CodePage{Frame=frame,Version=1,Slice=slice};
+                CopyCodeStable(frame,p.Words,out p.Generation);
+                codeAll[frame]=p;CodeReloads++;
             }
             codeFast[idx]=p;
         }
-        if(p.Slice!=slice){long tc=TrackStats?System.Diagnostics.Stopwatch.GetTimestamp():0;Ram.CodeWords(frame,previous);if(!p.Words.AsSpan().SequenceEqual(previous)){previous.CopyTo(p.Words,0);p.Version++;CodeReloads++;OnInvalidateCodeFrame?.Invoke(frame);}p.Slice=slice;MarkCodeFrame(frame);if(TrackStats){CodeSliceChecks++;CodeSliceTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-tc;}}
+        if(p.Slice!=slice||!CodeCurrent(p)){
+            long tc=TrackStats?System.Diagnostics.Stopwatch.GetTimestamp():0;
+            CopyCodeStable(frame,previous,out p.Generation);
+            if(!p.Words.AsSpan().SequenceEqual(previous)){previous.CopyTo(p.Words,0);p.Version++;CodeReloads++;OnInvalidateCodeFrame?.Invoke(frame);}
+            p.Slice=slice;
+            if(TrackStats){CodeSliceChecks++;CodeSliceTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-tc;}
+        }
         lastVa=pc>>12;lastPage=p;return p;
+    }
+    void CopyCodeStable(ulong frame,int[] words,out uint generation){
+        // Read the generation before marking/sampling, then verify it again. A writer
+        // that cleared the registry bit during the copy must not leave a stale snapshot.
+        do{
+            generation=FrameGen(frame);
+            if(frame!=Ram.Zero)MarkCodeFrame(frame);
+            Ram.CodeWords(frame,words);
+        }while(Ram.IsSmp&&generation!=FrameGen(frame));
+    }
+    internal void InvalidateGuestCode(ulong va){
+        // IC IVAU is by VA, but invalidate the actual frame even through an RX alias.
+        if(!TryTranslateRead(va,out ulong p)&&!TryTranslateExec(va,out p)){Faulted=false;throw new PageFault(va,Access.Read);}
+        Faulted=false;Modified(p);
     }
     [MethodImpl(MethodImplOptions.AggressiveInlining)]internal uint Fetch(ulong pc)=>(uint)Code(pc).Words[(int)(pc>>2)&1023];
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]internal bool Modified(ulong p){
-        uint pg=(uint)(p>>12);long mask=1L<<(int)(pg&63);
+        if(!TryFrameIndex(p,out int pg))return false;
+        long mask=1L<<(pg&63);
         if((Volatile.Read(ref isCodeFrame[pg>>6])&mask)!=0){ModifiedSlow(pg,mask);return true;}
         return false;
     }
-    [MethodImpl(MethodImplOptions.NoInlining)]void ModifiedSlow(uint pg,long mask){
+    [MethodImpl(MethodImplOptions.NoInlining)]void ModifiedSlow(int pg,long mask){
         // Clear the bit atomically so physical frames recycled by Linux as stack/heap never trigger false SMC again.
         ulong frame=(ulong)pg<<12;
         if(Ram.NativeInvalidate is { } invalidate){
@@ -665,9 +804,16 @@ internal sealed class Mmu
         ulong v=0;for(int i=0;i<n;i++)v|=Ram.DataRead(TranslateRead(a+(uint)i),1)<<(8*i);return v;
     }
     [MethodImpl(MethodImplOptions.AggressiveInlining)]internal void Write(ulong a,int n,ulong v){
-        ulong p=TranslateWrite(a);if((int)(a&4095)+n<=4096){Ram.DataWrite(p,n,v);Modified(p);return;}
-        // Probe every byte's page before writing even the first byte.
-        ulong p2=TranslateWrite((a|4095UL)+1);for(int i=0;i<n;i++)Ram.DataWrite(TranslateWrite(a+(uint)i),1,v>>(8*i));Modified(p);Modified(p2);
+        ulong p=TranslateWrite(a);var arm=Ram.Arm64;
+        if((int)(a&4095)+n<=4096){if(arm==null)Ram.DataWrite(p,n,v);else arm.Write(p,n,v);Modified(p);return;}
+        // Probe both pages before changing the first byte. Keep the checked PAs for the commit.
+        ulong p2=TranslateWrite((a|4095UL)+1);
+        int left=4096-(int)(a&4095);
+        for(int i=0;i<n;i++){
+            ulong pi=i<left?p+(uint)i:p2+(uint)(i-left);
+            if(arm==null)Ram.DataWrite(pi,1,v>>(8*i));else arm.Write(pi,1,v>>(8*i));
+        }
+        Modified(p);Modified(p2);
     }
 }
 internal enum Kind:uint {Budget,Syscall,Fault,Illegal,Breakpoint,Misaligned,Interrupt}

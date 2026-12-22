@@ -63,14 +63,18 @@ def denied(reply, reason):
 
 def run(t, bundle):
     home = t / 'envs'
-    env = dict(os.environ, CHRIX_HOME=str(home), CHRIX_RUNTIME=str(bundle / 'worker'),
-               CHRIX_ASSETS=str(bundle / 'assets/manifest.json'))
+    assets = bundle / 'assets/manifest.json'
+    if not assets.is_file():
+        assets = bundle / 'assets/amd64/manifest.json'
+    env = dict(os.environ, CHRIX_DAEMON_IDLE_SECONDS='1', CHRIX_HOME=str(home), CHRIX_RUNTIME=str(bundle / 'worker'),
+               CHRIX_ASSETS=str(assets.resolve(strict=True)))
     feed, bin_dir = t / 'empty-feed', t / 'cli'
     feed.mkdir()
     subprocess.run(['dotnet', 'build', ROOT / 'product/Chrix.csproj', '-c', 'Release', '--source', feed,
-                    '-p:NuGetAudit=false', '--artifacts-path', t / 'build', '-o', bin_dir, '--nologo'], check=True)
+                    '-p:NuGetAudit=false', '-p:UseAppHost=true', '--artifacts-path', t / 'build', '-o', bin_dir, '--nologo'], check=True)
     shutil.copyfile(bundle / 'chrix-job.dll', bin_dir / 'chrix-job.dll')
     exe = bin_dir / 'chrix.exe'
+    # The detached daemon must release the disposable build before TemporaryDirectory removes it.
 
     def cli(*args, check=True, timeout=50):
         r = subprocess.run([exe, *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
@@ -186,4 +190,7 @@ if __name__ == '__main__':
     parser.add_argument('--bundle', required=True, type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='chrix-auth-') as tmp:
-        run(Path(tmp).resolve(), args.bundle.resolve())
+        try:
+            run(Path(tmp).resolve(), args.bundle.resolve())
+        finally:
+            time.sleep(3)  # one second of daemon idle plus its polling interval

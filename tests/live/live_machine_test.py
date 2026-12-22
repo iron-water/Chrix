@@ -4,7 +4,7 @@
 
 The test uses the real chrix CLI with an isolated temporary CHRIX_HOME:
 
-  * chrix create NAME restricted --arch amd64 --offline
+  * chrix create NAME restricted --arch {amd64,arm64} --offline --ram MIB
   * a long-lived foreground `chrix live start NAME` subprocess
   * `chrix live exec NAME --id ... -- /bin/sh -c ...` (stdout, stderr, exit code)
   * `chrix live cancel NAME --id ...` (kills the guest process group)
@@ -25,6 +25,10 @@ Verified properties:
     with the snapshot files/process/tmpfs state and can run commands
   * exec returns separate stdout/stderr and exit codes; cancel kills the whole
     guest process group
+  * `uname` and `MemTotal` match the guest requested (use --arch arm64 --ram 4096
+    with a matching package to exercise the 4 GiB acceptance case)
+  * the intact checkpoint cannot restore with a different source ISA, and
+    damaged state cannot restore or leave behind a child
   * the cold branch checkpoint + rollback path still works as fallback
 
 The caller supplies --cli. Every subprocess is launched with an argv list (never
@@ -40,6 +44,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -73,6 +78,29 @@ def _tail(path: Path | None, limit: int = 4000) -> str:
 
 def _fmt_cmd(args) -> str:
     return " ".join(str(a) for a in args)
+
+
+def add_guest_options(parser):
+    parser.add_argument("--arch", choices=("amd64", "arm64"), default="amd64")
+    parser.add_argument("--cpus", type=int, choices=range(1, 9), default=2)
+    parser.add_argument("--ram", type=int, default=512, metavar="MIB", help="guest RAM in MiB")
+
+
+@contextmanager
+def corrupt_first_byte(path: Path):
+    # Test only an owned fixture. Close the file before restore, so rejection
+    # is not merely a Windows sharing violation.
+    with path.open("r+b") as f:
+        original = f.read(1)
+        if not original:
+            raise AssertionError(f"empty checkpoint file: {path}")
+        f.seek(0)
+        f.write(bytes([original[0] ^ 1]))
+    try:
+        yield
+    finally:
+        with path.open("r+b") as f:
+            f.write(original)
 
 
 def probe_script() -> str:
@@ -251,6 +279,29 @@ class LiveTest:
             time.sleep(0.25)
         raise AssertionError(f"environment {name} is still listed after live drop")
 
+    def require_guest_shape(self, name: str, arch: str, ram: int):
+        r = self.live_exec(name, "uname -m && awk '/^MemTotal:/ {print $2, $3}' /proc/meminfo")
+        fields = _text(r.stdout).split()
+        if len(fields) != 3 or not fields[1].isdigit():
+            raise AssertionError(f"{name}: invalid uname/MemTotal probe output: {r.stdout!r}")
+        machine, mem_kib, unit = fields
+        expected_machine = {"amd64": "x86_64", "arm64": "aarch64"}[arch]
+        upper = ram * 1024
+        lower = upper - min(upper // 5, 512 * 1024)  # Linux reserves part of configured RAM.
+        if machine != expected_machine or unit != "kB" or not lower <= int(mem_kib) <= upper:
+            raise AssertionError(f"{name}: expected {expected_machine} and {lower}..{upper} kB, got {r.stdout!r}")
+
+    def require_restore_rejected(self, source: str, label: str, target: str, reason: bytes | None = None):
+        self.envs.add(target)
+        self.children.add(target)
+        r = self.run("live", "restore", source, label, target, timeout=145, check=False)
+        if r.returncode == 0 or (self.home / target).exists() or (reason and reason not in r.stderr):
+            raise AssertionError(
+                f"restore did not reject {source}/{label} cleanly (expected {reason!r}, rc={r.returncode})\n"
+                f"STDOUT:\n{_text(r.stdout)}\nSTDERR:\n{_text(r.stderr)}")
+        self.envs.discard(target)
+        self.children.discard(target)
+
     def probe_guest(self, name: str, tag: str, timeout: float = 30) -> dict:
         r = self.live_exec(name, probe_script(), exec_id=f"probe-{tag}", timeout=timeout)
         values = {}
@@ -308,7 +359,7 @@ class LiveTest:
             time.sleep(0.5)
 
 
-def run_live_test(t: LiveTest):
+def run_live_test(t: LiveTest, *, arch: str = "amd64", cpus: int = 2, ram: int = 512):
     token = "live-" + secrets.token_hex(6)
     base_text = "base-" + token
     parent_text = "parent-" + token
@@ -319,13 +370,15 @@ def run_live_test(t: LiveTest):
     t.envs.update({PARENT, CHILD, RESTORED})
     t.children.update({CHILD, RESTORED})
 
-    created = t.run_json("create", PARENT, "restricted", "--arch", "amd64", "--offline", "--cpus", "2", "--ram", "512", timeout=180)
-    if created.get("architecture") not in (None, "amd64"):
-        raise AssertionError(f"create did not produce an amd64 environment: {created!r}")
+    created = t.run_json("create", PARENT, "restricted", "--arch", arch, "--offline",
+                         "--cpus", cpus, "--ram", ram, timeout=180)
+    if created.get("architecture") != arch:
+        raise AssertionError(f"create did not produce a {arch} environment: {created!r}")
     if created.get("name") not in (None, PARENT):
         raise AssertionError(f"create returned an unexpected environment: {created!r}")
 
     parent = t.start_foreground(PARENT, timeout=180)
+    t.require_guest_shape(PARENT, arch, ram)
 
     # ---- 1. live exec: separate stdout/stderr and exit code -----------------------------
     out_text = "OUT-" + token
@@ -488,6 +541,7 @@ def run_live_test(t: LiveTest):
     if forked.get("processState") is not True:
         raise AssertionError(f"live fork did not report processState=true: {forked!r}")
     t.wait_ready(CHILD, timeout=60)
+    t.require_guest_shape(CHILD, arch, ram)
 
     assert_parent_alive("parent-after-fork", base_text)
 
@@ -541,7 +595,13 @@ def run_live_test(t: LiveTest):
         exec_id="snap-write",
         timeout=30,
     )
-    ckpt = t.run_json("live", "checkpoint", PARENT, "snap-1", timeout=600)
+    label = "snap-1"
+    ckpt = t.run_json("live", "checkpoint", PARENT, label, timeout=600)
+    image = t.home / PARENT / "hot" / label
+    manifest = json.loads((image / "machine.json").read_bytes())
+    wanted = {"arch": arch, "cpus": cpus, "ramMiB": ram}
+    if any(manifest.get(k) != v for k, v in wanted.items()):
+        raise AssertionError(f"checkpoint does not bind the source guest shape {wanted!r}: {manifest!r}")
     if ckpt.get("environment") not in (None, PARENT):
         raise AssertionError(f"live checkpoint returned an unexpected environment: {ckpt!r}")
     if "processState" in ckpt and ckpt["processState"] is not True:
@@ -574,12 +634,27 @@ def run_live_test(t: LiveTest):
     if stopped_exec.returncode == 0:
         raise AssertionError(f"live exec still works after stopping {PARENT}")
 
-    restored = t.run_json("live", "restore", PARENT, "snap-1", RESTORED, timeout=600)
+    # Leave the sealed image untouched and change only the stopped source's ISA.
+    # The source retains the same name, ID and root, so an identity-only check is insufficient.
+    env_file = t.home / PARENT / "environment.json"
+    original = env_file.read_bytes()
+    wrong_isa = {**json.loads(original), "Architecture": "arm64" if arch == "amd64" else "amd64"}
+    try:
+        env_file.write_text(json.dumps(wrong_isa), encoding="utf-8")
+        t.require_restore_rejected(PARENT, label, "wrong-isa", b"live image architecture mismatch")
+    finally:
+        env_file.write_bytes(original)
+    with corrupt_first_byte(image / "state.bin"):
+        t.require_restore_rejected(PARENT, label, "damaged-state", b"worker state mismatch")
+
+    # The same checkpoint still restores after the fixture is put back.
+    restored = t.run_json("live", "restore", PARENT, label, RESTORED, timeout=600)
     if restored.get("environment") not in (None, RESTORED):
         raise AssertionError(f"live restore returned an unexpected environment: {restored!r}")
     if restored.get("processState") is not True:
         raise AssertionError(f"live restore did not report processState=true: {restored!r}")
     t.wait_ready(RESTORED, timeout=60)
+    t.require_guest_shape(RESTORED, arch, ram)
 
     r0 = t.probe_guest(RESTORED, "restored-after-boot")
     if not r0["BOOT"] or r0["BOOT"] == parent_boot:
@@ -687,6 +762,7 @@ def run_live_test(t: LiveTest):
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--cli", type=Path, required=True, help="chrix CLI executable")
+    add_guest_options(ap)
     args = ap.parse_args()
     cli = args.cli.resolve()
     if not cli.is_file():
@@ -694,10 +770,11 @@ def main() -> int:
         return 2
     test = LiveTest(cli)
     try:
-        run_live_test(test)
+        run_live_test(test, arch=args.arch, cpus=args.cpus, ram=args.ram)
     finally:
         test.cleanup()
-    print("PASS live machine black-box test (fork/checkpoint/restore/drop/exec/cancel/cold-rollback)")
+    print(f"PASS live machine {args.arch}, {args.cpus} vCPU, {args.ram} MiB "
+          "(fork/checkpoint/restore/rejection/drop/exec/cancel/cold-rollback)")
     return 0
 
 

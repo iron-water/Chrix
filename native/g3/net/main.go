@@ -37,6 +37,7 @@ func run() error {
 	shmTag := ""
 	winTunDll := ""
 	winTunAdapter := ""
+	portControl := ""
 	egressProxyPort := uint16(0)
 	egressBlockDirect := false
 	args := os.Args[1:]
@@ -53,6 +54,12 @@ func run() error {
 			args = args[2:]
 		case args[0] == "--wintun-adapter" && len(args) >= 2:
 			winTunAdapter = args[1]
+			args = args[2:]
+		case args[0] == "--port-control" && len(args) >= 2 && portControl == "":
+			portControl = args[1]
+			if portControl == "" {
+				return errors.New("empty port-control name")
+			}
 			args = args[2:]
 		case args[0] == "--egress-proxy-port" && len(args) >= 2:
 			p, err := strconv.ParseUint(args[1], 10, 16)
@@ -71,6 +78,9 @@ func run() error {
 doneFlags:
 	if egressBlockDirect && egressProxyPort == 0 {
 		return fmt.Errorf("--egress-block-direct requires --egress-proxy-port")
+	}
+	if portControl != "" && (winTunDll != "" || len(args) != 0) {
+		return errors.New("managed ports cannot be mixed with WinTUN or legacy listeners")
 	}
 	fw:=map[string]string{}
 	for _,s:=range args { // hostIP:hostPort=guestPort; an explicit unicast binding, never a wildcard/broadcast/multicast
@@ -108,8 +118,10 @@ doneFlags:
 		}
 		return runWinTun(context.Background(), transport, winTunDll, winTunAdapter, fw)
 	}
+	var strictFilter *egressFilterConn
 	if egressBlockDirect {
-		transport = newEgressFilterConn(transport, egressProxyPort, fw)
+		strictFilter = newEgressFilterConn(transport, egressProxyPort, fw)
+		transport = strictFilter
 	}
 	inFlight := 32
 	if fast || shmTag != "" {
@@ -117,6 +129,13 @@ doneFlags:
 	}
 	config:=types.Configuration{MTU:1500,Subnet:"192.168.127.0/24",GatewayIP:"192.168.127.1",GatewayMacAddress:"5a:94:ef:e4:0c:dd",DHCPStaticLeases:map[string]string{"192.168.127.2":"02:00:00:00:03:01"},GatewayVirtualIPs:[]string{"192.168.127.254"},NAT:map[string]string{"192.168.127.254":"127.0.0.1"},Forwards:fw,TCPMaxInFlight:inFlight,TCPConnectTimeout:10}
 	config.DNS=[]types.Zone{{Name:"chrix.internal.",Protected:true,Records:[]types.Record{{Name:"host",IP:net.IPv4(192,168,127,254)}}}}
+	if portControl != "" {
+		err := runLiveNetwork(portControl, config, transport, strictFilter, shmTag != "")
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
 	v,err:=virtualnetwork.New(&config);if err!=nil{return err};defer v.Close()
 	if shmTag != "" {
 		// Signal Broker only after virtualnetwork + all explicit forward listeners are bound cleanly (fail-closed on bind error).
@@ -127,4 +146,5 @@ doneFlags:
 	}
 	return nil
 }
+func writeShmReady() { fmt.Fprintln(os.Stdout, "SHM_READY") }
 func main(){if err:=run();err!=nil{fmt.Fprintln(os.Stderr,err);os.Exit(1)}}

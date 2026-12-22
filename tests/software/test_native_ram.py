@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Fast checks for the W4 user-side RAM harness in tests/software/native-ubuntu.py.
 
-No guest, WSL distribution, Node.js or tsc is started: the CLI process is replaced by a fake
-Popen, the generated guest job is inspected as text (plus `sh -n` / `node --check` when a local
-parser exists), and the newc cpio builder is checked with an independent parser.
+By default no guest or WSL distribution is started: the CLI is replaced by a fake Popen,
+the job is inspected as text, and the newc cpio builder is checked with an independent parser.
+The optional P8 real gate requires CHRIX_P8_CLI, CHRIX_P8_RUNTIME (worker directory), and
+CHRIX_P8_ARM64_INIT (static ELF built from native/g2/test/p8-ram-guest.c). It boots ARM64
+at 4096 and 5120 MiB with two vCPUs; run it only with an integrated runtime and enough host RAM.
 """
 import contextlib
 import hashlib
@@ -73,8 +75,8 @@ class FakeProc:
         pass
 
 
-def devices_line(mode='interp', cpus=1):
-    devices = {'rc': 0, 'machine': 62, 'cpus': cpus, 'mode': mode, 'largePages': False,
+def devices_line(mode='interp', cpus=1, machine=62):
+    devices = {'rc': 0, 'machine': machine, 'cpus': cpus, 'mode': mode, 'largePages': False,
                'aot': False, 'hostMath': True, 'mathSteps': 4}
     if mode == 'jit':
         devices['compiled'] = 1000
@@ -501,6 +503,65 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(found['node'], (self.ts / 'node').resolve())
         with self.assertRaises(ValueError):
             nu.find_typescript_root(self.tmp / 'missing')
+
+
+P8_ENV = ('CHRIX_P8_CLI', 'CHRIX_P8_RUNTIME', 'CHRIX_P8_ARM64_INIT')
+P8_MARKER = re.compile(r'P8-ARM64-RAM-PASS memTotalKb=(\d+) online=2 lse=20000 exclusive=20000')
+
+
+def p8_arm64_passes(rc, output, ram_mib):
+    lines = output.splitlines()
+    markers = [P8_MARKER.fullmatch(s) for s in lines if s.startswith('P8-ARM64-RAM-')]
+    rows = [s.removeprefix('[devices] ') for s in lines if s.startswith('[devices] ')]
+    if rc != 0 or not nu.isolated_exit(lines) or len(markers) != 1 or markers[0] is None or len(rows) != 1:
+        return False
+    lo, hi = nu.capacity_bounds(ram_mib)
+    total = int(markers[0][1])
+    if not lo <= total <= hi or ram_mib > 4096 and total <= 4096 * 1024:
+        return False
+    try:
+        d = json.loads(rows[0])
+    except ValueError:
+        return False
+    return (isinstance(d, dict) and d.get('rc') == 0 and d.get('machine') == 183
+            and d.get('cpus') == 2 and d.get('mode') == 'jit'
+            and type(d.get('compiled')) is int and d['compiled'] > 0)
+
+
+class Arm64RamEvidenceTests(unittest.TestCase):
+    def test_requires_capacity_smp_and_arm64_under_the_real_broker_contract(self):
+        marker = 'P8-ARM64-RAM-PASS memTotalKb=5000000 online=2 lse=20000 exclusive=20000\n'
+        devices = devices_line('jit', cpus=2, machine=183)
+        valid = marker + devices + BROKER_LINE
+        self.assertTrue(p8_arm64_passes(0, valid, 5120))
+        self.assertFalse(p8_arm64_passes(2, valid, 5120))
+        for bad in (valid.replace('5000000', '4000000'), valid.replace('183', '62'),
+                    valid.replace('exclusive=20000', 'exclusive=19999'),
+                    valid.replace('online=2', 'online=1'), valid.replace('"compiled": 1000', '"compiled": 0'),
+                    valid.replace('capabilities=0', 'capabilities=1'), valid + marker):
+            self.assertFalse(p8_arm64_passes(0, bad, 5120), bad)
+
+    @unittest.skipUnless(os.name == 'nt' and any(os.getenv(k) for k in P8_ENV), 'opt in with CHRIX_P8_* on Windows')
+    def test_real_arm64_4gib_and_above(self):
+        cli, runtime, init = (Path(os.environ[k]).resolve(strict=True) for k in P8_ENV)
+        binary = init.read_bytes()
+        self.assertEqual(binary[:6], b'\x7fELF\x02\x01')
+        self.assertEqual(int.from_bytes(binary[18:20], 'little'), 183)
+        with tempfile.TemporaryDirectory(prefix='p8-arm64-ram-') as d:
+            work = Path(d)
+            archive = work / 'p8-arm64.cpio'
+            archive.write_bytes(nu.newc_cpio([('dev', 0o40755, b''), ('proc', 0o40755, b''),
+                                              ('init', 0o100755, binary)]))
+            for ram in (4096, 5120):
+                with self.subTest(ram=ram):
+                    env = dict(os.environ, CHRIX_HOME=str(work / f'home-{ram}'), CHRIX_RUNTIME=str(runtime),
+                               CHRIX_NO_WARM_POOL='1')
+                    p = subprocess.run([str(cli), 'boot', str(archive), nu.sha(archive), 'console=hvc0 rdinit=/init',
+                                        str(ram), 'jit', '--arch', 'arm64', '--offline', '--cpus', '2', '--timeout', '120'],
+                                       cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace', timeout=140,
+                                       creationflags=subprocess.CREATE_NO_WINDOW)
+                    self.assertTrue(p8_arm64_passes(p.returncode, p.stdout, ram), p.stdout[-12000:])
 
 
 if __name__ == '__main__':

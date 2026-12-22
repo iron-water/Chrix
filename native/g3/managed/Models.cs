@@ -11,7 +11,11 @@ internal sealed class ConsoleDevice:Virtio
     void PushInput(byte[] data){var q=inputQ!;lock(q){while(q.Count>=8)Monitor.Wait(q);q.Enqueue(data);}}
     Task Keys(){try{for(;;){var k=Console.ReadKey(true);string s=k.Key switch{ConsoleKey.Enter=>"\r",ConsoleKey.Backspace=>"\x7f",ConsoleKey.UpArrow=>"\x1b[A",ConsoleKey.DownArrow=>"\x1b[B",ConsoleKey.RightArrow=>"\x1b[C",ConsoleKey.LeftArrow=>"\x1b[D",_=>k.KeyChar.ToString()};PushInput(System.Text.Encoding.UTF8.GetBytes(s));}}catch(InvalidOperationException){}return Task.CompletedTask;}
     async Task Fill(Stream src){try{for(;;){byte[] b=new byte[4096];int n=await src.ReadAsync(b);if(n==0)break;PushInput(n==b.Length?b:b[..n]);}}catch(IOException){}}
-    long nextSize;internal Func<uint>? GetSize{get;set;}internal void PollSize(){if(GetSize==null||Environment.TickCount64<nextSize)return;nextSize=Environment.TickCount64+250;uint both=GetSize();Resize((ushort)both,(ushort)(both>>16));}
+    long nextSize;
+    internal Func<uint>? GetSize{get;set;}
+    internal Func<long>? SizeClockMilliseconds{get;set;}
+    internal Action<byte[]>? OnWrite{get;set;}
+    internal void PollSize(){if(GetSize==null)return;long now=SizeClockMilliseconds?.Invoke()??Environment.TickCount64;if(now<nextSize)return;nextSize=now+250;uint both=GetSize();Resize((ushort)both,(ushort)(both>>16));}
     // Fork rebind: the child worker owns its own console pipes and size source (GetSize), so the
     // host handles stay. Only drop a host input chunk the parent had partially delivered and
     // force the next poll to re-read the child's terminal size.
@@ -22,7 +26,7 @@ internal sealed class ConsoleDevice:Virtio
     internal override uint Generation=>generation;
     protected override uint Config(uint off,int size){uint val=Cols|((uint)Rows<<16);return off<4?(val>>(int)(off*8))&(size==1?255u:size==2?65535u:uint.MaxValue):0;}
     protected override int? Handle(int index,Chain chain){
-        if(index==1){if(chain.Count(true)!=0)throw new InvalidDataException("console TX direction");var b=chain.Read();output.Write(b);output.Flush();Tx+=(uint)b.Length;return 0;}
+        if(index==1){if(chain.Count(true)!=0)throw new InvalidDataException("console TX direction");var b=chain.Read();OnWrite?.Invoke(b);output.Write(b);output.Flush();Tx+=(uint)b.Length;return 0;}
         if(chain.Count(false)!=0||chain.Count(true)==0)throw new InvalidDataException("console RX direction");
         if(chunk==null){if(inputQ==null)return null;lock(inputQ){if(!inputQ.TryDequeue(out chunk))return null;Monitor.Pulse(inputQ);}}
         int n=Math.Min(chain.Count(true),chunk!.Length-cursor);chain.Write(chunk.AsSpan(cursor,n).ToArray());cursor+=n;if(cursor==chunk.Length){cursor=0;chunk=null;}Rx+=(uint)n;return n;
@@ -56,6 +60,8 @@ internal sealed class FileBlock(FileStream f,bool ro,bool durable=true):IBlock
 internal sealed class BlockDevice(IBlock store):Virtio(2,1,(1u<<1)|(1u<<2)|(1u<<6)|(1u<<9)|(store.ReadOnly?1u<<5:0))
 {
     internal long Reads,Writes,Flushes,Batches,MaxBatched,Pipelined,PumpTicks,WaitTicks;internal IBlock Store=>store;
+    // Count a logical write only once, after its individual backend acknowledgement.
+    internal Action<int>? WriteCompleted;
     byte[] readBuf=new byte[65536+1];
     internal bool Settled(Dma ram)=>Configured && Q[0].Ready && ram.U16(Q[0].Avail+2)==Q[0].Next;
     const int MaxBatch=64,MaxBatchBytes=1536*1024,MaxBatchPayload=2*1024*1024;
@@ -127,7 +133,7 @@ internal sealed class BlockDevice(IBlock store):Virtio(2,1,(1u<<1)|(1u<<2)|(1u<<
             if(r.Status==0){
                 switch(r.Type){
                     case 0:{byte[] buf=ArrayPool<byte>.Shared.Rent(r.DataLen);try{if(store is IPipelinedBlock pb)pb.ReadArray(r.At,buf,r.DataLen);else store.Read(r.At,buf.AsSpan(0,r.DataLen));c.Write(buf,0,r.DataLen);}finally{ArrayPool<byte>.Shared.Return(buf);}c.LastByte(0);used=r.DataLen+1;Reads++;break;}
-                    case 1:store.Write(r.At,r.Data!.AsSpan(r.DataOffset,r.DataLen));c.LastByte(0);Writes++;break;
+                    case 1:store.Write(r.At,r.Data!.AsSpan(r.DataOffset,r.DataLen));WriteCompleted?.Invoke(r.DataLen);c.LastByte(0);Writes++;break;
                     case 4:store.Flush();c.LastByte(0);Flushes++;break;
                     case 8:{var id=new byte[20];"chrix-virtio"u8.CopyTo(id);c.Write(id);c.LastByte(0);used=21;break;}
                     default:used=1;break;
@@ -200,7 +206,7 @@ internal sealed class BlockDevice(IBlock store):Virtio(2,1,(1u<<1)|(1u<<2)|(1u<<
         if(r.Status==0){
             switch(r.Type){
                 case 0:c.Write(r.Data!,r.DataOffset,r.DataLen);c.LastByte(0);used=r.DataLen+1;Reads++;break;
-                case 1:c.LastByte(0);used=1;Writes++;break;
+                case 1:WriteCompleted?.Invoke(r.DataLen);c.LastByte(0);used=1;Writes++;break;
                 case 4:c.LastByte(0);used=1;Flushes++;break;
                 case 8:{var id=new byte[20];"chrix-virtio"u8.CopyTo(id);c.Write(id);c.LastByte(0);used=21;break;}
                 default:used=1;break;
@@ -220,19 +226,43 @@ internal sealed class BlockDevice(IBlock store):Virtio(2,1,(1u<<1)|(1u<<2)|(1u<<
             if(type==4){if(header.Length!=16||c.Count(true)!=1)throw new InvalidDataException("flush payload");store.Flush();Flushes++;}
             else if(type==8){if(header.Length!=16||c.Count(true)<21)throw new InvalidDataException("ID payload");var id=new byte[20];"chrix-virtio"u8.CopyTo(id);c.Write(id);c.LastByte(0);return 21;}
             else if(type is 0 or 1){if(sector>(ulong)store.Length/512||n%512!=0||(uint)n>(ulong)store.Length-sector*512||type==1&&(store.ReadOnly||c.Count(true)!=1)||type==0&&header.Length!=16){c.LastByte(1);return 1;}
-                long at=(long)sector*512;if(type==0){if(readBuf.Length<n+1)readBuf=new byte[n+1];store.Read(at,readBuf.AsSpan(0,n));readBuf[n]=0;c.Write(readBuf,n+1);Reads++;return n+1;}else{store.Write(at,header.AsSpan(16));Writes++;}}
+                long at=(long)sector*512;if(type==0){if(readBuf.Length<n+1)readBuf=new byte[n+1];store.Read(at,readBuf.AsSpan(0,n));readBuf[n]=0;c.Write(readBuf,n+1);Reads++;return n+1;}else{store.Write(at,header.AsSpan(16));WriteCompleted?.Invoke(n);Writes++;}}
             else{c.LastByte(2);return 1;}c.LastByte(0);return 1;
         }catch(IOException){c.LastByte(1);return 1;}
     }
 }
 internal sealed class DeviceBus(Virtio?[] devs)
 {
-    readonly object ringsLock=new();(ulong p,ulong size)[] rings=[];long accesses;int quiesced;internal long Accesses=>Volatile.Read(ref accesses);
+    (ulong p,ulong size)[] rings=[];long accesses;int quiesced;internal long Accesses=>Volatile.Read(ref accesses);
     static int OutboundQueueIndex(Virtio d)=>d.Id switch{2 or 9=>0,1 or 3 or 19=>1,_=>-1};
     void LockAllGates(Action action){
         int held=0;
         try{for(;held<devs.Length;held++)if(devs[held] is {} d)Monitor.Enter(d.Gate);action();}
         finally{for(int i=held-1;i>=0;i--)if(devs[i] is {} d)Monitor.Exit(d.Gate);}
+    }
+    void PublishActiveRingsLocked(){
+        var list=new List<(ulong p,ulong size)>();
+        foreach(var d in devs)d?.AppendActiveRings(list);
+        for(int i=0;i<list.Count;i++)for(int j=0;j<i;j++)
+            if(VQueue.Overlap(list[i].p,list[i].size,list[j].p,list[j].size))throw new InvalidDataException("queue aliases another ring");
+        Volatile.Write(ref rings,list.ToArray());
+    }
+    // Restore uses the same publication as a guest queue topology change, before
+    // any restored vCPU starts. No pump can see Ready without the protection table.
+    internal void PublishRestoredRings()=>LockAllGates(PublishActiveRingsLocked);
+    void UpdateRingTopology(Dma mem,uint slot,Virtio d,uint off,int width,uint val){
+        LockAllGates(()=>{
+            if(Volatile.Read(ref quiesced)!=0)return;
+            try{d.Register(mem,off,width,true,val);}
+            catch(InvalidDataException ex){Console.Error.WriteLine($"[virtio] reject {slot}/{off:x}: {ex.Message}");d.Fail();return;}
+            try{PublishActiveRingsLocked();}
+            catch(InvalidDataException){
+                // Only QueueReady=1 can add a range. Remove it before another
+                // vCPU can pump either device with the last published table.
+                if(off==68&&val==1)d.Register(mem,off,width,true,0);
+                throw;
+            }
+        });
     }
     uint ParkBlockBoundary(Dma mem){
         uint code=0;int drives=0,durable=0;
@@ -269,32 +299,27 @@ internal sealed class DeviceBus(Virtio?[] devs)
         if(Volatile.Read(ref quiesced)!=0)return default;
         Interlocked.Increment(ref accesses);uint result=0,irq=0;
         if(slot==0xfffffffe && off==0 && width==0 && !wr && val==0)return(ParkBlockBoundary(mem),0);
-        if(slot==uint.MaxValue&&devs.Length!=0&&devs[0] is ConsoleDevice console){if(Monitor.TryEnter(console.Gate)){try{console.PollSize();}finally{Monitor.Exit(console.Gate);}}}
+        if(slot==uint.MaxValue&&devs.Length!=0&&devs[0] is ConsoleDevice console){if(Monitor.TryEnter(console.Gate)){try{if(Volatile.Read(ref quiesced)==0)console.PollSize();}finally{Monitor.Exit(console.Gate);}}}
         if(slot!=uint.MaxValue){if(slot>=devs.Length)return default;var d=devs[slot];if(d==null)return default;
-            bool rebuildRings=false;
-            lock(d.Gate){
-                try{result=d.Register(mem,off,width,wr,val);rebuildRings=wr&&(off==68||off==112);}
-                catch(InvalidDataException ex){Console.Error.WriteLine($"[virtio] reject {slot}/{off:x}: {ex.Message}");d.Fail();}
-                if(!wr||off!=80){uint iq=Volatile.Read(ref d.Irq);if(iq!=0)irq|=1u<<(16+(int)slot);}
-                else{try{d.Pump(mem,Volatile.Read(ref rings));}catch(InvalidDataException ex){Console.Error.WriteLine($"[virtio] reject queue {slot}: {ex.Message}");d.Fail();}if(Volatile.Read(ref d.Irq)!=0)irq|=1u<<(16+(int)slot);}
+            if(wr&&(off==68||(off==112&&val==0))){
+                UpdateRingTopology(mem,slot,d,off,width,val);
+                if(Volatile.Read(ref d.Irq)!=0)irq|=1u<<(16+(int)slot);
             }
-            if(rebuildRings){
-                lock(ringsLock){
-                    var list=new List<(ulong p,ulong size)>();
-                    foreach(var x in devs)if(x!=null)lock(x.Gate)x.AppendActiveRings(list);
-                    for(int i=0;i<list.Count;i++)for(int j=0;j<i;j++)if(VQueue.Overlap(list[i].p,list[i].size,list[j].p,list[j].size))throw new InvalidDataException("queue aliases another ring");
-                    Volatile.Write(ref rings,list.ToArray());
-                }
+            else lock(d.Gate){
+                if(Volatile.Read(ref quiesced)!=0)return default;
+                try{result=d.Register(mem,off,width,wr,val);}
+                catch(InvalidDataException ex){Console.Error.WriteLine($"[virtio] reject {slot}/{off:x}: {ex.Message}");d.Fail();}
+                if(wr&&off==80){try{d.Pump(mem,Volatile.Read(ref rings));}catch(InvalidDataException ex){Console.Error.WriteLine($"[virtio] reject queue {slot}: {ex.Message}");d.Fail();}}
+                if(Volatile.Read(ref d.Irq)!=0)irq|=1u<<(16+(int)slot);
             }
             for(int i=0;i<devs.Length;i++)if(i!=(int)slot&&devs[i] is {} od&&Volatile.Read(ref od.Irq)!=0)irq|=1u<<(16+i);
             return(result,irq);
         }
-        var snap=Volatile.Read(ref rings);
         for(int i=0;i<devs.Length;i++)if(devs[i] is {} d){
             bool mustEnter=d is EthernetDevice eth&&eth.HasPendingWake;
             if(mustEnter)Monitor.Enter(d.Gate);
             else if(!Monitor.TryEnter(d.Gate)){if(Volatile.Read(ref d.Irq)!=0)irq|=1u<<(16+i);continue;}
-            try{d.Pump(mem,snap);}catch(InvalidDataException ex){Console.Error.WriteLine($"[virtio] reject queue {i}: {ex.Message}");d.Fail();}
+            try{if(Volatile.Read(ref quiesced)==0)d.Pump(mem,Volatile.Read(ref rings));}catch(InvalidDataException ex){Console.Error.WriteLine($"[virtio] reject queue {i}: {ex.Message}");d.Fail();}
             finally{Monitor.Exit(d.Gate);}
             if(Volatile.Read(ref d.Irq)!=0)irq|=1u<<(16+i);
         }

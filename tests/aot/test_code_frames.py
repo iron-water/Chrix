@@ -22,8 +22,15 @@ class CodeFrameOwnershipTests(unittest.TestCase):
         self.assertIn('if (!lib.SharesFrames) M.NotifySmcFromAot', ENGINE)
 
     def test_shared_registry_bounds_are_checked(self):
-        self.assertIn('pg<frameGen.Length &&', MEMORY)
-        self.assertIn('if(pg>=frameGen.Length)return false;', MEMORY)
+        start = MEMORY.index('bool TryFrameIndex(ulong address,out int pg)')
+        bound = MEMORY[start:MEMORY.index('internal uint FrameGen(', start)]
+        self.assertIn('ulong pfn=address>>12;', bound)
+        self.assertLess(bound.index('if(pfn>=(ulong)frameGen.Length){pg=0;return false;}'),
+                        bound.index('pg=(int)pfn;return true;'))
+        self.assertIn('TryFrameIndex(frame,out int pg) && (Volatile.Read(ref isCodeFrame[pg>>6])', MEMORY)
+        mark = MEMORY[MEMORY.index('internal bool MarkCodeFrameFromAot(ulong frame)'):]
+        self.assertLess(mark.index('if(!TryFrameIndex(frame,out int pg))return false;'),
+                        mark.index('Interlocked.Or(ref isCodeFrame[pg>>6]'))
         self.assertIn('ram.End >> 12', ENGINE)
 
 

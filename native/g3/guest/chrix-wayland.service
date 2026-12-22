@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=Chrix guest Wayland relay
+After=local-fs.target
+ConditionKernelCommandLine=chrix.wayland=1
+
+[Service]
+User=root
+RuntimeDirectory=chrix-wayland
+RuntimeDirectoryMode=0700
+Environment=XDG_RUNTIME_DIR=/run/chrix-wayland
+ExecStart=/usr/local/lib/chrix/chrix-wayland-relay --text-clipboard
+Restart=on-failure
+RestartSec=1s
+TimeoutStopSec=5s
+
+[Install]
+WantedBy=multi-user.target

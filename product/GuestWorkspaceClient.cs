@@ -26,7 +26,7 @@ internal sealed record GuestEntry(string Name, string Relative, bool IsDir, long
 internal sealed class GuestWorkspaceClient : IDisposable
 {
     internal const long MaxHydrate = 128L << 20;
-    const int MaxListPages = 256;
+    internal const int MaxListPages = 256;
     const int MaxEntriesPerPage = 128;
     const string HelpersDir = "/run/chrix-cf";
     const string PythonHelper = "list.py";
@@ -34,6 +34,8 @@ internal sealed class GuestWorkspaceClient : IDisposable
     const string ServerHelper = "serve.py";
 
     readonly GuestStream stream;
+    readonly Instance? metadataGuest;
+    readonly CancellationToken stop;
     readonly string guestRoot;
     readonly int cacheMs;
     readonly object gate = new();
@@ -43,9 +45,11 @@ internal sealed class GuestWorkspaceClient : IDisposable
     bool helpersReady, posixOnly;
     int port;
 
-    internal GuestWorkspaceClient(string pipeName, string guestRoot, int cacheMs = 5000)
+    internal GuestWorkspaceClient(Instance guest, string guestRoot, int cacheMs = 5000, CancellationToken stop = default)
     {
-        stream = new GuestStream(pipeName);
+        stream = new GuestStream(Workspace.Pipe(guest));
+        metadataGuest = guest.Architecture == "arm64" ? guest : null;
+        this.stop = stop;
         string trimmed = guestRoot.TrimEnd('/');
         this.guestRoot = trimmed.Length > 0 ? trimmed : "/";
         this.cacheMs = Math.Max(500, cacheMs);
@@ -320,7 +324,7 @@ internal sealed class GuestWorkspaceClient : IDisposable
             var probe = Run("/bin/sh", ["-c",
                 "umask 077 && mkdir -p /run/chrix-cf && chmod 700 /run/chrix-cf && rm -f /run/chrix-cf/serve.py /run/chrix-cf/list.py /run/chrix-cf/list.sh /run/chrix-cf/port /run/chrix-cf/token && command -v python3 >/dev/null 2>&1"]);
             posixOnly = probe.Exit != 0;
-            if (!posixOnly && stream.TryWriteFile(HelpersDir + "/" + ServerHelper, Encoding.UTF8.GetBytes(ServerSource)))
+            if (metadataGuest == null && !posixOnly && stream.TryWriteFile(HelpersDir + "/" + ServerHelper, Encoding.UTF8.GetBytes(ServerSource)))
             {
                 StartServer();
             }
@@ -501,30 +505,12 @@ internal sealed class GuestWorkspaceClient : IDisposable
         if (listings.TryGetValue(key, out var cached) && cached.Expiry > Environment.TickCount64)
             return cached.Items;
 
-        List<GuestEntry> items = [];
+        List<GuestEntry> items;
         lock (gate)
         {
             EnsureHelpers();
             string path = GuestPath(key);
-            string after = "";
-            for (int page = 0; page < MaxListPages; page++)
-            {
-                List<GuestEntry> entries = [];
-                if (port != 0)
-                {
-                    byte[]? body = Http("/list?path=" + Esc(path) + "&after=" + Esc(after)
-                        + "&limit=" + MaxEntriesPerPage.ToString(System.Globalization.CultureInfo.InvariantCulture));
-                    if (body != null) entries = ParseJson(body, key);
-                }
-                if (entries.Count == 0 && port == 0)
-                {
-                    entries = ListPageOneShot(path, key, after);
-                    if (posixOnly || entries.Count < MaxEntriesPerPage) { items.AddRange(entries); break; }
-                }
-                items.AddRange(entries);
-                if (entries.Count < MaxEntriesPerPage) break;
-                after = entries[^1].Name;
-            }
+            items = metadataGuest != null ? GuestFiles.ProjectionList(metadataGuest, path, key, stop) : ListWithHelpers(path, key);
         }
 
         long exp = Environment.TickCount64 + cacheMs;
@@ -532,6 +518,27 @@ internal sealed class GuestWorkspaceClient : IDisposable
         listings[key] = (exp, items);
         if (statCache.Count > 16384) statCache.Clear();
         foreach (var e in items) statCache[e.Relative] = (exp, e);
+        return items;
+    }
+
+    List<GuestEntry> ListWithHelpers(string path, string key)
+    {
+        List<GuestEntry> items = [];
+        string after = "";
+        for (int page = 0; page < MaxListPages; page++)
+        {
+            List<GuestEntry> entries = [];
+            if (port != 0)
+            {
+                byte[]? body = Http("/list?path=" + Esc(path) + "&after=" + Esc(after)
+                    + "&limit=" + MaxEntriesPerPage.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                if (body != null) entries = ParseJson(body, key);
+            }
+            if (port == 0) entries = ListPageOneShot(path, key, after);
+            items.AddRange(entries);
+            if (posixOnly || entries.Count < MaxEntriesPerPage) break;
+            after = entries[^1].Name;
+        }
         return items;
     }
 
@@ -605,7 +612,9 @@ internal sealed class GuestWorkspaceClient : IDisposable
                     return null;
                 }
             }
-            if (resolved == null && port == 0)
+            if (metadataGuest != null)
+                resolved = GuestFiles.ProjectionStat(metadataGuest, path, key, stop);
+            else if (resolved == null && port == 0)
             {
                 var run = posixOnly
                     ? Run("/bin/sh", [HelpersDir + "/" + ShellHelper, "stat", path])

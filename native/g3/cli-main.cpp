@@ -152,8 +152,14 @@ int wmain(int argc, wchar_t **argv) {
     }
 
     int fastRc = 1;
-    if (argc >= 7 && chrix_try_fast_boot(argc, argv, &fastRc)) {
-        return fastRc;
+    // External commands first enter the managed Machine API client. Only a
+    // broker-dispatched boot may use the native fast path. Keep argv[0] intact.
+    if (argc >= 8 && wcscmp(argv[1], L"--internal-app") == 0 && wcscmp(argv[2], L"boot") == 0) {
+        wchar_t *marker = argv[1];
+        argv[1] = argv[0];
+        bool handled = chrix_try_fast_boot(argc - 1, argv + 1, &fastRc);
+        argv[1] = marker;
+        if (handled) return fastRc;
     }
 
     wchar_t exePath[MAX_PATH]{};

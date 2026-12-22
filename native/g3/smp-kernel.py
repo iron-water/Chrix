@@ -77,6 +77,8 @@ put("arch/wasm/kernel/chrix_host.h", host_h)
 platform_c = r"""// SPDX-License-Identifier: GPL-2.0-only
 #include <linux/init.h>
 #include <linux/initrd.h>
+#include <linux/kobject.h>
+#include <linux/sysfs.h>
 #include <linux/memblock.h>
 #include <linux/sched/task.h>
 #include <linux/random.h>
@@ -168,9 +170,42 @@ u32 wasm_driver_console_size(void) { return (24U << 16) | 80; }
 void wasm_dump_stacktrace(char *buf, unsigned long size) { if (size) buf[0] = 0; }
 /* The host fills this leaf only for an explicitly live machine. */
 int (G1_WIN *chrix_snapshot_hook)(int, const char *, const unsigned long *, unsigned long);
+/* The parent resumes with a running CLOCK_MONOTONIC. Report time spent
+ * inside the native checkpoint barrier to guest transports with active-time
+ * deadlines. This is a cumulative duration, never a host timestamp or ID. */
+#ifdef CONFIG_SYSFS
+static atomic64_t chrix_snapshot_ns = ATOMIC64_INIT(0);
+static ssize_t chrix_snapshot_ns_show(struct kobject *kobj,
+                                     struct kobj_attribute *attr, char *buf)
+{
+    return sysfs_emit(buf, "%llu\n", (unsigned long long)atomic64_read(&chrix_snapshot_ns));
+}
+static struct kobj_attribute chrix_snapshot_attr = __ATTR_RO(chrix_snapshot_ns);
+static int __init chrix_snapshot_clock_init(void)
+{
+    return sysfs_create_file(kernel_kobj, &chrix_snapshot_attr.attr);
+}
+late_initcall(chrix_snapshot_clock_init);
+#endif
 int wasm_snapshot_point(int r, const char *p, const unsigned long *m, unsigned long n)
 {
-    return chrix_snapshot_hook ? chrix_snapshot_hook(r, p, m, n) : -EOPNOTSUPP;
+#ifdef CONFIG_SYSFS
+    u64 start, end;
+    int rc;
+#endif
+    if (!chrix_snapshot_hook) return -EOPNOTSUPP;
+    if (r) return chrix_snapshot_hook(r, p, m, n);
+#ifdef CONFIG_SYSFS
+    start = chrix_host->clock(1);
+    rc = chrix_snapshot_hook(0, p, m, n);
+    end = chrix_host->clock(1);
+    /* An aborted disk copy also held the vCPUs. Failed rendezvous attempts
+     * never reach the successful park callback above. */
+    if (end > start) atomic64_add(end - start, &chrix_snapshot_ns);
+    return rc;
+#else
+    return chrix_snapshot_hook(0, p, m, n);
+#endif
 }
 
 #ifdef CONFIG_KW_PARK

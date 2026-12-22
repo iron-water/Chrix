@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=Chrix isolated BuildKit worker (builder placement only)
+Requires=isolated-runtime.service
+After=isolated-runtime.service
+
+[Service]
+Type=notify
+TimeoutStartSec=180
+Environment=GODEBUG=cpu.all=off
+# The pinned CNI bridge's iptables implementation requires xt_comment.
+ExecStartPre=/usr/bin/python3 -S /usr/local/lib/chrix/isolated-runtime.py buildkit-net
+ExecStart=/usr/bin/buildkitd --config /etc/chrix/isolated-buildkit.toml
+RuntimeDirectory=buildkit
+RuntimeDirectoryMode=0700
+Restart=on-failure
+Delegate=yes
+
+[Install]
+WantedBy=multi-user.target

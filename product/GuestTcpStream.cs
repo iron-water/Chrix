@@ -18,18 +18,24 @@ internal static class GuestTcpStream
     const uint StatusRdEof = 1u;
     const uint StatusWrClosed = 2u;
 
-    internal static bool Is(string op) => op is "stream-open" or "stream-io" or "stream-close";
+    internal static bool Is(string op) => op is "stream-open" or "stream-io" or "stream-close" or "process-open";
 
     internal static byte Opcode(string op) => op switch
     {
         "stream-open" => 19,
         "stream-io" => 20,
         "stream-close" => 21,
+        "process-open" => 22,
         _ => throw new InvalidDataException("unknown stream opcode"),
     };
 
     internal static void Validate(Operation op, byte[] b)
     {
+        if (op.Op == "process-open")
+        {
+            if (op.Path != "EXE1" || b.Length != 0) throw new InvalidDataException("invalid process stream request");
+            return;
+        }
         if (op.Op == "stream-open")
         {
             if (b.Length != 0 || string.IsNullOrEmpty(op.Path) || op.Path[0] == '0'

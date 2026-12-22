@@ -19,7 +19,12 @@ sub('arch/wasm/Makefile',('UTS_MACHINE := aarch64','UTS_MACHINE := x86_64'),prep
 sub('arch/wasm/include/asm/processor.h',('<< 48','<< 47'))
 sub('arch/wasm/include/asm/processor.h',('struct thread_struct {','struct thread_struct {\n\tunsigned int chrix_simd_fault; /* synchronous SIMD signal frame */\n\tu64 chrix_xcr0;\n\tu64 chrix_ymmh[16][2]; /* XFP4: YMM0..15 high 128-bit state for XSAVE */'),prepared=True)
 sub('arch/wasm/include/asm/elf.h',('EM_AARCH64','EM_X86_64'),('("aarch64")','("x86_64")'),('(kw_elf_hwcap)','(0UL)'))
-sub('arch/wasm/include/asm/syscall.h',('AUDIT_ARCH_AARCH64','AUDIT_ARCH_X86_64'))
+# The kernel bank temporarily holds arg0 in x[0], while x86-64 userspace
+# expects the original syscall number in RAX when Linux rolls a syscall back
+# (for example SECCOMP_RET_TRAP). orig_x0 still supplies arg0 to the kernel.
+sub('arch/wasm/include/asm/syscall.h',
+    ('AUDIT_ARCH_AARCH64','AUDIT_ARCH_X86_64'),
+    ('regs->user.x[0] = regs->orig_x0;', 'regs->user.x[0] = regs->syscallno;'))
 # x86-64 seccomp native arch, bitmap cache, and SECCOMP_MODE_STRICT syscall numbers
 # (read=0, write=1, exit=60, rt_sigreturn=15) instead of arm64's (63, 64, 93, 139).
 put('arch/wasm/include/asm/seccomp.h', '''/* SPDX-License-Identifier: GPL-2.0-only */
@@ -70,6 +75,9 @@ calls={0:'read',1:'write',3:'close',8:'lseek',9:'mmap',10:'mprotect',11:'munmap'
 calls.update({13:'rt_sigaction',14:'rt_sigprocmask',15:'rt_sigreturn',131:'sigaltstack'})
 calls.update({5:'chrix_fstat',17:'pread64',20:'writev',21:'access',218:'set_tid_address',257:'chrix_openat',262:'chrix_fstatat',273:'set_robust_list'})
 calls.update({22:'chrix_pipe',293:'chrix_pipe2'})
+# x86-64 LP64 uses the generic IPC_64 layout and PAGE_SIZE SHMLBA. Linux
+# owns IPC namespace checks, VM mappings, detach-on-exit and IPC_RMID.
+calls.update({29:'shmget',30:'shmat',31:'shmctl',67:'shmdt'})
 # x86-64 LP64 filesystem/process calls used by real distribution utilities. The
 # pathname/fd-only entries use Linux directly; open flags and stat layouts do not.
 calls.update({2:'chrix_open',4:'chrix_stat',6:'chrix_lstat',33:'dup2',63:'newuname',82:'rename',83:'mkdir',84:'rmdir',87:'unlink',89:'readlink',95:'umask',217:'getdents64',258:'mkdirat',263:'unlinkat',267:'readlinkat',292:'dup3'})
@@ -434,6 +442,11 @@ f='arch/wasm/kernel/sys.c';put(f,orig(f)+'''
 #include <uapi/linux/bpf.h>
 #include <uapi/linux/io_uring.h>
 #include <asm/ptrace.h>
+#include <linux/shm.h>
+#include <asm/shmbuf.h>
+static_assert(sizeof(struct ipc64_perm)==48 && offsetof(struct ipc64_perm,mode)==20);
+static_assert(sizeof(struct shmid64_ds)==112 && offsetof(struct shmid64_ds,shm_segsz)==48 &&
+              offsetof(struct shmid64_ds,shm_cpid)==80 && offsetof(struct shmid64_ds,shm_nattch)==88);
 static_assert(sizeof(struct iovec)==16 && offsetof(struct iovec,iov_len)==8);
 static_assert(sizeof(struct statfs)==120 && offsetof(struct statfs,f_fsid)==56 && offsetof(struct statfs,f_flags)==80);
 static_assert(sizeof(struct __kernel_timespec)==16 && offsetof(struct __kernel_timespec,tv_nsec)==8);

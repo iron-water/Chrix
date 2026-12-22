@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- The probe is an isolated wire test; product-only lifecycle/P1 adapters are
+         compiled by product/Chrix.csproj and deliberately need the full host model. -->
+    <Compile Include="../../../../product/Docker/Engine/EngineBindingHost.cs" Link="Engine/EngineBindingHost.cs" />
+    <Compile Include="../../../../product/Docker/Engine/EngineEndpoint.cs" Link="Engine/EngineEndpoint.cs" />
+    <Compile Include="../../../../product/Docker/Engine/EngineHttp.cs" Link="Engine/EngineHttp.cs" />
+    <Compile Include="../../../../product/Docker/Engine/EnginePolicy.cs" Link="Engine/EnginePolicy.cs" />
+    <Compile Include="../../../../product/Docker/Engine/EngineRelay.cs" Link="Engine/EngineRelay.cs" />
+  </ItemGroup>
+</Project>

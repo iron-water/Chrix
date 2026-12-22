@@ -8,6 +8,7 @@ import {pathToFileURL} from 'node:url';
 import {GuestChannel} from '../browser/control.mjs';
 import {GuestHttpEndpoint} from '../browser/guest-http.mjs';
 import {uploadFile,downloadFile} from '../browser/files.mjs';
+import {wasmHandshake,WASM_PORTABLE_CAPABILITIES} from '../browser/chrix.mjs';
 
 const check=(ok,msg)=>{if(!ok)throw new Error(msg);},hash=b=>createHash('sha256').update(b).digest('hex'),uid=()=>randomUUID().replaceAll('-','');
 const safeName=s=>typeof s==='string'&&/^[a-z][a-z0-9-]{0,39}$/.test(s)&&!/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(s);
@@ -44,6 +45,9 @@ class Disk{
   close(){if(this.fd!==null){try{this.flush();}finally{fs.closeSync(this.fd);this.fd=null;}}}
 }
 export class PortableMachine{
+  get capabilities(){return WASM_PORTABLE_CAPABILITIES;}
+  supports(name){return WASM_PORTABLE_CAPABILITIES.includes(name);}
+  async initialize(params={}){return wasmHandshake('portable',params);}
   static async boot({assets,inventorySha256,home,name,cpus=1,distro='alpine',restore=false,onOutput=()=>{}}){
     check(safeName(name)&&[1,2,4].includes(cpus),'invalid machine name or CPU count');check(typeof WebAssembly.Suspending==='function','local Node with JSPI required');const rt=await runtime(assets,inventorySha256);home=resolve(home);check(!inside(home,rt.base),'machine data must be outside runtime');localDir(home);const dir=join(home,name);localDir(dir);
     const lease=join(dir,'lease.json'),leaseId=uid();writeNew(lease,Buffer.from(JSON.stringify({pid:process.pid,id:leaseId})));let disk,vm,channel,ok=false;

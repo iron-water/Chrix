@@ -1,0 +1,16 @@
+{
+  "machine-v1/openrpc.json": "4b7aa8191c810a9dcee49d770c55263334f81673568b5585f8836d57eb968403",
+  "provider-v1/contract.json": "78eb665260151ac556ad763e7bb5ae66554563c4e4a3c6c656e2e0df82d97a5f",
+  "provider-v1/vectors.json": "8a7a38e78b17cbc6cd679b1ee8e185769668b542a46b811b566033a87eab2aa7",
+  "docker-v1/acceptance.json": "c67a5b802aaa6cfab93b4a7049ed3741281910f4ccbf6e5452eed6e0bbfde695",
+  "docker-v1/contract.json": "9d1844bd12e5f2061c4b327564150f8725852dbbfe3974595391fe46d7c55a1e",
+  "docker-v1/routes.json": "e7203ff41468bd2b279e36761c9d51e4c28fbb6c33f3508904bba4013d99280f",
+  "docker-v1/vectors.json": "8fae8cc2cfabe294aaa1cf9b604b330d15ead2eeb9d7d399e77d7e86e3cff544",
+  "live-v1/checkpoint.schema.json": "6587df41bd892e88bbebd4a920bf6f38f3337410d406b4418de577ad36ed5d8d",
+  "live-v1/vectors.json": "710a9c048d01efb44f8375b030487cfc32c6d29b9369e832af8be9176bdf893e",
+  "wayland-v1/vectors.json": "453d653bc161867663f2e5532a7dafe6bd4769ddc0e6dac04f51ca5299f91ea9",
+  "wayland-v1/wire.json": "8bae349463a9b45223492f7261513cf8aa3526e7d0f5d3c4cb9c5d04eb1341b8",
+  "events-v1/kernel-wire.json": "564c0aa29ba3206ea38bab5ab35f6d4e20a161698b808a7878d2e9cb64688902",
+  "events-v1/schema.json": "1725299d4794ddaedb850c3d20f6579683decda83677cbbbce0a8bcbfaa9d630",
+  "events-v1/vectors.json": "58f50675841f7a98d7801160780a1dd105bc2b62c6a57e94f0dd549d3814bd2e"
+}

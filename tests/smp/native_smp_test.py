@@ -11,6 +11,7 @@ with --cpus 1, --cpus 2, and --cpus 4 (inside zero-capability AppContainer), pro
 4. Clean shutdown (`chrix stop`) tears down all secondary Win32 vCPU threads with rc=0 and zero errors.
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -281,8 +282,18 @@ def main():
     ap.add_argument("--report", type=Path, default=None)
     args = ap.parse_args()
 
-    with tempfile.TemporaryDirectory(prefix="chrix-smp-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="chrix-smp-") as tmp, contextlib.ExitStack() as cleanup:
         td = Path(tmp)
+        # A detached daemon may still hold the private home lease after the last
+        # CLI call. Drain it before TemporaryDirectory starts removing files.
+        def drain_daemon():
+            lease = td / 'home' / '.chrixd.lock'
+            deadline = time.monotonic() + 12
+            while lease.exists():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f'private daemon did not release {lease}')
+                time.sleep(0.1)
+        cleanup.callback(drain_daemon)
         share_dir = td / "share"
         share_dir.mkdir()
         src = share_dir / "smp_probe.c"
@@ -299,6 +310,8 @@ def main():
         env = {
             **os.environ,
             "CHRIX_HOME": str(td / "home"),
+            "CHRIX_DAEMON_IDLE_SECONDS": "1",
+            "CHRIX_PIPE": "chrix-smp-" + os.urandom(12).hex(),
             "CHRIX_RUNTIME": str(args.worker.resolve()),
             "CHRIX_ASSETS": str(args.assets.resolve()),
         }

@@ -1,0 +1,204 @@
+{
+  "description": "Synthetic G1 cases. Apply each case's set map (JSON Pointer -> replacement) to an independent copy of base. Default checks metadata shape/relations; plan=true also exercises the pure restore/fork model with synthetic facts. raw/rawHex replace the serialized metadata. No seal, bank, grant, host path or handle in this file is real.",
+  "base": {
+    "metadata": {
+      "version": 1,
+      "name": "parent",
+      "instanceId": "10000000000000000000000000000001",
+      "tag": "ready",
+      "arch": "amd64",
+      "cpus": 2,
+      "ramMiB": 64,
+      "createdUtc": "2026-12-21T00:00:00.1234567Z",
+      "runtime": {
+        "rootSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "initrdSha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "kernelSha256": "3333333333333333333333333333333333333333333333333333333333333333",
+        "shimSha256": "4444444444444444444444444444444444444444444444444444444444444444",
+        "stateFormatVersion": 2
+      },
+      "banks": {
+        "disk": {"bytes": 536870912, "sha256": "5555555555555555555555555555555555555555555555555555555555555555"},
+        "ram": {"bytes": 67043328, "sha256": "6666666666666666666666666666666666666666666666666666666666666666"},
+        "native": {"bytes": 67108864, "sha256": "7777777777777777777777777777777777777777777777777777777777777777"},
+        "state": {"bytes": 6188, "sha256": "8888888888888888888888888888888888888888888888888888888888888888"}
+      },
+      "diskBackend": "block-clone",
+      "shares": [{
+        "slot": 4,
+        "mountTag": "host",
+        "guestPath": "/mnt/r",
+        "grantRef": "30000000000000000000000000000001",
+        "mode": "rw",
+        "rootIdentity": {"volumeSerial": "fedcba9876543210", "fileId": "01020304050607080102030405060708"},
+        "msize": 131072,
+        "fids": [
+          {"fid": 1, "state": "bound", "relativePath": [], "kind": "directory", "access": "none", "identity": {"volumeSerial": "fedcba9876543210", "fileId": "01020304050607080102030405060708"}},
+          {"fid": 5, "state": "bound", "relativePath": ["src", "main.txt"], "kind": "file", "access": "readWrite", "identity": {"volumeSerial": "fedcba9876543210", "fileId": "11121314151617181112131415161718"}},
+          {"fid": 7, "state": "stale"},
+          {"fid": 8, "state": "bound", "relativePath": ["README.md"], "kind": "file", "access": "read", "identity": {"volumeSerial": "fedcba9876543210", "fileId": "32333435363738393233343536373839"}}
+        ],
+        "qids": [
+          {"relativePath": [], "qid": "0000000000000001"},
+          {"relativePath": ["src"], "qid": "0000000000000002"},
+          {"relativePath": ["src", "main.txt"], "qid": "0020000000000003"},
+          {"relativePath": ["README.md"], "qid": "0020000000000004"}
+        ],
+        "nextQid": "0020000000000040"
+      }],
+      "ports": [
+        {"protocol": "tcp", "hostAddress": "127.0.0.1", "hostPort": 8080, "guestPort": 80},
+        {"protocol": "udp", "hostAddress": "127.0.0.1", "hostPort": 8080, "guestPort": 53}
+      ],
+      "grants": [
+        {"kind": "hostCommands", "grantRef": "20000000000000000000000000000001"},
+        {"kind": "egress", "grantRef": "20000000000000000000000000000002"},
+        {"kind": "sharedMemory", "grantRef": "20000000000000000000000000000003"},
+        {"kind": "compute", "grantRef": "20000000000000000000000000000004"}
+      ]
+    },
+    "facts": {
+      "action": "restore",
+      "onPortConflict": "fail",
+      "localHost": true,
+      "sameUser": true,
+      "sealVerified": true,
+      "banksVerified": true,
+      "origin": {"name": "parent", "instanceId": "10000000000000000000000000000001", "tag": "ready", "arch": "amd64"},
+      "targetArch": "amd64",
+      "runtime": {
+        "rootSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "initrdSha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "kernelSha256": "3333333333333333333333333333333333333333333333333333333333333333",
+        "shimSha256": "4444444444444444444444444444444444444444444444444444444444444444",
+        "stateFormatVersion": 2
+      },
+      "worker": {"machine": 62, "cpus": 2, "ramMiB": 64, "ramBytes": 67043328, "stateFormatVersion": 2, "shareSlots": [4], "networkDevice": true},
+      "shares": {"4": {
+        "grantRef": "30000000000000000000000000000001",
+        "guestPath": "/mnt/r",
+        "mountTag": "host",
+        "mode": "rw",
+        "rootIdentity": {"volumeSerial": "fedcba9876543210", "fileId": "01020304050607080102030405060708"},
+        "fids": {
+          "1": {"relativePath": [], "kind": "directory", "identity": {"volumeSerial": "fedcba9876543210", "fileId": "01020304050607080102030405060708"}},
+          "5": {"relativePath": ["src", "main.txt"], "kind": "file", "identity": {"volumeSerial": "fedcba9876543210", "fileId": "11121314151617181112131415161718"}},
+          "8": {"relativePath": ["README.md"], "kind": "file", "identity": {"volumeSerial": "fedcba9876543210", "fileId": "32333435363738393233343536373839"}}
+        }
+      }},
+      "sourceGrants": [["hostCommands", "20000000000000000000000000000001"], ["egress", "20000000000000000000000000000002"], ["sharedMemory", "20000000000000000000000000000003"], ["compute", "20000000000000000000000000000004"]],
+      "targetGrants": [["hostCommands", "20000000000000000000000000000001"], ["egress", "20000000000000000000000000000002"], ["sharedMemory", "20000000000000000000000000000003"], ["compute", "20000000000000000000000000000004"]],
+      "allowedPorts": [["tcp", "127.0.0.1", 8080, 80], ["udp", "127.0.0.1", 8080, 53], ["tcp", "127.0.0.1", 18080, 80]],
+      "occupiedPorts": [],
+      "portRemap": []
+    }
+  },
+  "cases": [
+    {"name": "amd64-restore-shares-ports-grants", "plan": true, "expect": {
+      "shares": [[4, "rw", [7]]], "ports": [["tcp", "127.0.0.1", 8080, 80], ["udp", "127.0.0.1", 8080, 53]],
+      "grants": [["hostCommands", "20000000000000000000000000000001"], ["egress", "20000000000000000000000000000002"], ["sharedMemory", "20000000000000000000000000000003"], ["compute", "20000000000000000000000000000004"]]
+    }},
+    {"name": "arm64-model-restore-4gib", "plan": true, "set": {
+      "/metadata/arch": "arm64", "/metadata/ramMiB": 4096, "/metadata/banks/ram/bytes": 4294901760,
+      "/facts/origin/arch": "arm64", "/facts/targetArch": "arm64", "/facts/worker/machine": 183,
+      "/facts/worker/ramMiB": 4096, "/facts/worker/ramBytes": 4294901760
+    }, "expect": {
+      "shares": [[4, "rw", [7]]], "ports": [["tcp", "127.0.0.1", 8080, 80], ["udp", "127.0.0.1", 8080, 53]],
+      "grants": [["hostCommands", "20000000000000000000000000000001"], ["egress", "20000000000000000000000000000002"], ["sharedMemory", "20000000000000000000000000000003"], ["compute", "20000000000000000000000000000004"]]
+    }},
+    {"name": "amd64-ram-bank-exceeds-32-bit-length", "set": {"/metadata/ramMiB": 8192, "/metadata/banks/ram/bytes": 8589869056}, "expect": "ok"},
+    {"name": "empty-host-attachments", "set": {"/metadata/shares": [], "/metadata/ports": [], "/metadata/grants": []}, "expect": "ok"},
+    {"name": "fork-inherits-no-port-and-cannot-widen", "plan": true, "set": {
+      "/facts/action": "fork", "/facts/shares/4/mode": "ro",
+      "/facts/occupiedPorts": [["tcp", "127.0.0.1", 8080]],
+      "/facts/sourceGrants": [["hostCommands", "20000000000000000000000000000001"], ["sharedMemory", "20000000000000000000000000000003"], ["egress", "20000000000000000000000000000009"]],
+      "/facts/targetGrants": [["hostCommands", "20000000000000000000000000000001"], ["egress", "20000000000000000000000000000002"], ["compute", "20000000000000000000000000000004"], ["egress", "20000000000000000000000000000009"]]
+    }, "expect": {"shares": [[4, "ro", [5, 7]]], "ports": [], "grants": [["hostCommands", "20000000000000000000000000000001"]]}},
+    {"name": "read-only-checkpoint-never-upgrades-share", "plan": true, "set": {
+      "/metadata/shares/0/mode": "ro", "/metadata/shares/0/fids/1/access": "read",
+      "/facts/action": "fork", "/facts/targetGrants": []
+    }, "expect": {"shares": [[4, "ro", [7]]], "ports": [], "grants": []}},
+    {"name": "restore-occupied-port-explicit-remap", "plan": true, "set": {
+      "/facts/onPortConflict": "allocate", "/facts/occupiedPorts": [["tcp", "127.0.0.1", 8080]],
+      "/facts/portRemap": [["tcp", "127.0.0.1", 8080, 18080]], "/facts/sourceGrants": []
+    }, "expect": {"shares": [[4, "rw", [7]]], "ports": [["tcp", "127.0.0.1", 18080, 80], ["udp", "127.0.0.1", 8080, 53]], "grants": []}},
+    {"name": "restore-occupied-port-default-conflict", "plan": true, "set": {"/facts/occupiedPorts": [["tcp", "127.0.0.1", 8080]]}, "expect": "portConflict"},
+    {"name": "restore-remap-default-forbidden", "plan": true, "set": {"/facts/portRemap": [["tcp", "127.0.0.1", 8080, 18080]]}, "expect": "portRemapOptIn"},
+    {"name": "restore-remap-not-authorized", "plan": true, "set": {
+      "/facts/onPortConflict": "allocate", "/facts/occupiedPorts": [["tcp", "127.0.0.1", 8080]],
+      "/facts/portRemap": [["tcp", "127.0.0.1", 8080, 18081]]
+    }, "expect": "portPolicy"},
+    {"name": "restore-remap-does-not-escalate-to-privileged", "plan": true, "set": {
+      "/facts/onPortConflict": "allocate", "/facts/occupiedPorts": [["tcp", "127.0.0.1", 8080]],
+      "/facts/allowedPorts/2/2": 81, "/facts/portRemap": [["tcp", "127.0.0.1", 8080, 81]]
+    }, "expect": "portPolicy"},
+    {"name": "restore-remap-must-select-busy-saved-socket", "plan": true, "set": {
+      "/facts/onPortConflict": "allocate", "/facts/portRemap": [["tcp", "127.0.0.1", 8080, 18080]]
+    }, "expect": "badPortRemap"},
+    {"name": "restore-allocation-must-not-collide-with-another-publication", "plan": true, "set": {
+      "/metadata/ports/1/protocol": "tcp", "/metadata/ports/1/hostPort": 18080, "/metadata/ports/1/guestPort": 80,
+      "/facts/onPortConflict": "allocate", "/facts/occupiedPorts": [["tcp", "127.0.0.1", 8080]],
+      "/facts/portRemap": [["tcp", "127.0.0.1", 8080, 18080]]
+    }, "expect": "portConflict"},
+    {"name": "fork-cannot-publish-via-restore-remap", "plan": true, "set": {"/facts/action": "fork", "/facts/portRemap": [["tcp", "127.0.0.1", 8080, 18080]]}, "expect": "forkPortRemap"},
+    {"name": "restore-port-no-longer-allowed", "plan": true, "set": {"/facts/allowedPorts": []}, "expect": "portPolicy"},
+    {"name": "share-root-replaced-same-path-high-file-id-half-differs", "plan": true, "set": {"/facts/shares/4/rootIdentity/fileId": "01020304050607080102030405060709"}, "expect": "shareRootMismatch"},
+    {"name": "share-root-replaced-volume-differs", "plan": true, "set": {"/facts/shares/4/rootIdentity/volumeSerial": "fedcba9876543211"}, "expect": "shareRootMismatch"},
+    {"name": "share-root-could-not-be-safely-reopened", "plan": true, "set": {"/facts/shares/4/rootIdentity": null}, "expect": "shareRootMismatch"},
+    {"name": "share-fid-target-replaced", "plan": true, "set": {"/facts/shares/4/fids/5/identity/fileId": "11121314151617181112131415161719"}, "expect": "shareFidMismatch"},
+    {"name": "share-binding-revoked", "plan": true, "set": {"/facts/shares": {}}, "expect": "sharePolicy"},
+    {"name": "share-binding-cannot-be-substituted", "plan": true, "set": {"/facts/shares/4/grantRef": "30000000000000000000000000000002"}, "expect": "sharePolicy"},
+    {"name": "foreign-host", "plan": true, "set": {"/facts/localHost": false}, "expect": "checkpointScope"},
+    {"name": "foreign-user", "plan": true, "set": {"/facts/sameUser": false}, "expect": "checkpointScope"},
+    {"name": "seal-not-verified", "plan": true, "set": {"/facts/sealVerified": false}, "expect": "checkpointScope"},
+    {"name": "same-name-different-instance", "plan": true, "set": {"/facts/origin/instanceId": "10000000000000000000000000000002"}, "expect": "checkpointIdentity"},
+    {"name": "wrong-tag", "plan": true, "set": {"/facts/origin/tag": "other"}, "expect": "checkpointIdentity"},
+    {"name": "wrong-destination-isa", "plan": true, "set": {"/facts/targetArch": "arm64"}, "expect": "checkpointIdentity"},
+    {"name": "wrong-runtime-shim", "plan": true, "set": {"/facts/runtime/shimSha256": "9999999999999999999999999999999999999999999999999999999999999999"}, "expect": "runtimeMismatch"},
+    {"name": "wrong-runtime-codec", "plan": true, "set": {"/facts/runtime/stateFormatVersion": 3}, "expect": "runtimeMismatch"},
+    {"name": "unverified-bank", "plan": true, "set": {"/facts/banksVerified": false}, "expect": "bankMismatch"},
+    {"name": "wrong-binary-machine", "plan": true, "set": {"/facts/worker/machine": 183}, "expect": "workerMismatch"},
+    {"name": "wrong-binary-geometry", "plan": true, "set": {"/facts/worker/ramBytes": 67104768}, "expect": "workerMismatch"},
+    {"name": "share-device-missing", "plan": true, "set": {"/facts/worker/shareSlots": []}, "expect": "deviceMismatch"},
+    {"name": "port-device-missing", "plan": true, "set": {"/facts/worker/networkDevice": false}, "expect": "deviceMismatch"},
+    {"name": "legacy-version-is-not-v1", "set": {"/metadata/version": 3}, "expect": "schema"},
+    {"name": "win32-reserved-machine-name", "set": {"/metadata/name": "con"}, "expect": "schema"},
+    {"name": "no-terminal-newline-in-tag", "set": {"/metadata/tag": "ready\n"}, "expect": "schema"},
+    {"name": "invalid-calendar-date", "set": {"/metadata/createdUtc": "2026-02-30T00:00:00Z"}, "expect": "createdUtc"},
+    {"name": "disk-sector-alignment", "set": {"/metadata/banks/disk/bytes": 536870913}, "expect": "schema"},
+    {"name": "escaped-bank-path-is-not-metadata", "set": {"/metadata/banks/ram/path": "../ram.bin"}, "expect": "schema"},
+    {"name": "ram-bank-shorter-than-guest-range", "set": {"/metadata/banks/ram/bytes": 67108864}, "expect": "ramGeometry"},
+    {"name": "closed-grant-record", "set": {"/metadata/grants/1/secretValue": "not-accepted"}, "expect": "schema"},
+    {"name": "secret-source-is-not-a-grant-reference", "set": {"/metadata/grants/1/grantRef": "env:EXAMPLE"}, "expect": "schema"},
+    {"name": "duplicate-grant-id", "set": {"/metadata/grants/1/grantRef": "20000000000000000000000000000001"}, "expect": "duplicateGrant"},
+    {"name": "host-path-not-accepted", "set": {"/metadata/shares/0/hostPath": "C:\\example"}, "expect": "schema"},
+    {"name": "no-guest-dot-segments", "set": {"/metadata/shares/0/guestPath": "/mnt/../etc"}, "expect": "guestPath"},
+    {"name": "relative-fid-not-parent-traversal", "set": {"/metadata/shares/0/fids/1/relativePath": ["..", "main.txt"]}, "expect": "relativePath"},
+    {"name": "relative-qid-path-not-host-drive", "set": {"/metadata/shares/0/qids/1/relativePath": ["C:\\example"]}, "expect": "schema"},
+    {"name": "relative-qid-path-not-nt-device", "set": {"/metadata/shares/0/qids/1/relativePath": ["LPT¹.txt"]}, "expect": "relativePath"},
+    {"name": "file-id-is-full-width", "set": {"/metadata/shares/0/rootIdentity/fileId": "0102030405060708"}, "expect": "schema"},
+    {"name": "volume-serial-is-not-a-json-number", "set": {"/metadata/shares/0/rootIdentity/volumeSerial": 123}, "expect": "schema"},
+    {"name": "zero-invalid-file-id", "set": {"/metadata/shares/0/rootIdentity/fileId": "00000000000000000000000000000000"}, "expect": "schema"},
+    {"name": "duplicate-fid", "set": {"/metadata/shares/0/fids/2/fid": 5}, "expect": "duplicateFid"},
+    {"name": "no-fid-sentinel", "set": {"/metadata/shares/0/fids/2/fid": 4294967295}, "expect": "schema"},
+    {"name": "root-fid-identity-must-match", "set": {"/metadata/shares/0/fids/0/identity/fileId": "01020304050607080102030405060709"}, "expect": "fidIdentity"},
+    {"name": "stale-fid-cannot-carry-open-access", "set": {"/metadata/shares/0/fids/2/access": "read"}, "expect": "schema"},
+    {"name": "read-only-share-cannot-have-write-fid", "set": {"/metadata/shares/0/mode": "ro"}, "expect": "fidAccess"},
+    {"name": "live-fid-must-have-qid", "set": {"/metadata/shares/0/fids/1/relativePath": ["different.txt"]}, "expect": "fidMissingQid"},
+    {"name": "qid-cannot-be-reused", "set": {"/metadata/shares/0/qids/3/qid": "0020000000000003"}, "expect": "duplicateQid"},
+    {"name": "qid-high-water-cannot-go-back", "set": {"/metadata/shares/0/nextQid": "0020000000000004"}, "expect": "qidHighWater"},
+    {"name": "duplicate-port-key-even-with-different-guest-port", "set": {"/metadata/ports/1/protocol": "tcp"}, "expect": "duplicatePort"},
+    {"name": "no-wildcard-host-listener", "set": {"/metadata/ports/0/hostAddress": "0.0.0.0"}, "expect": "portAddress"},
+    {"name": "no-broadcast-host-listener", "set": {"/metadata/ports/0/hostAddress": "255.255.255.255"}, "expect": "portAddress"},
+    {"name": "no-multicast-host-listener", "set": {"/metadata/ports/0/hostAddress": "224.0.0.1"}, "expect": "portAddress"},
+    {"name": "no-noncanonical-ipv4", "set": {"/metadata/ports/0/hostAddress": "127.0.0.01"}, "expect": "portAddress"},
+    {"name": "no-zero-port", "set": {"/metadata/ports/0/hostPort": 0}, "expect": "schema"},
+    {"name": "nonloopback-checkpoint-is-not-current-permission", "plan": true, "set": {"/metadata/ports/0/hostAddress": "192.0.2.10"}, "expect": "portPolicy"},
+    {"name": "duplicate-decoded-json-member", "raw": "{\"version\":1,\"ver\\u0073ion\":1}", "expect": "duplicateKey"},
+    {"name": "no-noninteger-json-number", "raw": "{\"version\":1.0}", "expect": "jsonNumber"},
+    {"name": "no-nonfinite-json-number", "raw": "{\"version\":NaN}", "expect": "jsonNumber"},
+    {"name": "no-unpaired-surrogate", "raw": "{\"tag\":\"\\ud800\"}", "expect": "jsonEncoding"},
+    {"name": "no-invalid-utf8-byte", "rawHex": "ff", "expect": "jsonEncoding"},
+    {"name": "no-empty-metadata", "raw": "", "expect": "encodedSize"}
+  ]
+}

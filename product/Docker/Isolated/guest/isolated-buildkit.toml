@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+root = "/var/lib/chrix-isolated/buildkit"
+insecure-entitlements = []
+
+[grpc]
+  address = ["unix:///run/buildkit/buildkitd.sock"]
+  uid = 0
+  gid = 0
+
+[worker.oci]
+  enabled = false
+
+[worker.containerd]
+  enabled = true
+  address = "/run/containerd/containerd.sock"
+  namespace = "chrix-isolated-buildkit"
+  snapshotter = "overlayfs"
+  networkMode = "cni"
+  cniConfigPath = "/etc/chrix/buildkit-cni.conflist"
+  cniBinaryPath = "/opt/cni/bin"

@@ -27,8 +27,19 @@ import subprocess
 for path,token,repl in [('drivers/virtio/virtio_mmio.c','#include <linux/virtio_ring.h>','#include <linux/virtio_ring.h>\n#include "chrix-mmio-access.h"'),('arch/wasm/kernel/irq.c','static u32 wasm_pending_irqs(void)\n{','extern void chrix_device_poll(void);\nstatic u32 wasm_pending_irqs(void)\n{\n\tchrix_device_poll();')]:
     s=subprocess.check_output(['git','-C',str(k),'show','HEAD:'+path]).decode();assert s.count(token)==1;put(k/path,s.replace(token,repl).encode())
 PY
-machine=183;extra=();if [[ ${STAGE:-g3} == g5 ]];then python3 g3/abi.py "$src";machine=62;extra=(g3/abi.py g3/signal.inc);else python3 g3/psi-park.py "$src";extra=(g3/psi-park.py);fi
+profile=${CHRIX_KERNEL_PROFILE:-standard}
+machine=183;extra=()
+if [[ ${STAGE:-g3} == g5 ]];then
+    python3 g3/abi.py "$src"; machine=62; extra+=(g3/abi.py g3/signal.inc)
+fi
+if [[ $machine == 183 || $profile == containers ]];then
+    python3 g3/psi-park.py "$src"; extra+=(g3/psi-park.py)
+fi
 python3 g3/smp-kernel.py "$src";extra+=(g3/smp-kernel.py)
+if [[ $machine == 62 ]]; then
+    python3 g3/event-kernel.py "$src"
+    extra+=(g3/event-kernel.py g3/event-kernel.c g3/event-kernel.h g3/event-wire.h g3/event-stamp.py)
+fi
 if [[ ${CHRIX_HAS_PATCH:-0} == 1 ]];then
     [[ -f g3/exp.patch ]] || { echo 'missing g3/exp.patch' >&2;exit 2; }
     git -C "$src" apply --check --whitespace=nowarn "$PWD/g3/exp.patch"
@@ -43,7 +54,6 @@ fi
 clang --target=x86_64-linux-gnu -mno-red-zone -fPIE -fvisibility=hidden -mcmodel=small -O2 -ffreestanding -fno-builtin -I/src/include -c g2/adapter.c -o adapter.o
 llvm-ar rcs libcpu-adapter.a adapter.o
 export KBUILD_BUILD_USER=chrix KBUILD_BUILD_HOST=chrix KBUILD_BUILD_TIMESTAMP='Tue Dec 1 05:18:16 UTC 2026'
-profile=${CHRIX_KERNEL_PROFILE:-standard}
 smp=${CHRIX_SMP:-1}
 xfp4=${CHRIX_X64_XFP4:-1}
 io_uring=${CHRIX_IO_URING:-auto}
@@ -58,14 +68,18 @@ cp /work/g1/kout/.config "$out/.config"; "$src/scripts/config" --file "$out/.con
 if [[ $machine == 62 ]];then "$src/scripts/config" --file "$out/.config" -d COREDUMP -d BINFMT_MISC;fi
 required=(VIRTIO_MMIO VIRTIO_CONSOLE VIRTIO_BLK VIRTIO_NET VIRTIO_VSOCKETS NET_9P_VIRTIO)
 if [[ $smp == 1 ]];then "$src/scripts/config" --file "$out/.config" -e SMP --set-val NR_CPUS 8; required+=(SMP); fi
+# ARM64 native live means Linux can actually park and resume guest tasks. A
+# config fragment disabling KW_PARK must not produce a purported live image.
+if [[ $machine == 183 ]];then "$src/scripts/config" --file "$out/.config" -e KW_PARK; required+=(KW_PARK 64BIT); fi
 case "$profile:$machine" in
     standard:*) ;;
-    containers:183) for c in CGROUP_PIDS MEMCG CGROUP_SCHED FAIR_GROUP_SCHED CFS_BANDWIDTH;do "$src/scripts/config" --file "$out/.config" -e "$c";required+=("$c");done;;
-    containers:62)
+    containers:62|containers:183)
         "$src/scripts/config" --file "$out/.config" -d BPF_CGDEV_ONLY
         for c in CGROUPS CGROUP_PIDS CGROUP_DEVICE MEMCG CGROUP_SCHED FAIR_GROUP_SCHED CFS_BANDWIDTH CGROUP_CPUACCT \
-                 NAMESPACES UTS_NS IPC_NS USER_NS PID_NS NET_NS TIME_NS OVERLAY_FS FUSE_FS \
-                 VETH BRIDGE BRIDGE_NETFILTER NF_TABLES NF_TABLES_IPV4 NFT_COMPAT NFT_NAT NFT_MASQ NFT_CT NFT_REJECT \
+                 NAMESPACES UTS_NS SYSVIPC IPC_NS USER_NS PID_NS NET_NS TIME_NS OVERLAY_FS FUSE_FS \
+                 EROFS_FS EROFS_FS_XATTR EROFS_FS_POSIX_ACL EROFS_FS_BACKED_BY_FILE \
+                 NETFILTER_XT_MATCH_COMMENT NETFILTER_XT_MARK NETFILTER_XT_MATCH_MULTIPORT NFT_FIB_IPV4 \
+                 TUN VETH BRIDGE BRIDGE_NETFILTER NF_TABLES NF_TABLES_IPV4 NFT_COMPAT NFT_NAT NFT_MASQ NFT_CT NFT_REJECT \
                  SECCOMP SECCOMP_FILTER SECURITY SECURITY_NETWORK SECURITY_PATH SECURITY_LANDLOCK \
                  BPF BPF_SYSCALL BPF_UNPRIV_DEFAULT_OFF CGROUP_BPF;do
             "$src/scripts/config" --file "$out/.config" -e "$c"; required+=("$c")
@@ -124,19 +138,48 @@ for forbidden in PCI DRM SOUND USB ACPI IO_URING_ZCRX MODULES KVM HYPERV XEN;do 
 "${m[@]}" -j"${JOBS:-12}" vmlinux
 (cd "$out"; ld.lld --no-relax -z noexecstack --build-id=sha1 --emit-relocs -T arch/wasm/kernel/vmlinux.lds -o ../g3-linked.elf --whole-archive vmlinux.a .vmlinux.export.o init/version-timestamp.o --no-whole-archive --start-group ../libcpu-adapter.a --end-group)
 elf=$PWD/g3-linked.elf; python3 g1/pe.py "$elf" chrix-kernel.dll;python3 g2/pack.py chrix-kernel.dll "$elf"
-python3 - "$elf" "$machine" <<'PY'
+python3 - "$elf" "$machine" "$out/.config" <<'PY'
 from pathlib import Path
 import subprocess,sys,struct
+
+def stamp_live(image, at, machine, config, symbols):
+    entries=('chrix_resume','chrix_snapshot_hook','wasm_host_irqs')
+    if machine==62:
+        if 'chrix_resume' not in symbols: return  # existing cold-only amd64 builds
+        signature=0x31504b5258585243
+        extra=()
+    elif machine==183:
+        if not {'CONFIG_KW_PARK=y','CONFIG_64BIT=y'}<=config:
+            raise SystemExit('ARM64 live requires CONFIG_KW_PARK=y and CONFIG_64BIT=y')
+        required={*entries,'__kw_resume','wasm_snapshot_point'}
+        cpus=1
+        if 'CONFIG_SMP=y' in config:
+            required.update(('chrix_cpu_restart','kw_secondary_restart'))
+            limits=[s.split('=',1)[1] for s in config if s.startswith('CONFIG_NR_CPUS=')]
+            if len(limits)!=1 or not limits[0].isdecimal() or int(limits[0])<2:
+                raise SystemExit('ARM64 SMP live requires a valid CONFIG_NR_CPUS')
+            cpus=min(int(limits[0]),8)  # the native shim exposes at most 8 vCPUs
+        if missing:=required-symbols.keys():
+            raise SystemExit('ARM64 live requires native KW_PARK resume ABI; missing symbols: '+', '.join(sorted(missing)))
+        signature=0x3150524158524843  # CHRXARP1, checked by native/g3/live-machine.h
+        extra=(cpus,)
+    else:
+        raise SystemExit('unsupported live machine type')
+    size=8*(4+len(extra))
+    if image[at:at+size]!=bytes(size): raise SystemExit('live descriptor slots already in use')
+    # RVAs, not absolute addresses; no changes to the PE relocation table.
+    base=symbols['chrix_image_start']-65536
+    struct.pack_into('<'+'Q'*(4+len(extra)),image,at,signature,*(symbols[name]-base for name in entries),*extra)
+
 syms={p[0]:int(p[2],16) for l in subprocess.check_output(['llvm-nm','--defined-only','-P',sys.argv[1]],text=True).splitlines() if len(p:=l.split())>=3}
-p=Path('chrix-kernel.dll');b=bytearray(p.read_bytes());i=b.index(b'CHRXG1\0\0')+112; assert b[i:i+16]==bytes(16);struct.pack_into('<QQ',b,i,0x334d4d494f435258,syms['chrix_mmio_hook']);p.write_bytes(b)
-assert b[i+16:i+24]==bytes(8);struct.pack_into('<II',b,i+16,int(sys.argv[2]),1);p.write_bytes(b)
-# The live extension is optional. Store RVAs to keep the existing PE relocation table unchanged.
-if sys.argv[2]=='62' and 'chrix_resume' in syms:
-    assert b[i+24:i+56]==bytes(32)
-    base=syms['chrix_image_start']-65536
-    struct.pack_into('<4Q',b,i+24,0x31504b5258585243,syms['chrix_resume']-base,syms['chrix_snapshot_hook']-base,syms['wasm_host_irqs']-base)
-    p.write_bytes(b)
+machine=int(sys.argv[2]);config=set(Path(sys.argv[3]).read_text().splitlines())
+p=Path('chrix-kernel.dll');b=bytearray(p.read_bytes());i=b.index(b'CHRXG1\0\0')+112
+assert b[i:i+24]==bytes(24)
+struct.pack_into('<QQII',b,i,0x334d4d494f435258,syms['chrix_mmio_hook'],machine,1)
+stamp_live(b,i+24,machine,config,syms)
 assert 'vm_probe' in syms or 'virtio_mmio_probe' in syms;assert 'hvc_wasm_put_chars' not in syms and 'kwblk_queue_rq' not in syms
+p.write_bytes(b)
 PY
+if [[ $machine == 62 ]]; then python3 g3/event-stamp.py "$elf" chrix-kernel.dll; fi
 python3 g3/relocations.py "$elf" chrix-kernel.dll
 { echo "build=$KBUILD_BUILD_VERSION"; sha256sum "$elf" "$out/.config" chrix-kernel.dll adapter.o; } >build-inputs.txt

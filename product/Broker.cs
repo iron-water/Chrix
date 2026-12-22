@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using Microsoft.Win32.SafeHandles;
 using Chrix.Devices;
+using Chrix.Audio;
 namespace Chrix.Product;
 
 internal sealed record BootPlan(
@@ -49,7 +50,12 @@ internal sealed record BootPlan(
     ComputeBridgeOptions? ComputeBridge = null,
     bool Headless = false,
     Action<long, long, long, bool>? OnRangeStats = null,
-    LiveBoot? Live = null);
+    LiveBoot? Live = null,
+    LiveResources? HostResources = null,
+    bool ManagedPorts = false,
+    WaylandRuntime? Wayland = null,
+    AudioRuntime? Audio = null,
+    VirglRuntime? Virgl = null);
 
 internal static class Broker
 {
@@ -142,7 +148,7 @@ internal static class Broker
         return h;
     }
 
-    internal static int Run(BootPlan p, Stream input, Stream output, Control? control = null, CancellationToken cancel = default)
+    internal static int Run(BootPlan p, Stream input, Stream output, Control? control = null, CancellationToken cancel = default, ReplaySession? replay = null)
     {
         // Explicit RAM ceiling is architecture-specific: amd64 may ask for up to 8 GiB, arm64 stays at 1536 MiB.
         int maxRamMiB = Admission.MaxGuestRamMiBFor(p.Arch);
@@ -260,7 +266,9 @@ internal static class Broker
 
             if (p.Upper != null && (Path.GetFileName(p.Upper) != "overlay.ext4" || File.GetAttributes(p.Upper).HasFlag(FileAttributes.ReparsePoint)))
                 throw new InvalidDataException("not an owned upper disk");
-            using var rw = p.Upper == null ? null : new FileStream(p.Upper, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            bool playing = replay?.Playing == true;
+            using var rw = p.Upper == null ? null : new FileStream(p.Upper, FileMode.Open,
+                playing ? FileAccess.Read : FileAccess.ReadWrite, playing ? FileShare.Read : FileShare.None);
             if (rw != null)
             {
                 Span<byte> sb = stackalloc byte[136]; rw.Position = 1024; rw.ReadExactly(sb);
@@ -268,9 +276,29 @@ internal static class Broker
                     throw new InvalidDataException("not a Chrix ext4 upper");
             }
 
+            replay?.CheckBoot(p, rw ?? throw new IOException("replay overlay required"));
+            var host = p.HostResources;
+            if (p.Live != null && (host != p.Live.Resources || control == null)) throw new InvalidDataException("live resource owner missing");
             using var share = p.Share == null ? null : new NinePShare(p.Share, p.ShareWrite);
+            if (host?.Share is { } registered)
+            {
+                var binding = registered.Reference;
+                if (control == null || share == null || p.Share != registered.HostPath || p.ShareWrite != (binding.Mode == "rw"))
+                    throw new InvalidDataException("registered 9P service does not match the launch plan");
+                share.ValidateGrantRoot(binding.RootIdentity.VolumeSerial, binding.RootIdentity.FileId);
+                if (host.Restore is { } saved)
+                {
+                    var state = saved.Record.Metadata?.Shares.Single() ?? throw new InvalidDataException("missing live share state");
+                    var old = LiveMetadata.ShareRef(state);
+                    share.RestoreLive(state, old.GrantRef, old.Slot, old.MountTag, old.GuestPath);
+                }
+                host.ShareServer = share;
+            }
 
-            Guid epoch = Guid.NewGuid();
+            // The launch plan fixes the worker resource session for a Wayland grant so op 25 and
+            // the presentation identity name the same worker generation; every other launch
+            // keeps the per-run random epoch.
+            Guid epoch = p.Wayland?.Session ?? p.Audio?.Session ?? Guid.NewGuid();
             using var workerNetWake = p.Network ? new EventWaitHandle(false, EventResetMode.AutoReset) : null;
             nint workerNetWakeHandle = workerNetWake != null ? workerNetWake.SafeWaitHandle.DangerousGetHandle() : 0;
             // Try claiming a pre-warmed single-use zero-capability AppContainer standby worker first
@@ -338,16 +366,37 @@ internal static class Broker
                 using var secretProxy = (p.Network && p.EgressPolicy != null) ? SecretEgressProxy.Start(p.EgressPolicy) : null;
                 if (winTunDll != null && secretProxy != null && secretProxy.BlockDirectEgress)
                     throw new ArgumentException("--egress-block-direct cannot be combined with --net-wintun");
-                using var adminFw = p.Network ? AdminNetworkScope.Activate(netSessionId, netExe, p.Forwards, p.AdminFirewall, p.AdminOptIn, winTunDll != null, p.AllowNonLoopbackForward) : null;
+                bool managedPorts = p.Network && (p.ManagedPorts || p.Live != null) && host != null &&
+                    winTunDll == null && !p.AdminFirewall && !p.AllowNonLoopbackForward;
+                if (p.Live != null && p.Network && !managedPorts) throw new InvalidDataException("live network requires managed Slirp listeners");
+                if (host?.Grants.Egress != null && (secretProxy == null || !secretProxy.BlockDirectEgress))
+                    throw new InvalidDataException("strict egress cannot be enforced by this boot");
+                var savedPorts = host?.Restore;
+                LivePortCheckpoint[]? restorePorts = savedPorts == null ? null : savedPorts.Origin.Fork ? [] : savedPorts.Record.Metadata?.Ports ?? [];
+                using var ports = managedPorts ? new LivePorts(p.Forwards, restorePorts,
+                    savedPorts?.Origin.AllocateOnConflict == true && !savedPorts.Origin.Fork,
+                    binding => !host!.NetworkRevoked && binding.HostPort >= 1024 &&
+                               System.Net.IPAddress.TryParse(binding.HostAddress, out var ip) && System.Net.IPAddress.IsLoopback(ip),
+                    isolated: host?.Machine.DockerIsolated != null) : null;
+                using var adminFw = p.Network && ports == null ? AdminNetworkScope.Activate(netSessionId, netExe, p.Forwards, p.AdminFirewall, p.AdminOptIn, winTunDll != null, p.AllowNonLoopbackForward) : null;
                 bool fastNet = p.FastNetwork || winTunDll != null || (brokerElevated && p.AdminOptIn);
                 Action? onNetRxReady = workerNetWake != null ? () => { try { workerNetWake.Set(); } catch (ObjectDisposedException) { } } : null;
-                using var net = p.Network ? new NetworkBackend(netExe, p.Forwards, fastNet, winTunDll, adminFw?.WinTunAdapterName, onNetRxReady, secretProxy?.Port ?? 0, secretProxy?.BlockDirectEgress ?? false) : null;
+                using var net = p.Network ? new NetworkBackend(netExe, ports?.Arguments ?? p.Forwards, fastNet, winTunDll, adminFw?.WinTunAdapterName, onNetRxReady, secretProxy?.Port ?? 0, secretProxy?.BlockDirectEgress ?? false) : null;
+                // The helper reserves and commits the real listeners. No bind/close probe.
+                ports?.Start(net?.ProcessId);
 
                 using var hostCmd = p.AllowHostCmds != null ? new HostCommandBroker() : null;
                 if (hostCmd != null) foreach (var spec in p.AllowHostCmds!) hostCmd.RegisterSpec(spec);
                 bool needShm = p.AllowShm || (p.ComputeBridge != null && p.ComputeBridge.EnableShm);
                 using var shm = needShm ? new ShmStore() : null;
                 using var computeBridge = p.ComputeBridge != null ? new HostComputeBridge(p.ComputeBridge, shm) : null;
+                var telemetry = control?.BeginRun(replay == null && host != null && p.Arch == "amd64" &&
+                    Telemetry.HasKernel(p.Runtime, p.KernelPath) && Telemetry.HasShim(p.Runtime) ? host.Machine : null,
+                    p.Cpus, replay == null && p.Arch == "amd64" && Telemetry.HasKernel(p.Runtime, p.KernelPath, requireTaskControl: true));
+                using var engine = p.Live != null && p.HostResources?.Machine.DockerEngine != null ? new EngineRun(p.HostResources, ports ?? throw new InvalidDataException("Docker Engine requires managed ports"), control ?? throw new InvalidDataException("Docker Engine requires control"), cancel) : null;
+                if (engine != null) control!.Engine = engine;
+                using var isolatedShares = host?.Machine.DockerIsolated != null
+                    ? new IsolatedShareRun(host.Machine, control ?? throw new InvalidDataException("Isolated Docker requires control"), cancel) : null;
                 using var etw = !string.IsNullOrWhiteSpace(p.EtwDir) ? AdminEtwSession.Start(p.EtwDir, p.InstanceId ?? netSessionId.ToString("N")[..8]) : null;
 
                 using var cin = warmCin ?? new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable);
@@ -357,7 +406,10 @@ internal static class Broker
                 warmCin = warmCout = warmReq = warmRsp = null;
 
                 using var live = p.Live == null ? null : new LiveSession(p, p.Live, rw ?? throw new IOException("live overlay required"));
-                var session = new ResourceSession(roBlock, rw == null ? null : new FileBlock(rw, false, durable: !p.UnsafeDiskCache), share, epoch, control != null ? control.Service : b => b.AsSpan().SequenceEqual("G3-CONTROL-PING"u8) ? b : "DENY"u8.ToArray(), net, hostCmd != null ? hostCmd.DispatchGuest : null, shm != null ? b => shm.Handle(b, fromGuest: true) : null, p.Cpus, computeBridge != null ? computeBridge.DispatchGuest : null, live == null ? null : live.Service);
+                var wayland = p.Wayland;
+                var audio = p.Audio;
+                var virgl = replay == null ? p.Virgl : null;
+                var session = new ResourceSession(roBlock, rw == null ? null : new FileBlock(rw, false, durable: !p.UnsafeDiskCache), share, epoch, control != null ? control.Service : b => b.AsSpan().SequenceEqual("G3-CONTROL-PING"u8) ? b : "DENY"u8.ToArray(), net, hostCmd != null ? hostCmd.DispatchGuest : null, shm != null ? b => shm.Handle(b, fromGuest: true) : null, p.Cpus, computeBridge != null ? computeBridge.DispatchGuest : null, live == null ? null : live.Service, engine == null ? null : engine.ServeRelay, engine != null ? engine.ServeShare : isolatedShares == null ? null : isolatedShares.Serve, wayland == null ? null : wayland.Dispatch, audio == null ? null : audio.Dispatch, telemetry == null ? null : telemetry.Worker, replay == null ? null : replay.Worker, virgl == null ? null : virgl.Dispatch);
                 if (hostCmd != null) session.OnRevokeHostCmd = hostCmd.RevokeAll;
                 if (shm != null) session.OnRevokeShm = shm.Revoke;
                 if (computeBridge != null) session.OnRevokeCompute = computeBridge.Revoke;
@@ -365,13 +417,34 @@ internal static class Broker
                 {
                     control.Revoke = kind =>
                     {
-                        Interlocked.Increment(ref revokedCount);
-                        lock (revokeLock) lastRevokedKind = kind;
-                        if (kind == "egress") { secretProxy?.Revoke(); return; }
-                        if (kind == "network") { secretProxy?.Revoke(); adminFw?.Dispose(); }
-                        session.Revoke(kind);
-                        if (kind == "compute" && shm != null) session.Revoke("shm");
+                        if (kind == "wayland") { control.ConfigureWayland(false, false); return; }
+                        if (kind == "audio") { control.ConfigureAudio(false, false); return; }
+                        host?.Gate.Wait();
+                        try
+                        {
+                            Interlocked.Increment(ref revokedCount);
+                            lock (revokeLock) lastRevokedKind = kind;
+                            bool stopNet = kind == "network" || kind == "egress" && host?.Grants.Egress != null;
+                            if (stopNet)
+                            {
+                                if (host != null) host.NetworkRevoked = true;
+                                engine?.Retire();
+                                ports?.Dispose(); secretProxy?.Revoke(); adminFw?.Dispose();
+                                session.Revoke("network");
+                            }
+                            else if (kind == "egress") secretProxy?.Revoke();
+                            else session.Revoke(kind);
+                            if (kind == "shm" && host?.Grants.Compute is { EnableShm: true }) session.Revoke("compute");
+                            if (kind == "compute" && shm != null && host?.Grants.Compute == null) session.Revoke("shm");
+                            if (stopNet && host != null) Workspace.DisableManagedNetwork(host.Machine);
+                            host?.RetireGrant(kind);
+                        }
+                        catch { if (host != null) host.CanCapture = false; throw; }
+                        finally { host?.Gate.Release(); }
                     };
+                    Volatile.Write(ref control.Virgl, virgl);
+                    Volatile.Write(ref control.Wayland, wayland);
+                    Volatile.Write(ref control.Audio, audio);
                     control.Resize = session.Resize; control.HostCmd = hostCmd; control.Shm = shm;
                     control.EgressStatus = secretProxy != null ? secretProxy.StatusJsonBytes : null;
                     control.ComputeStatus = computeBridge != null ? computeBridge.StatusJsonBytes : null;
@@ -421,28 +494,52 @@ internal static class Broker
                     chrix_query_worker_metrics_ex(job, out appliedAff, out appliedPrio, out workerElev, out workerPid, out appliedIoPrio, out wsBoosted);
                 }
 
-                if (live != null) { live.Attach(job, workerPid); Volatile.Write(ref control!.Live, live); }
                 warmEnteredWait = true;
+                using var shareStop = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+                Task? mountCheck = null;
                 try
                 {
+                    if (live != null) { live.Attach(job, workerPid); Volatile.Write(ref control!.Live, live); }
+                    if (host != null)
+                    {
+                        host.Gate.Wait();
+                        try { host.Ports = ports; host.Engine = engine; host.IsolatedShares = isolatedShares; }
+                        finally { host.Gate.Release(); }
+                    }
                     cin.DisposeLocalCopyOfClientHandle(); cout.DisposeLocalCopyOfClientHandle(); req.DisposeLocalCopyOfClientHandle(); rsp.DisposeLocalCopyOfClientHandle();
                     // Dedicated AboveNormal RPC thread keeps block/9P/net dispatch responsive under 4-vCPU load.
                     var rpcDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                     rpc = rpcDone.Task;
-                    new Thread(() => { try { session.Serve(req, rsp); rpcDone.TrySetResult(); } catch (Exception ex) { rpcDone.TrySetException(ex); } })
+                    new Thread(() =>
+                    {
+                        try { session.Serve(req, rsp); rpcDone.TrySetResult(); }
+                        catch (Exception ex) { rpcDone.TrySetException(ex); }
+                        finally { telemetry?.WorkerLost(); }
+                    })
                     { Name = "chrix-broker-rpc", IsBackground = true, Priority = ThreadPriority.AboveNormal }.Start();
                     reader = Task.Run(() => cout.CopyTo(output));
+                    if (host?.Share != null) mountCheck = control!.AwaitShare(shareStop.Token);
+                    if (engine != null) engine.Attach();
                     bool keys = !p.Headless && !Console.IsInputRedirected; bool old = false;
                     if (keys) { old = Console.TreatControlCAsInput; Console.TreatControlCAsInput = true; }
                     try
                     {
                         if (!keys) _ = Task.Run(async () => { try { await input.CopyToAsync(cin); cin.Close(); } catch (Exception ex) when (ex is IOException or ObjectDisposedException) { } });
                         long deadline = Environment.TickCount64 + p.Timeout * 1000L;
+                        var pending = host?.Pending;
                         for (; ; )
                         {
+                            // If the publisher crashed, a hidden child must not retain live listeners/grants.
+                            if (pending != null && DateTime.UtcNow >= pending.PublishByUtc)
+                            {
+                                if (Workspace.PendingLive(Workspace.ExistingDir(host!.Machine.Name)) != null)
+                                    throw new IOException("unpublished live restore expired");
+                                pending = null;
+                            }
                             if (cancel.IsCancellationRequested) { retireReason = "cancelled"; cancel.ThrowIfCancellationRequested(); }
                             if (rpc.IsFaulted) { retireReason = "worker-error"; rpc.GetAwaiter().GetResult(); }
                             if (reader.IsFaulted) { retireReason = "worker-error"; reader.GetAwaiter().GetResult(); }
+                            if (mountCheck is { IsCompleted: true }) { mountCheck.GetAwaiter().GetResult(); mountCheck = null; }
                             if (keys)
                             {
                                 if (!Console.IsOutputRedirected) session.Resize(Math.Clamp(Console.WindowWidth, 1, 1024), Math.Clamp(Console.WindowHeight, 1, 1024));
@@ -484,9 +581,30 @@ internal static class Broker
                         }
                     }
                     finally { if (keys) Console.TreatControlCAsInput = old; }
+                    if (host?.SharesReady == false) throw new IOException("guest exited before its registered 9P mount was verified");
                 }
                 finally
                 {
+                    shareStop.Cancel();
+                    engine?.Retire();
+                    wayland?.Dispose();
+                    audio?.Dispose();
+                    virgl?.Dispose();
+                    if (control != null)
+                    {
+                        Volatile.Write(ref control.Virgl, null);
+                        Volatile.Write(ref control.Wayland, null);
+                        Volatile.Write(ref control.Audio, null);
+                        Volatile.Write(ref control.Engine, null);
+                        control.Revoke = null;
+                        Volatile.Write(ref control.Live, null);
+                    }
+                    if (host != null)
+                    {
+                        host.Gate.Wait();
+                        try { host.Ports = null; host.Engine = null; host.IsolatedShares = null; }
+                        finally { host.Gate.Release(); }
+                    }
                     if (warmClaim != null)
                     {
                         SharedCacheService.TryReleaseWarmWorker(warmClaim.WorkerPid);
@@ -498,9 +616,13 @@ internal static class Broker
                         chrix_close(job); // Closing the job wakes the pipe services and cannot leave a detached worker.
                         Console.Error.WriteLine($"[worker-retire] transport=cold-job workerPid={workerPid} reason={retireReason} exit={exit}");
                     }
-                    if (reader != null && !reader.Wait(10000)) throw new IOException("output drain timed out");
-                    if (rpc != null && !rpc.Wait(10000)) throw new IOException("resource drain timed out");
-                    if (etw != null) etw.StopAndWriteRedactedSummary(new { workerPid, cpus = p.Cpus, ramMiB = p.Ram, mode = p.Mode, exit });
+                    try
+                    {
+                        if (reader != null && !reader.Wait(10000)) throw new IOException("output drain timed out");
+                        if (rpc != null && !rpc.Wait(10000)) throw new IOException("resource drain timed out");
+                        if (etw != null) etw.StopAndWriteRedactedSummary(new { workerPid, cpus = p.Cpus, ramMiB = p.Ram, mode = p.Mode, exit });
+                    }
+                    finally { telemetry?.DrainAtExit(); }
                 }
 
                 if (rangeBlock != null)
@@ -524,6 +646,7 @@ internal static class Broker
                     double mb(long b) => b / (1024.0 * 1024.0);
                     Console.Error.WriteLine($"[blk-stats] roRead={session.BlkRoReadCnt}/{ms(session.BlkRoReadTicks):F1}ms/{mb(session.BlkRoReadBytes):F2}MiB rwRead={session.BlkRwReadCnt}/{ms(session.BlkRwReadTicks):F1}ms/{mb(session.BlkRwReadBytes):F2}MiB rwWrite={session.BlkRwWriteCnt}/{ms(session.BlkRwWriteTicks):F1}ms/{mb(session.BlkRwWriteBytes):F2}MiB(max={ms(session.BlkRwWriteMaxTicks):F1}ms) rwFlush={session.BlkRwFlushCnt}/{ms(session.BlkRwFlushTicks):F1}ms(max={ms(session.BlkRwFlushMaxTicks):F1}ms) coalesced={session.BlkBatchCoalesced}");
                 }
+                replay?.WorkerExited(exit);
                 return unchecked((int)exit);
             }
             finally

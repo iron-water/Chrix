@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 namespace Chrix.Devices;
@@ -32,9 +34,12 @@ internal sealed class NinePShare:IDisposable
     // request payload length (frame minus the 7-byte 9P header) for metadata ops.
     internal sealed class NinePStats{internal static readonly string[] Names=["open","stat","read","write","rename","fsync"];internal readonly long[] Count=new long[6],Bytes=new long[6],Ticks=new long[6];}
     sealed class PinEntry(SafeFileHandle handle,FileInfoWin info,bool isSymlink,string? symTarget){internal readonly SafeFileHandle Handle=handle;internal readonly FileInfoWin Info=info;internal readonly bool IsSymlink=isSymlink;internal readonly string? SymTarget=symTarget;internal bool IsDir=>!IsSymlink&&(Info.Attr&16u)!=0;internal string? CachedKey;}
-    readonly Dictionary<uint,Fid> fids=[];readonly Dictionary<string,ulong> ids=new(StringComparer.Ordinal),pendingIds=new(StringComparer.Ordinal);
+    const int MaxFids=1024,MaxQids=65536;
+    Dictionary<uint,Fid> fids=[];Dictionary<string,ulong> ids=new(StringComparer.Ordinal);
+    readonly Dictionary<string,ulong> pendingIds=new(StringComparer.Ordinal);
     ulong nextQid=1; // removing a path after rename must never recycle a still-observable QID
-    readonly string root;readonly bool writable;readonly UTF8Encoding utf=new(false,true);uint msize=65536;
+    readonly string root;bool writable;readonly UTF8Encoding utf=new(false,true);uint msize=65536;
+    bool liveRestoreAvailable=true,liveVersionCompatible=true;
     // Largest msize the server will negotiate. Linux clamps its request to the virtio transport maximum
     // (~500 KB with 128-entry queues) and the RPC frame limit is 2 MiB, so a 1 MiB cap leaves headroom
     // for Twrite/Rread headers on both sides. Kernels >= 5.15 ask for 128 KiB unless mounted with msize=.
@@ -270,7 +275,9 @@ internal sealed class NinePShare:IDisposable
         return Path.Combine(parent,name);
     }
     ulong Id(string name){if(ids.TryGetValue(name,out var id)||pendingIds.TryGetValue(name,out id))return id;
-        Need(ids.Count+pendingIds.Count<65536,28);return pendingIds[name]=nextQid+(ulong)pendingIds.Count;}
+        ulong pending=(ulong)pendingIds.Count;
+        Need(ids.Count+pendingIds.Count<MaxQids&&pending<ulong.MaxValue-nextQid,28);
+        return pendingIds[name]=nextQid+pending;}
     // QID keys only, never paths used to open anything. FileNameInformation returns the exact same
     // volume-relative canonical spelling as GetFinalPathNameByHandleW(VOLUME_NAME_NONE), in ~5 us.
     string QidKey(SafeFileHandle h)=>QidKey(h,out _);
@@ -375,10 +382,290 @@ internal sealed class NinePShare:IDisposable
         Need(Identity(pin.Handle)==fidObj.Bound,116);
         return (fidObj,pin);
     }
-    void CheckNewFid(uint id){Need(id!=uint.MaxValue,22);Need(fids.Count<1024&&!fids.ContainsKey(id),16);}
+    void CheckNewFid(uint id){Need(id!=uint.MaxValue,22);Need(fids.Count<MaxFids&&!fids.ContainsKey(id),16);}
     string Str(BinaryReader r){int n=r.ReadUInt16();var b=r.ReadBytes(n);Need(b.Length==n,22);return utf.GetString(b);}
     void Str(BinaryWriter w,string s){var b=utf.GetBytes(s);Need(b.Length<=65535,22);w.Write((ushort)b.Length);w.Write(b);}
     byte[] Packet(byte type,ushort tag,Action<BinaryWriter> fill){using var ms=new MemoryStream();using var w=new BinaryWriter(ms);w.Write(0u);w.Write(type);w.Write(tag);fill(w);var b=ms.ToArray();Need(b.Length<=msize,90);BinaryPrimitives.WriteUInt32LittleEndian(b,(uint)b.Length);return b;}
+    // live-v1: no native handles, host absolute paths, or open/create flags in the record.
+    const int MaxLiveShareBytes=16*1024*1024,MaxLivePathParts=128;
+    const uint MaxLiveSlots=16; // live-v1 wire bound; the broker checks the actual HotSnapshot device set.
+    static readonly UnicodeEncoding LiveFileNames=new(false,false,true);
+    static readonly string[] LiveShareFields=["slot","mountTag","guestPath","grantRef","mode","rootIdentity","msize","fids","qids","nextQid"];
+    static readonly string[] LiveIdentityFields=["volumeSerial","fileId"],LiveQidFields=["relativePath","qid"],
+        LiveBoundFields=["fid","state","relativePath","identity","kind","access"],LiveStaleFields=["fid","state"];
+    readonly record struct LiveMount(string GrantRef,uint Slot,string MountTag,string GuestPath);
+    readonly record struct SavedFid(uint Number,string[]? Parts,DirectoryId Identity,string Kind,FileAccess Access);
+    static void LiveCheck(bool ok,string reason){if(!ok)throw new InvalidDataException("live 9P: "+reason);}
+    static bool LowerHex(string text,int length)=>text.Length==length&&text.All(c=>c is >= '0' and <= '9' or >= 'a' and <= 'f');
+    static string LiveHex(ulong value)=>value.ToString("x16",CultureInfo.InvariantCulture);
+    static bool CanWrite(FileAccess access)=>(access&FileAccess.Write)!=0;
+    static string AccessName(FileAccess access)=>access switch{
+        0=>"none",FileAccess.Read=>"read",FileAccess.Write=>"write",FileAccess.ReadWrite=>"readWrite",
+        _=>throw new InvalidDataException("live 9P: invalid fid access")};
+    static string KindOf(PinEntry pin)=>pin.IsDir?"directory":pin.IsSymlink?"symlink":"file";
+    string LivePrefix=>rootVolRelPath.EndsWith('\\')?rootVolRelPath:rootVolRelPath+"\\";
+    string LiveKey(string[] parts)=>parts.Length==0?rootVolRelPath:LivePrefix+string.Join('\\',parts);
+    string LiveCanonicalKey(SafeFileHandle handle){_=QidKey(handle,out var raw);return LiveFileNames.GetString(raw);}
+    void ValidateLiveMount(LiveMount mount){
+        LiveCheck(LowerHex(mount.GrantRef,32)&&mount.GrantRef.Any(c=>c!='0'),"invalid grant reference");
+        LiveCheck(mount.Slot<MaxLiveSlots,"invalid slot");
+        string tag=mount.MountTag,path=mount.GuestPath;
+        LiveCheck(tag.Length is >=1 and <=64&&char.IsAsciiLetterOrDigit(tag[0])&&
+            tag.All(c=>char.IsAsciiLetterOrDigit(c)||c is '.' or '_' or '-'),"invalid mount tag");
+        LiveCheck(path.Length is >=2 and <=4095&&path[0]=='/'&&utf.GetByteCount(path)<=4095&&
+            path.All(c=>c>=' '&&c!='\\')&&path[1..].Split('/').All(p=>p is not ("" or "." or "..")),"invalid guest mount path");
+    }
+    // Revalidate the trusted configured path while keeping root and ancestors pinned. Actual 9P
+    // lookups still start from rootAnchor. Temporary leaf/child pins are released per fid.
+    DirectoryId PinLiveRoot(List<SafeFileHandle> held){
+        PinGrantedRootLegacy();VerifyRootAnchor();
+        var id=Identity(rootAnchor!);
+        LiveCheck(id==grantedId&&LiveCanonicalKey(rootAnchor!)==rootVolRelPath&&
+            GetFileInformationByHandle(rootAnchor!,out var info)&&(info.Attr&(16u|1024u))==16u,"root identity, kind or name changed");
+        foreach(var pin in pins.Values)held.Add(pin.Handle);
+        pins.Clear();return id;
+    }
+    static void CheckLiveLeaf(PinEntry pin,string kind){
+        LiveCheck(GetFileStandardInfoByHandle(pin.Handle,1,out var info,(uint)Marshal.SizeOf<FileStandardInfoWin>())&&
+            info.DeletePending==0&&(kind=="symlink"||(info.Directory!=0)==pin.IsDir)&&
+            (pin.IsDir||info.NumberOfLinks==1),"fid object no longer valid");
+    }
+    void CheckLivePathLeaf(string leaf){
+        ValidateLeafName(leaf);_=utf.GetByteCount(leaf);
+        // Match the contract's Unicode digit rule for DOS device aliases, including surrogate pairs.
+        int dot=leaf.IndexOf('.');var stem=leaf.AsSpan(0,dot<0?leaf.Length:dot).TrimEnd(' ');
+        if(stem.Length==5&&(stem[..3].Equals("COM",StringComparison.OrdinalIgnoreCase)||stem[..3].Equals("LPT",StringComparison.OrdinalIgnoreCase))&&
+            Rune.DecodeFromUtf16(stem[3..],out var digit,out int count)==System.Buffers.OperationStatus.Done&&count==2)
+            LiveCheck(!Rune.IsDigit(digit),"invalid relative path component");
+    }
+    void WriteLivePath(Utf8JsonWriter writer,string key){
+        string prefix=LivePrefix;
+        LiveCheck(key==rootVolRelPath||key.StartsWith(prefix,StringComparison.Ordinal),"path outside share root");
+        string[] parts=key==rootVolRelPath?[]:key[prefix.Length..].Split('\\');
+        LiveCheck(parts.Length<=MaxLivePathParts,"relative path too deep");
+        writer.WriteStartArray("relativePath");
+        foreach(var part in parts){CheckLivePathLeaf(part);writer.WriteStringValue(part);}
+        writer.WriteEndArray();
+    }
+    static (string VolumeSerial,string FileId) FormatLiveIdentity(DirectoryId id){
+        Span<byte> identifier=stackalloc byte[16];
+        BinaryPrimitives.WriteUInt64LittleEndian(identifier,id.Low);
+        BinaryPrimitives.WriteUInt64LittleEndian(identifier[8..],id.High);
+        return (LiveHex(id.Volume),Convert.ToHexStringLower(identifier));
+    }
+    static void WriteLiveIdentity(Utf8JsonWriter writer,string member,DirectoryId id){
+        var (volumeSerial,fileId)=FormatLiveIdentity(id);
+        writer.WriteStartObject(member);writer.WriteString("volumeSerial",volumeSerial);
+        writer.WriteString("fileId",fileId);writer.WriteEndObject();
+    }
+    static void BoundLiveExport(Utf8JsonWriter writer)=>
+        LiveCheck(writer.BytesCommitted+writer.BytesPending<=MaxLiveShareBytes,"share metadata exceeds byte limit");
+
+    // Broker calls after pausing the guest and draining device work, while the current grant
+    // generation is fixed. The share gate also serializes this capture with local revoke/I/O.
+    internal JsonElement CaptureLive(string grantRef,uint slot,string mountTag,string guestPath){
+        lock(gate){
+            if(disposed)throw new UnauthorizedAccessException("live 9P: share revoked");
+            List<SafeFileHandle> held=[];
+            try{
+                ValidateLiveMount(new(grantRef,slot,mountTag,guestPath));
+                LiveCheck(liveVersionCompatible&&pendingIds.Count==0&&nextQid!=0&&
+                    fids.Count<=MaxFids&&ids.Count<=MaxQids,"not a committed 9P2000.L session");
+                var rootId=PinLiveRoot(held);
+                using var bytes=new MemoryStream();
+                using(var writer=new Utf8JsonWriter(bytes)){
+                    writer.WriteStartObject();writer.WriteNumber("slot",slot);writer.WriteString("mountTag",mountTag);
+                    writer.WriteString("guestPath",guestPath);writer.WriteString("grantRef",grantRef);writer.WriteString("mode",writable?"rw":"ro");
+                    WriteLiveIdentity(writer,"rootIdentity",rootId);writer.WriteNumber("msize",msize);
+                    writer.WriteStartArray("fids");
+                    Dictionary<string,(DirectoryId,string)> bindings=new(StringComparer.Ordinal);
+                    foreach(var (number,fid) in fids.OrderBy(pair=>pair.Key)){
+                        writer.WriteStartObject();writer.WriteNumber("fid",number);writer.WriteString("state",fid.Stale?"stale":"bound");
+                        if(!fid.Stale){
+                            try{
+                                var (_,pin)=GetWithPin(number,allowLeafSymlink:true);
+                                string kind=KindOf(pin!),key=LiveCanonicalKey(pin!.Handle);
+                                CheckLiveLeaf(pin,kind);
+                                LiveCheck(fid.Bound.Volume==rootId.Volume&&ids.ContainsKey(key),"fid lacks a committed identity or QID");
+                                LiveCheck(bindings.TryAdd(key,(fid.Bound,kind))||bindings[key]==(fid.Bound,kind),"conflicting fid bindings");
+                                if(fid.File!=null){
+                                    VerifyOpenFile(fid);
+                                    LiveCheck(kind=="file"&&Identity(fid.File)==fid.Bound&&LiveCanonicalKey(fid.File)==key&&
+                                        fid.Access!=0&&(writable||!CanWrite(fid.Access)),"opened fid no longer matches");
+                                }
+                                WriteLivePath(writer,key);WriteLiveIdentity(writer,"identity",fid.Bound);
+                                writer.WriteString("kind",kind);writer.WriteString("access",AccessName(fid.File==null?0:fid.Access));
+                            }finally{ReleasePins();}
+                        }
+                        writer.WriteEndObject();BoundLiveExport(writer);
+                    }
+                    writer.WriteEndArray();writer.WriteStartArray("qids");
+                    HashSet<ulong> allocated=[];
+                    foreach(var (key,qid) in ids.OrderBy(pair=>pair.Value)){
+                        LiveCheck(qid!=0&&qid<nextQid&&allocated.Add(qid),"invalid committed QID");
+                        writer.WriteStartObject();WriteLivePath(writer,key);writer.WriteString("qid",LiveHex(qid));writer.WriteEndObject();
+                        BoundLiveExport(writer);
+                    }
+                    writer.WriteEndArray();writer.WriteString("nextQid",LiveHex(nextQid));writer.WriteEndObject();BoundLiveExport(writer);
+                }
+                using var metadata=JsonDocument.Parse(bytes.GetBuffer().AsMemory(0,(int)bytes.Length));
+                return metadata.RootElement.Clone();
+            }catch(P9Exception e){throw new IOException($"live 9P: capture binding refused (errno {e.Err})");}
+             catch(ArgumentException){throw new InvalidDataException("live 9P: invalid metadata encoding");}
+            finally{ReleasePins();foreach(var handle in held)handle.Dispose();}
+        }
+    }
+    static void LiveObject(JsonElement node,string[] fields){
+        LiveCheck(node.ValueKind==JsonValueKind.Object,"expected object");
+        int seen=0;
+        foreach(var property in node.EnumerateObject()){
+            int index=Array.IndexOf(fields,property.Name);
+            LiveCheck(index>=0&&(seen&(1<<index))==0,"unknown or duplicate member");seen|=1<<index;
+        }
+        LiveCheck(seen==(1<<fields.Length)-1,"missing member");
+    }
+    static string LiveText(JsonElement node,int max){
+        LiveCheck(node.ValueKind==JsonValueKind.String,"expected string");
+        string value=node.GetString()!;LiveCheck(value.Length<=max,"string too long");return value;
+    }
+    static uint LiveUInt(JsonElement node,uint max){
+        if(node.ValueKind!=JsonValueKind.Number||!node.TryGetUInt32(out uint value)||value>max)
+            throw new InvalidDataException("live 9P: invalid unsigned integer");
+        return value;
+    }
+    static ulong LiveU64(JsonElement node)=>LiveU64(LiveText(node,16));
+    static ulong LiveU64(string text){
+        LiveCheck(LowerHex(text,16),"invalid u64 hex");
+        ulong value=ulong.Parse(text,NumberStyles.AllowHexSpecifier,CultureInfo.InvariantCulture);
+        LiveCheck(value!=0,"zero u64 identity");return value;
+    }
+    static JsonElement LiveArray(JsonElement node,int max){
+        LiveCheck(node.ValueKind==JsonValueKind.Array&&node.GetArrayLength()<=max,"invalid array size");return node;
+    }
+    static DirectoryId ReadLiveIdentity(JsonElement node){
+        LiveObject(node,LiveIdentityFields);
+        return ReadLiveIdentity(LiveText(node.GetProperty("volumeSerial"),16),LiveText(node.GetProperty("fileId"),32));
+    }
+    static DirectoryId ReadLiveIdentity(string volumeSerial,string fileId){
+        ulong volume=LiveU64(volumeSerial);
+        LiveCheck(LowerHex(fileId,32),"invalid file ID");
+        var id=Convert.FromHexString(fileId);
+        ulong low=BinaryPrimitives.ReadUInt64LittleEndian(id),high=BinaryPrimitives.ReadUInt64LittleEndian(id.AsSpan(8));
+        LiveCheck((low|high)!=0,"zero file ID");return new(volume,low,high);
+    }
+    string[] ReadLivePath(JsonElement item){
+        var path=LiveArray(item.GetProperty("relativePath"),MaxLivePathParts);var parts=new string[path.GetArrayLength()];int i=0;
+        foreach(var value in path.EnumerateArray()){
+            string leaf=LiveText(value,255);CheckLivePathLeaf(leaf);parts[i++]=leaf;
+        }
+        return parts;
+    }
+    List<SavedFid> ReadLiveFids(JsonElement state,DirectoryId rootId,bool savedWritable,Dictionary<string,ulong> qids){
+        List<SavedFid> saved=[];HashSet<uint> seen=[];Dictionary<string,(DirectoryId,string)> bindings=new(StringComparer.Ordinal);
+        foreach(var item in LiveArray(state.GetProperty("fids"),MaxFids).EnumerateArray()){
+            if(item.ValueKind!=JsonValueKind.Object||!item.TryGetProperty("state",out var status))
+                throw new InvalidDataException("live 9P: missing fid state");
+            string value=LiveText(status,5);LiveCheck(value is "stale" or "bound","unknown fid state");
+            bool stale=value=="stale";LiveObject(item,stale?LiveStaleFields:LiveBoundFields);
+            uint number=LiveUInt(item.GetProperty("fid"),uint.MaxValue-1);LiveCheck(seen.Add(number),"duplicate fid");
+            if(stale){saved.Add(new(number,null,default,"",0));continue;}
+            string[] parts=ReadLivePath(item);string key=LiveKey(parts);
+            var identity=ReadLiveIdentity(item.GetProperty("identity"));string kind=LiveText(item.GetProperty("kind"),9);
+            LiveCheck(kind is "directory" or "file" or "symlink","unknown fid kind");
+            FileAccess access=LiveText(item.GetProperty("access"),9) switch{
+                "none"=>0,"read"=>FileAccess.Read,"write"=>FileAccess.Write,"readWrite"=>FileAccess.ReadWrite,
+                _=>throw new InvalidDataException("live 9P: unknown access")};
+            LiveCheck((kind=="file"||access==0)&&(savedWritable||!CanWrite(access)),"fid exceeds saved access");
+            LiveCheck(qids.ContainsKey(key)&&identity.Volume==rootId.Volume&&(parts.Length!=0||kind=="directory"&&identity==rootId),"fid identity or QID mismatch");
+            LiveCheck(bindings.TryAdd(key,(identity,kind))||bindings[key]==(identity,kind),"conflicting fid bindings");
+            saved.Add(new(number,parts,identity,kind,access));
+        }
+        return saved;
+    }
+    Fid ReopenLiveFid(SavedFid saved,bool effectiveWritable){
+        if(saved.Parts==null||!effectiveWritable&&CanWrite(saved.Access))return new(root,default){Stale=true};
+        string path=saved.Parts.Length==0?root:Path.Join(root,string.Join('\\',saved.Parts));
+        string key=LiveKey(saved.Parts);
+        var pin=ResolvePin(path,requireDir:saved.Kind=="directory",allowLeafSymlink:saved.Kind=="symlink");
+        LiveCheck(KindOf(pin)==saved.Kind&&Identity(pin.Handle)==saved.Identity&&LiveCanonicalKey(pin.Handle)==key,"fid identity, kind or name changed");
+        CheckLiveLeaf(pin,saved.Kind);
+        var restored=new Fid(path,saved.Identity);
+        if(saved.Access!=0){
+            var parent=ResolvePin(Path.GetDirectoryName(path)!,requireDir:true);
+            try{
+                // FILE_OPEN only, checked against the original complete identity and the current ACL.
+                InstallFileRelative(restored,parent.Handle,saved.Parts[^1],path,saved.Access,create:false,truncate:false);
+                VerifyOpenFile(restored);
+                LiveCheck(LiveFileNames.GetString(restored.FileVolRelPathRaw!)==key,"rebuilt file name changed");
+            }catch{restored.File?.Dispose();throw;}
+        }
+        return restored;
+    }
+
+    DirectoryId ReadGrantAnchor(){ // gate held; leaves the service anchor owned by this share.
+        if(disposed)throw new UnauthorizedAccessException("live 9P: share revoked");
+        List<SafeFileHandle> held=[];
+        try{return PinLiveRoot(held);}
+        catch(P9Exception e){throw new IOException($"live 9P: grant binding refused (errno {e.Err})");}
+        catch(ArgumentException){throw new InvalidDataException("live 9P: invalid grant identity encoding");}
+        finally{ReleasePins();foreach(var handle in held)handle.Dispose();}
+    }
+
+    // Read the same handle that serves requests. Return canonical IDs, not the handle or a path.
+    internal (string VolumeSerial,string FileId) GetAnchorIdentity(){
+        lock(gate)return FormatLiveIdentity(ReadGrantAnchor());
+    }
+
+    // Called on a fresh share before restore/worker startup. Compare authorization with
+    // the actual service anchor, not the result of a separate path-based identity probe.
+    internal void ValidateGrantRoot(string volumeSerial,string fileId){
+        lock(gate){
+            if(disposed)throw new UnauthorizedAccessException("live 9P: share revoked");
+            LiveCheck(liveRestoreAvailable,"grant validation requires a fresh unpublished share");
+            var expected=ReadLiveIdentity(volumeSerial,fileId);
+            LiveCheck(ReadGrantAnchor()==expected,"root identity does not match grant");
+        }
+    }
+
+    // The caller has authenticated/bounded the checkpoint and matched grantRef/slot/tag/path
+    // to its current grant and device registry. This API never resolves an authority from JSON.
+    internal void RestoreLive(JsonElement state)=>RestoreLiveCore(state,null);
+    internal void RestoreLive(JsonElement state,string grantRef,uint slot,string mountTag,string guestPath)=>
+        RestoreLiveCore(state,new LiveMount(grantRef,slot,mountTag,guestPath));
+    void RestoreLiveCore(JsonElement state,LiveMount? expected){
+        lock(gate){
+            if(disposed)throw new UnauthorizedAccessException("live 9P: share revoked");
+            LiveCheck(liveRestoreAvailable,"restore requires a fresh unpublished share");
+            List<SafeFileHandle> held=[];Dictionary<uint,Fid> restored=[];bool committed=false;
+            try{
+                LiveObject(state,LiveShareFields);
+                var mount=new LiveMount(LiveText(state.GetProperty("grantRef"),32),LiveUInt(state.GetProperty("slot"),MaxLiveSlots-1),
+                    LiveText(state.GetProperty("mountTag"),64),LiveText(state.GetProperty("guestPath"),4095));
+                ValidateLiveMount(mount);LiveCheck(expected==null||expected.Value==mount,"mount binding differs from current grant");
+                string mode=LiveText(state.GetProperty("mode"),2);LiveCheck(mode is "ro" or "rw","invalid share mode");
+                bool savedWritable=mode=="rw",effectiveWritable=writable&&savedWritable;
+                uint savedSize=LiveUInt(state.GetProperty("msize"),MaxMsize);LiveCheck(savedSize>=256,"invalid msize");
+                ulong highWater=LiveU64(state.GetProperty("nextQid"));var rootId=ReadLiveIdentity(state.GetProperty("rootIdentity"));
+                Dictionary<string,ulong> qids=new(StringComparer.Ordinal);HashSet<ulong> allocated=[];
+                foreach(var item in LiveArray(state.GetProperty("qids"),MaxQids).EnumerateArray()){
+                    LiveObject(item,LiveQidFields);string key=LiveKey(ReadLivePath(item));ulong qid=LiveU64(item.GetProperty("qid"));
+                    LiveCheck(qid<highWater&&allocated.Add(qid)&&qids.TryAdd(key,qid),"duplicate QID or invalid high-water mark");
+                }
+                var saved=ReadLiveFids(state,rootId,savedWritable,qids);
+                LiveCheck(PinLiveRoot(held)==rootId,"root identity does not match checkpoint");
+                restored.EnsureCapacity(saved.Count);
+                foreach(var fid in saved){try{restored.Add(fid.Number,ReopenLiveFid(fid,effectiveWritable));}finally{ReleasePins();}}
+                fids=restored;ids=qids;nextQid=highWater;msize=savedSize;writable=effectiveWritable;
+                liveRestoreAvailable=false;committed=true;
+            }catch(P9Exception e){throw new IOException($"live 9P: restore binding refused (errno {e.Err})");}
+             catch(Exception e)when(e is ArgumentException or InvalidOperationException){throw new InvalidDataException("live 9P: invalid metadata encoding");}
+            finally{
+                if(!committed)foreach(var fid in restored.Values)fid.File?.Dispose();
+                ReleasePins();foreach(var handle in held)handle.Dispose();
+            }
+        }
+    }
+
     void ResetFids(){foreach(var f in fids.Values)f.File?.Dispose();fids.Clear();}
     public void Dispose(){lock(gate){if(disposed)return;disposed=true;try{ResetFids();}finally{rootAnchor?.Dispose();var line=StatsLine();if(line!=null)Console.Error.WriteLine(line);}}}
     const uint Create=0x40,Exclusive=0x80,Truncate=0x200,DirectoryOnly=0x10000;
@@ -540,7 +827,7 @@ internal sealed class NinePShare:IDisposable
         using var tx=CreateTransaction(0,0,0,0,0,0,0);if(tx.IsInvalid)throw RenameError(Marshal.GetLastWin32Error());
         var publish=StageRename(tx,oldDir,from,newDir,to,newKey);if(publish==null)return;
         if(!CommitTransaction(tx))throw RenameError(Marshal.GetLastWin32Error());publish();} // closing the last uncommitted transaction handle rolls back
-    public byte[] Serve(byte[] p){lock(gate)return ServeLocked(p);}
+    public byte[] Serve(byte[] p){lock(gate){if(liveRestoreAvailable)liveRestoreAvailable=false;return ServeLocked(p);}}
     byte[] ServeReadWriteFast(byte type,ushort tag,byte[] p,out long payload){
         payload=0;
         Need(p.Length>=23,22);
@@ -614,7 +901,7 @@ internal sealed class NinePShare:IDisposable
             switch(type){
             case 100:{uint req=r.ReadUInt32();string version=Str(r);
                 return Reply(w=>{Need(req>=256,22);uint size=Math.Min(req,MaxMsize);w.Write(size);Str(w,version=="9P2000.L"?version:"unknown");
-                    return ()=>{ResetFids();msize=size;};});}
+                    return ()=>{ResetFids();msize=size;liveVersionCompatible=version=="9P2000.L";};});}
             case 104:{uint fid=r.ReadUInt32(),afid=r.ReadUInt32();Str(r);Str(r);r.ReadUInt32();
                 return Reply(w=>{Need(afid==uint.MaxValue,13);CheckNewFid(fid);Qid(w,true,rootVolRelPath);return ()=>fids.Add(fid,new(root,grantedId));});}
             case 108:r.ReadUInt16();return Reply(_=>null);

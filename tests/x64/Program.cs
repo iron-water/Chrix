@@ -2,6 +2,7 @@
 using System.Buffers.Binary;
 using Chrix.G2;
 using Chrix.X64;
+if(args is ["--v3-cases"]){V3Cases.Run();return;}
 if(args is ["--v3-elf",var elfPath]){V3Cases.RunElf(elfPath,false);V3Cases.RunElf(elfPath,true);return;}
 if(args is ["--w1-fallback"]||args is ["--w1-fallback","--require-host-math"]){int code=W1FallbackCases.Run(args.Length>1);if(code!=0)Environment.Exit(code);return;}
 if(args is ["--host-math",var fixture]){XmmCases.Run(Path.ChangeExtension(fixture,"xmm.tsv"),true);foreach(var bk in new[]{"mmx","sse2i","x87env"})PackedCases.Run(Path.ChangeExtension(fixture,bk+".tsv"),bk,true);PortableFpCases.Run(Path.ChangeExtension(fixture,"fp64.tsv"),true);HostMathCases.Run();Console.WriteLine("PASS fixed-leaf native arithmetic and architectural state");return;}

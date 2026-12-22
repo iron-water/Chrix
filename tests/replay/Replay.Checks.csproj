@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../product/ReplayTrace.cs" Link="ReplayTrace.cs" />
+    <Compile Include="../../native/g3/managed/ReplayWire.cs" Link="ReplayWire.cs" />
+    <Compile Include="../../native/g3/managed/ReplayMemoryDigest.cs" Link="ReplayMemoryDigest.cs" />
+  </ItemGroup>
+</Project>

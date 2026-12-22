@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+version = 3
+root = "/var/lib/chrix-isolated/containerd"
+state = "/run/containerd"
+disabled_plugins = ["io.containerd.grpc.v1.cri", "io.containerd.cri.v1.images", "io.containerd.cri.v1.runtime"]
+required_plugins = ["io.containerd.snapshotter.v1.erofs", "io.containerd.differ.v1.erofs", "io.containerd.runtime.v2.task"]
+
+[grpc]
+  address = "/run/containerd/containerd.sock"
+  uid = 0
+  gid = 0
+
+# ctr --local must convert the incoming OCI layer before mounting its parents.
+# The walking differ alone cannot process the snapshotter’s composite mounts.
+[plugins."io.containerd.service.v1.diff-service"]
+  default = ["erofs", "walking"]

@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:chrix:live-v1:checkpoint",
+  "title": "Chrix private live checkpoint metadata v1",
+  "description": "Disk metadata owned by the broker/chrixd, not Machine RPC input or an authorization. An image can only be resumed by a compatible runtime for its recorded ISA.",
+  "x-chrix-maxEncodedBytes": 16777216,
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "name", "instanceId", "tag", "arch", "cpus", "ramMiB", "createdUtc", "runtime", "banks", "diskBackend", "shares", "ports", "grants"],
+  "properties": {
+    "version": {"type": "integer", "const": 1},
+    "name": {"$ref": "#/$defs/name"},
+    "instanceId": {"$ref": "#/$defs/id"},
+    "tag": {"$ref": "#/$defs/name"},
+    "arch": {"enum": ["amd64", "arm64"]},
+    "cpus": {"type": "integer", "minimum": 1, "maximum": 8},
+    "ramMiB": {"type": "integer", "minimum": 48, "maximum": 8192},
+    "createdUtc": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\\.[0-9]{1,7})?Z(?![\\s\\S])"},
+    "runtime": {"$ref": "#/$defs/runtime"},
+    "banks": {"$ref": "#/$defs/banks"},
+    "diskBackend": {"enum": ["block-clone", "copy"], "description": "Informational; never selects a restore backend."},
+    "shares": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/share"}},
+    "ports": {"type": "array", "maxItems": 256, "items": {"$ref": "#/$defs/port"}},
+    "grants": {"type": "array", "maxItems": 256, "items": {"$ref": "#/$defs/grant"}}
+  },
+  "$defs": {
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,39}(?![\\s\\S])",
+      "not": {"pattern": "^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$"}
+    },
+    "id": {"type": "string", "pattern": "^[0-9a-f]{32}(?![\\s\\S])", "not": {"const": "00000000000000000000000000000000"}},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}(?![\\s\\S])"},
+    "nonzeroU64Hex": {"type": "string", "pattern": "^[0-9a-f]{16}(?![\\s\\S])", "not": {"const": "0000000000000000"}},
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rootSha256", "initrdSha256", "kernelSha256", "shimSha256", "stateFormatVersion"],
+      "properties": {
+        "rootSha256": {"$ref": "#/$defs/sha256"},
+        "initrdSha256": {"$ref": "#/$defs/sha256"},
+        "kernelSha256": {"$ref": "#/$defs/sha256"},
+        "shimSha256": {"$ref": "#/$defs/sha256"},
+        "stateFormatVersion": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Version of the runtime's ISA-specific state decoder; independent of this JSON version."}
+      }
+    },
+    "banks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["disk", "ram", "native", "state"],
+      "properties": {
+        "disk": {"$ref": "#/$defs/bank", "properties": {"bytes": {"minimum": 512, "maximum": 4294967296, "multipleOf": 512}}, "description": "Fixed file overlay.ext4."},
+        "ram": {"$ref": "#/$defs/bank", "properties": {"bytes": {"minimum": 4096, "maximum": 8589930496, "multipleOf": 4096}}, "description": "Fixed file ram.bin; saved RAM bank length, not the configured RAM size."},
+        "native": {"$ref": "#/$defs/bank", "properties": {"bytes": {"maximum": 67108864}}, "description": "Fixed file kernel.bin; decoder also enforces its exact layout/length."},
+        "state": {"$ref": "#/$defs/bank", "properties": {"bytes": {"maximum": 196608}}, "description": "Fixed file state.bin; decoded only by the matched runtime."}
+      }
+    },
+    "bank": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bytes", "sha256"],
+      "properties": {"bytes": {"type": "integer", "minimum": 1}, "sha256": {"$ref": "#/$defs/sha256"}}
+    },
+    "fileIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["volumeSerial", "fileId"],
+      "properties": {
+        "volumeSerial": {"$ref": "#/$defs/nonzeroU64Hex", "description": "Win32 FILE_ID_INFO.VolumeSerialNumber rendered as hex, most significant digit first."},
+        "fileId": {"$ref": "#/$defs/id", "description": "FILE_ID_128.Identifier[0..15] serialized in byte order as hex, not a GUID conversion."}
+      }
+    },
+    "relativePath": {
+      "type": "array",
+      "description": "Share-root-relative sequence of canonical Windows leaf names; [] denotes the root. Never use it as a Win32 absolute path.",
+      "maxItems": 128,
+      "items": {"type": "string", "maxLength": 255, "pattern": "^[^<>:\"/\\\\|?*\\u0000-\\u001f]+(?![\\s\\S])"}
+    },
+    "share": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["slot", "mountTag", "guestPath", "grantRef", "mode", "rootIdentity", "msize", "fids", "qids", "nextQid"],
+      "properties": {
+        "slot": {"type": "integer", "minimum": 0, "maximum": 15, "description": "Slot of the matching virtio-9P device in the validated hot state."},
+        "mountTag": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?![\\s\\S])"},
+        "guestPath": {"type": "string", "minLength": 2, "maxLength": 4095, "pattern": "^/", "description": "Effective guest mount point (Machine API share.add path). The host root (share.add hostPath) is resolved from the owner-scoped share binding, not from the checkpoint."},
+        "grantRef": {"$ref": "#/$defs/id", "description": "Opaque immutable registry reference, not a grant token or host path."},
+        "mode": {"enum": ["ro", "rw"], "description": "Maximum captured share rights; the current policy can only restrict them."},
+        "rootIdentity": {"$ref": "#/$defs/fileIdentity"},
+        "msize": {"type": "integer", "minimum": 256, "maximum": 1048576, "description": "Negotiated 9P2000.L msize."},
+        "fids": {"type": "array", "maxItems": 1024, "items": {"oneOf": [{"$ref": "#/$defs/boundFid"}, {"$ref": "#/$defs/staleFid"}]}},
+        "qids": {"type": "array", "maxItems": 65536, "items": {"$ref": "#/$defs/qid"}},
+        "nextQid": {"$ref": "#/$defs/nonzeroU64Hex", "description": "First never-allocated QID path. Restore the high-water value, not just max(qids)+1."}
+      }
+    },
+    "fidNumber": {"type": "integer", "minimum": 0, "maximum": 4294967294},
+    "boundFid": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fid", "state", "relativePath", "identity", "kind", "access"],
+      "properties": {
+        "fid": {"$ref": "#/$defs/fidNumber"},
+        "state": {"const": "bound"},
+        "relativePath": {"$ref": "#/$defs/relativePath"},
+        "identity": {"$ref": "#/$defs/fileIdentity"},
+        "kind": {"enum": ["directory", "file", "symlink"]},
+        "access": {"enum": ["none", "read", "write", "readWrite"], "description": "Effective open-file access, not open/create/truncate flags or a handle."}
+      },
+      "if": {"properties": {"kind": {"enum": ["directory", "symlink"]}}},
+      "then": {"properties": {"access": {"const": "none"}}}
+    },
+    "staleFid": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fid", "state"],
+      "properties": {"fid": {"$ref": "#/$defs/fidNumber"}, "state": {"const": "stale"}}
+    },
+    "qid": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["relativePath", "qid"],
+      "properties": {"relativePath": {"$ref": "#/$defs/relativePath"}, "qid": {"$ref": "#/$defs/nonzeroU64Hex"}}
+    },
+    "portNumber": {"type": "integer", "minimum": 1, "maximum": 65535},
+    "port": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol", "hostAddress", "hostPort", "guestPort"],
+      "properties": {
+        "protocol": {"enum": ["tcp", "udp"]},
+        "hostAddress": {"type": "string", "pattern": "^(?:[0-9]{1,3}\\.){3}[0-9]{1,3}(?![\\s\\S])", "description": "Effective bound IPv4 address (Machine API hostIp). Canonical explicit unicast only; broker validates scope and current port policy."},
+        "hostPort": {"$ref": "#/$defs/portNumber"},
+        "guestPort": {"$ref": "#/$defs/portNumber"}
+      }
+    },
+    "grant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "grantRef"],
+      "properties": {
+        "kind": {"enum": ["hostCommands", "egress", "sharedMemory", "compute"]},
+        "grantRef": {"$ref": "#/$defs/id", "description": "Opaque immutable registry reference. Never a secret, secret locator, endpoint, path, or bearer capability."}
+      }
+    }
+  }
+}

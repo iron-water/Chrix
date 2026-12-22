@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <AssemblyName>Chrix.Audio.Tests</AssemblyName>
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <None Include="../../../api/audio-v1/vectors.json" CopyToOutputDirectory="PreserveNewest" Link="vectors.json" />
+    <None Include="../../../api/audio-v1/wire.json" CopyToOutputDirectory="PreserveNewest" Link="wire.json" />
+    <ProjectReference Include="../../../ui/Chrix.Audio/Chrix.Audio.csproj" />
+  </ItemGroup>
+</Project>

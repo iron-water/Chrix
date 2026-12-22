@@ -39,5 +39,29 @@ internal static class BitTestCases
         Arm([0x0f,0x18,0x08],0x8000,0x202);Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Budget&&Get(264)==0x202,"prefetch is not a faulting load");
         Arm([0x67,0xe8,2,0,0,0],0,0x202);Set(248,0x6020);Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Budget&&Get(256)==0x4008&&Get(248)==0x6018&&cpu.M.Read(0x6018,8)==0x4006,"address-size prefixed call");
         Arm([0xf3,0xc3],0,0x202);Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Budget&&Get(256)==0x4006&&Get(248)==0x6020,"REP RET returns on the same stack");
+
+        // The native GTK image loader uses F0 48 F7 10 on an atomic bitset.
+        const ulong pattern=0x123456789abcdef0UL, savedFlags=0x8d7;
+        foreach(bool blocks in new[]{false,true}){
+            cpu.EnableBlocks=blocks;
+            foreach(int width in new[]{1,2,4,8}){
+                byte[] ins=width switch{1=>[0xf0,0xf6,0x10],2=>[0xf0,0x66,0xf7,0x10],4=>[0xf0,0xf7,0x10],_=>[0xf0,0x48,0xf7,0x10]};
+                ulong mask=width==8?ulong.MaxValue:(1UL<<(width*8))-1;
+                Arm(ins,0x6008,savedFlags);
+                BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(7*4096+8),pattern);
+                Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Budget&&cpu.Count==1&&Get(256)==0x4000UL+(uint)ins.Length&&
+                    Get(264)==savedFlags&&Get(0)==0x6008&&BinaryPrimitives.ReadUInt64LittleEndian(ram.AsSpan(7*4096+8))==(pattern^mask),"LOCK NOT preserves flags and adjacent bytes");
+            }
+        }
+        Arm([0xf0,0x48,0xf7,0xd0],1,savedFlags);
+        Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Illegal&&cpu.Count==0&&Get(0)==1&&Get(264)==savedFlags,"register LOCK NOT must fault");
+        Pte(4,7,(8UL<<10)|0x53);cpu.M.Context(4096,4);
+        Arm([0xf0,0x48,0xf7,0x10],0x6ffc,savedFlags);
+        BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(8*4096-4),pattern);
+        Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Fault&&cpu.Direction==(uint)Access.Write&&Get(256)==0x4000&&
+            Get(264)==savedFlags&&BinaryPrimitives.ReadUInt64LittleEndian(ram.AsSpan(8*4096-4))==pattern,"split LOCK NOT must not write before a page fault");
+        Pte(4,7,(8UL<<10)|0xd7);cpu.M.Context(4096,5);
+        Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Budget&&Get(264)==savedFlags&&
+            BinaryPrimitives.ReadUInt64LittleEndian(ram.AsSpan(8*4096-4))==~pattern,"split LOCK NOT retry");
     }
 }

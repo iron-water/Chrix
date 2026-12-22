@@ -28,10 +28,10 @@ struct ChrixLaunchOpts {
     HANDLE netWakeEvent;       // optional Broker-owned RX doorbell Event (duplicated SYNCHRONIZE-only into Worker)
 };
 static_assert(sizeof(ChrixLaunchOpts)==64,"ChrixLaunchOpts ABI size");
-/* Guest RAM ceilings (MiB). The native amd64 engine may be configured explicitly up to 8 GiB;
- * arm64 stays at 1536 MiB. Defaults are unchanged - these are upper bounds only. */
-static constexpr unsigned CHRIX_RAM_MIN_MIB=48, CHRIX_RAM_MAX_ARM64_MIB=1536, CHRIX_RAM_MAX_AMD64_MIB=8192;
-static inline unsigned chrix_ram_max_mib(unsigned machine){return machine==62u?CHRIX_RAM_MAX_AMD64_MIB:CHRIX_RAM_MAX_ARM64_MIB;}
+/* Both guest ISAs use the same physical arena. Standby has no guest RAM. */
+static constexpr unsigned CHRIX_RAM_MIN_MIB=48, CHRIX_RAM_MAX_MIB=8192, CHRIX_STANDBY_CAP_MIB=1536;
+static inline unsigned chrix_ram_max_mib(unsigned machine){return machine==62u||machine==183u?CHRIX_RAM_MAX_MIB:0;}
+static_assert(sizeof(SIZE_T)==8,"guest Job memory limit requires 64-bit byte counts");
 /* Broker-side jitcache telemetry line (existing [broker]/[waits] stderr channel): records
  * the trusted vCPU count, expected tag and hit/discard/cold-compile reasons for this session. */
 static void chrix_log_jitcache(const chrix_jc::PreparedCache &jc){
@@ -50,7 +50,7 @@ struct Session {
     unsigned long long appliedAffinity=0;
     unsigned appliedPriority=0,workerElevated=0,workerPid=0;
     unsigned appliedIoPriority=0,workingSetBoosted=0;
-    unsigned machine=0; /* 62 = amd64, 183 = arm64; decides the RAM ceiling on standby activation */
+    unsigned machine=0; /* 62 = amd64, 183 = arm64; recorded by the trusted launch path */
     chrix_jc::PreparedCache jc{};
     chrix_jc::BackgroundState jcBg{};
     std::thread jcThread;
@@ -222,9 +222,9 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
         s->desk=CreateDesktopW(dname.c_str(),nullptr,nullptr,0,GENERIC_ALL,&dsa);DWORD derr=GetLastError();LocalFree(dsd);SetLastError(derr);check(s->desk!=nullptr,"worker desktop");
         H outer;check(!!DuplicateHandle(guardian,(HANDLE)ownerJob,GetCurrentProcess(),&outer.v,JOB_OBJECT_QUERY|JOB_OBJECT_ASSIGN_PROCESS,FALSE,0),"lifetime job");
         s->job.v=CreateJobObjectW(nullptr,nullptr);check(s->job.v!=nullptr,"job");JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim={};lim.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE|JOB_OBJECT_LIMIT_ACTIVE_PROCESS|JOB_OBJECT_LIMIT_PROCESS_MEMORY;lim.BasicLimitInformation.ActiveProcessLimit=1;
-        /* Standby workers hold no guest RAM yet, so the pre-warm Job cap stays at the arm64 ceiling;
-         * the real per-session limit is applied in chrix_activate_standby(). 64-bit MiB->bytes on purpose. */
-        lim.ProcessMemoryLimit=((SIZE_T)(standbyMode?CHRIX_RAM_MAX_ARM64_MIB:ram)+768u)<<20;check(!!SetInformationJobObject(s->job.v,JobObjectExtendedLimitInformation,&lim,sizeof(lim)),"job limits");
+        /* Keep the historical idle cap. Only activation installs the requested RAM
+         * limit, using a 64-bit MiB-to-byte conversion for either architecture. */
+        lim.ProcessMemoryLimit=((SIZE_T)(standbyMode?CHRIX_STANDBY_CAP_MIB:ram)+768u)<<20;check(!!SetInformationJobObject(s->job.v,JobObjectExtendedLimitInformation,&lim,sizeof(lim)),"job limits");
         STARTUPINFOEXW si={};si.StartupInfo.cb=sizeof(si);si.StartupInfo.lpDesktop=dname.data();si.StartupInfo.dwFlags=STARTF_USESTDHANDLES;si.StartupInfo.hStdInput=in;si.StartupInfo.hStdOutput=out;si.StartupInfo.hStdError=out;
         auto exe=app/L"Chrix.Worker.exe";
         auto readUtf8PathFile=[&](const fs::path &fp, fs::path &outP){

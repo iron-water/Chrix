@@ -1,0 +1,113 @@
+{
+  "schemaVersion": 1,
+  "requests": [
+    {"method":"HEAD","target":"/_ping","expect":{"route":"pingHead","version":"1.48","status":200,"apiVersion":"1.48","body":null}},
+    {"method":"GET","target":"/_ping","expect":{"route":"pingGet","version":"1.48","status":200,"apiVersion":"1.48","body":"OK"}},
+    {"method":"GET","target":"/v1.48/version","expect":{"route":"version","version":"1.48","body":{"ApiVersion":"1.48","MinAPIVersion":"1.44","Os":"linux"}}},
+    {"method":"GET","target":"/v1.44/containers/json?all=1","expect":{"route":"containerList","version":"1.44"}},
+    {"method":"GET","target":"/v1.47/containers/item/logs?stdout=1&follow=1","expect":{"route":"containerLogs","version":"1.47","parameters":{"id":"item"}}},
+    {"method":"GET","target":"/v1.43/containers/json","expect":{"status":400,"body":{"message":"client version 1.43 is too old. Minimum supported API version is 1.44"}}},
+    {"method":"GET","target":"/v1.49/unknown","expect":{"status":400,"body":{"message":"client version 1.49 is too new. Maximum supported API version is 1.48"}}},
+    {"method":"GET","target":"/v1.100/version","expect":{"status":400,"body":{"message":"client version 1.100 is too new. Maximum supported API version is 1.48"}}},
+    {"method":"HEAD","target":"/v1.49/_ping","expect":{"error":"versionTooNew","status":400,"body":null}},
+    {"method":"GET","target":"/v1.bad/version","expect":{"error":"badRequest","status":400}},
+    {"method":"GET","target":"/v1.048/version","expect":{"error":"badRequest","status":400}},
+    {"method":"GET","target":"http://docker/containers/json","expect":{"error":"badRequest","status":400}},
+    {"method":"GET","target":"/v1.48/images/registry.example:5000/ns/app:tag/json","expect":{"route":"imageInspect","parameters":{"reference":"registry.example:5000/ns/app:tag"}}},
+    {"method":"GET","target":"/images/ns%2Fapp%3Atag/json","expect":{"route":"imageInspect","parameters":{"reference":"ns/app:tag"}}},
+    {"method":"GET","target":"/images/sha256:5a/json","expect":{"route":"imageInspect","parameters":{"reference":"sha256:5a"}}},
+    {"method":"GET","target":"/containers/abc%2Fdef/json","expect":{"error":"badRequest","status":400}},
+    {"method":"GET","target":"/containers/%FF/json","expect":{"error":"badRequest","status":400}},
+    {"method":"POST","target":"/containers/create?name=demo","expect":{"route":"containerCreate"}},
+    {"method":"POST","target":"/containers/demo/attach?stdin=1&stream=1","expect":{"route":"containerAttach"}},
+    {"method":"POST","target":"/containers/demo/exec","expect":{"route":"execCreate"}},
+    {"method":"POST","target":"/exec/demo/start","expect":{"route":"execStart"}},
+    {"method":"HEAD","target":"/containers/demo/archive?path=%2Ftmp","expect":{"route":"containerArchiveInfo"}},
+    {"method":"POST","target":"/session","expect":{"route":"buildSession"}},
+    {"method":"POST","target":"/grpc","expect":{"route":"buildkitGrpc"}},
+    {"method":"POST","target":"/images/create?fromImage=example%2Fredis&tag=pinned","expect":{"route":"imagePull"}},
+    {"method":"POST","target":"/images/create?fromSrc=-","expect":{"error":"unsupported","status":501}},
+    {"method":"POST","target":"/v1.48/images/load?platform=%7B%22os%22%3A%22linux%22%7D","expect":{"route":"imageLoad"}},
+    {"method":"POST","target":"/v1.47/images/load?platform=%7B%22os%22%3A%22linux%22%7D","expect":{"error":"unsupported","status":501}},
+    {"method":"DELETE","target":"/containers/demo?link=false&force=1","expect":{"route":"containerDelete","parameters":{"id":"demo"}}},
+    {"method":"GET","target":"/events?filters=%7B%7D","expect":{"route":"events"}},
+    {"method":"POST","target":"/volumes/prune","expect":{"route":"volumePrune"}},
+    {"method":"GET","target":"/swarm","expect":{"error":"unsupported","status":501}},
+    {"method":"PUT","target":"/containers/demo/start","expect":{"error":"unsupported","status":501}},
+    {"mode":"engine","method":"GET","target":"/_ping","expect":{"forward":"/_ping"}},
+    {"mode":"engine","method":"GET","target":"/v1.49/swarm?x=1","expect":{"forward":"/v1.49/swarm?x=1"}}
+  ],
+  "outputFrames": [
+    {"tty":false,"hex":"01000000000000034100420200000000000002ff0a","expect":[{"stream":"stdout","hex":"410042"},{"stream":"stderr","hex":"ff0a"}]},
+    {"tty":true,"hex":"0100000000000003410042","expect":[{"stream":"tty","hex":"0100000000000003410042"}]},
+    {"tty":false,"hex":"010100000000000141","error":true},
+    {"tty":false,"hex":"010000000000000241","error":true}
+  ],
+  "jsonLines": [
+    {"stream":"events","body":"{\"Type\":\"container\",\"Action\":\"start\",\"Actor\":{\"ID\":\"c1\",\"Attributes\":{}},\"scope\":\"local\",\"time\":1,\"timeNano\":1000000000}\n{\"Type\":\"container\",\"Action\":\"die\",\"Actor\":{\"ID\":\"c1\",\"Attributes\":{\"exitCode\":\"37\"}},\"scope\":\"local\",\"time\":2,\"timeNano\":2000000000}\n","rows":2,"committedError":false},
+    {"stream":"progress","body":"{\"status\":\"Fetching\"}\n{\"error\":\"fixture failure\",\"errorDetail\":{\"message\":\"fixture failure\"}}\n","rows":2,"committedError":true},
+    {"stream":"progress","body":"{\"stream\":\"done\\n\"}\n","rows":1,"committedError":false}
+  ],
+  "publish": [
+    {"containerPort":"80/tcp","binding":{"HostIp":"","HostPort":"18080"},"expect":{"hostIp":"127.0.0.1","hostPort":18080}},
+    {"containerPort":"5432/tcp","binding":{"HostPort":""},"expect":{"hostIp":"127.0.0.1","hostPort":null}},
+    {"containerPort":"6379/tcp","binding":{"HostPort":"0"},"expect":{"hostIp":"127.0.0.1","hostPort":null}},
+    {"containerPort":"53/udp","binding":{"HostIp":"127.0.0.1","HostPort":"1053"},"expect":{"hostIp":"127.0.0.1","hostPort":1053}},
+    {"containerPort":"80/tcp","binding":{"HostIp":"0.0.0.0","HostPort":"8080"},"expect":{"status":403}},
+    {"containerPort":"80/tcp","binding":{"HostIp":"192.0.2.7","HostPort":"8080"},"expect":{"status":403}},
+    {"containerPort":"80/tcp","binding":{"HostIp":"192.0.2.7","HostPort":"8080"},"nonLoopbackOptIn":true,"expect":{"hostIp":"192.0.2.7","hostPort":8080}},
+    {"containerPort":"80/tcp","binding":{"HostPort":"80"},"expect":{"status":403}},
+    {"containerPort":"80/tcp","binding":{"HostPort":"8080"},"grant":false,"expect":{"status":403}},
+    {"containerPort":"80/tcp","binding":{"HostPort":"8080"},"available":false,"expect":{"status":409}},
+    {"containerPort":"80/tcp","binding":{"HostPort":"65536"},"expect":{"status":400}},
+    {"containerPort":"80/sctp","binding":{"HostPort":"8080"},"expect":{"status":501}}
+  ],
+  "mounts": [
+    {"bind":"C:\\fixture\\project:/app:ro","expect":{"source":"C:\\fixture\\project","target":"/app","mode":"ro"}},
+    {"mount":{"Type":"bind","Source":"D:\\fixture data","Target":"/data","ReadOnly":false},"expect":{"source":"D:\\fixture data","target":"/data","mode":"rw"}},
+    {"bind":"C:\\fixture\\project:/app","expect":{"source":"C:\\fixture\\project","target":"/app","mode":"rw"}},
+    {"bind":"\\\\server\\share:/app:ro","expect":{"status":501}},
+    {"bind":"C:\\fixture\\project:relative","expect":{"status":400}},
+    {"bind":"C:\\fixture\\project:/app:rw","grant":false,"expect":{"status":403}},
+    {"bind":"C:\\fixture\\project:/app:ro","reopenIdentityMatches":false,"expect":{"status":403}}
+  ],
+  "lifecycle": [
+    {"from":"absent","steps":[["containerCreate",201,"created"],["containerStart",204,"running"],["containerStart",304,"running"],["containerDelete",409,"running"],["containerRestart",204,"running"],["processExit",null,"exited"],["containerStop",304,"exited"],["containerStart",204,"running"],["containerStop",204,"exited"],["containerDelete",204,"removed"]]},
+    {"from":"running","force":true,"steps":[["containerDelete",204,"removed"]]},
+    {"from":"running","steps":[["processExit",null,"exited"],["autoRemove",null,"removed"]]}
+  ],
+  "placement": [
+    {"labels":{"com.docker.compose.project":"demo"},"expect":"perProject"},
+    {"labels":{"com.docker.compose.project":"demo","chrix.placement":"container"},"expect":"perContainer"},
+    {"labels":{"com.docker.compose.project":"demo","org.testcontainers":"true"},"expect":"perContainer"},
+    {"labels":{},"expect":"perContainer"}
+  ],
+  "templateCapture": [
+    {"source":"healthcheckPassed","expect":true},
+    {"source":"authorizedManualMark","authorized":true,"expect":true},
+    {"source":"authorizedManualMark","authorized":false,"expect":false},
+    {"source":"authorizedManualMark","authorized":true,"conditions":["externalTrafficAlreadyAdmitted"],"expect":false},
+    {"source":"authorizedManualMark","authorized":true,"conditions":["containerNotRunning"],"expect":false},
+    {"source":"healthcheckPassed","conditions":["unsafeRetainedState"],"expect":false}
+  ],
+  "templateBaseDigest": "sha256:38b57937f89e20a4e16f3c4a083cb4b1316f77be63cd9f53a26424a774d815f5",
+  "templateBase": {
+    "imageDigest":"sha256:5151515151515151515151515151515151515151515151515151515151515151",
+    "env":{"TZ":"UTC","POSTGRES_DB":"例"},
+    "entrypoint":["docker-entrypoint.sh"],
+    "cmd":["postgres","-c","fsync=on"],
+    "mounts":[{"type":"volume","target":"/var/lib/postgresql/data","mode":"rw"},{"type":"tmpfs","target":"/tmp","mode":"rw"}]
+  },
+  "templates": [
+    {"replace":{},"sameKey":true,"start":"restore"},
+    {"reverseMounts":true,"replace":{"env":{"POSTGRES_DB":"例","TZ":"UTC"}},"sameKey":true,"start":"restore"},
+    {"replace":{"env":{"POSTGRES_DB":"other","TZ":"UTC"}},"sameKey":false,"start":"cold"},
+    {"replace":{"cmd":["-c","postgres","fsync=on"]},"sameKey":false,"start":"cold"},
+    {"replace":{"imageDigest":"sha256:6161616161616161616161616161616161616161616161616161616161616161"},"sameKey":false,"start":"cold"},
+    {"replace":{"mounts":[{"type":"volume","target":"/var/lib/postgresql/data","mode":"ro"},{"type":"tmpfs","target":"/tmp","mode":"rw"}]},"sameKey":false,"start":"cold"},
+    {"replace":{},"conditions":["existingMountData"],"sameKey":true,"start":"cold"},
+    {"replace":{},"conditions":["mutableExternalMount"],"sameKey":true,"start":"cold"},
+    {"replace":{},"conditions":["noCompatibleTemplate"],"sameKey":true,"start":"cold"},
+    {"replace":{},"conditions":["checkpointSensitiveConfigChanged"],"sameKey":true,"start":"cold"}
+  ]
+}

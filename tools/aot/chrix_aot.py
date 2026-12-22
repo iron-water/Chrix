@@ -1691,6 +1691,7 @@ def prelift_function(
     ext_targets: Set[int],
     ro_segs: Optional[List[Tuple[int, bytes]]] = None,
     exec_ranges: Optional[List[Tuple[int, int]]] = None,
+    *, architectural_steps: bool = False,
 ) -> Optional[PreLiftedFunc]:
     p_lo = fn_start & ~4095
     p_hi = (fn_end - 1) & ~4095
@@ -1722,6 +1723,10 @@ def prelift_function(
         ):
             endbr_offs.append(cur)
         ins = decode_one(mem, p_lo, pos, rel_end)
+        if architectural_steps and ins.op in ("REP_MOVS", "REP_STOS"):
+            # Keep the decoded length so the next entry remains correctly aligned.
+            # StringMove commits one step after the last successful iteration.
+            ins = Insn(ins.off, ins.end, "FALLBACK")
         insns[cur] = ins
         order.append(cur)
         cur = ins.end
@@ -4190,6 +4195,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--elf", action="append", default=[], help="Input x86-64 ELF binary (repeatable; optional with --dynjit-only)")
     ap.add_argument("--dynjit-only", action="store_true", help="Build compact pure-DynJIT v3 runtime DLL with zero offline ELF pages")
+    ap.add_argument('--architectural-steps', action='store_true', help='Use the shared REP interpreter for instruction metering')
     ap.add_argument("--hotpages", type=Path, help="Optional hot-page log with SHA-256 hex strings to filter large ELFs")
     ap.add_argument("--max-hot-pages", type=int, default=2500, help="Max hot pages to include from hotpages filter")
     ap.add_argument("--hot-tier-pages", type=int, default=600, help="Top N hottest pages placed in -O2 .text$h hot tier")
@@ -4356,7 +4362,8 @@ def main() -> int:
         is_hot_mod = (elf_path.name in hot_mods) or (hot_set is None)
         is_libc = (elf_path.name == "libc.so.6")
         for f in selected_funcs:
-            lf = prelift_function(fn_counter, mod_id, f.start, f.end, pages, mod_page_to_gidx, ext_targets, ro_segs, exec_ranges)
+            lf = prelift_function(fn_counter, mod_id, f.start, f.end, pages, mod_page_to_gidx, ext_targets, ro_segs, exec_ranges,
+                                  architectural_steps=args.architectural_steps)
             if lf is None:
                 continue
             fn_counter += 1
@@ -4502,9 +4509,10 @@ def main() -> int:
 
     tbl = args.work / "aot_tables.c"
     features = (int(args.incdec_jcc) | (int(args.rule_stats) << 1) |
-                (int(args.alu_jcc) << 2) | (int(args.single_page) << 3))
+                (int(args.alu_jcc) << 2) | (int(args.single_page) << 3) | (int(args.architectural_steps) << 4))
     build_id = build_identity(mod_summaries, args.dynjit_only, proof, features)
     tlines: List[str] = ['#define CHRIX_AOT_DEFINE_RUNTIME',
+                         f'#define CHRIX_ARCHITECTURAL_STEPS {int(args.architectural_steps)}',
                          f'#define CHRIX_INCDEC_JCC {int(args.incdec_jcc)}',
                          f'#define CHRIX_RULE_STATS {int(args.rule_stats)}',
                          f'#define CHRIX_ALU_JCC {int(args.alu_jcc)}',
@@ -4517,6 +4525,8 @@ def main() -> int:
         tlines.append(f'#define CHRIX_RULE_SOLVER {(major << 16) | (minor << 8) | patch}u')
         tlines.append('#define CHRIX_RULE_SHA256 {' + ','.join(map(str, digest)) + '}')
     tlines.extend(['#include "aot_runtime.h"', ''])
+    if args.architectural_steps:
+        tlines.append('__declspec(dllexport) unsigned chrix_aot_architectural_steps_v1(void) { return 1u; }')
     tlines.extend(all_decls)
     tlines.append("")
     tlines.append("const AotEntryDesc g_aot_entries[] = {")
@@ -4583,6 +4593,7 @@ def main() -> int:
         'singlePage': args.single_page,
         'ruleStats': args.rule_stats,
         "mode": "dynjit-only" if args.dynjit_only else "hybrid-aot-dynjit",
+        "architecturalSteps": args.architectural_steps,
         "buildId": build_id,
         "dll": args.out.name,
         "dllSha256": dll_sha,

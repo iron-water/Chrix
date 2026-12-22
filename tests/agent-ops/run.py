@@ -20,6 +20,7 @@ p50/p95 view; ``paired`` is the per-workload statistics of
 warm-up), which emits ratios only for an eligible sample.
 """
 import argparse
+from contextlib import ExitStack, contextmanager
 import hashlib
 import importlib.util
 import json
@@ -212,7 +213,8 @@ def create_scenario_archive(source,target):
     def archive_mode(info):
         # Windows staging loses Unix execute bits on extensionless binaries.
         name=info.name.removeprefix('./')
-        if info.isfile() and name in ('node','npm','node_modules/@typescript/typescript-linux-x64/lib/tsc'):
+        if info.isfile() and name in ('node','npm','node_modules/@typescript/typescript-linux-x64/lib/tsc',
+                                    '.dotnet/dotnet','FumoHost','fui'):
             info.mode=0o755
         return info
     with tarfile.open(target,'w:gz') as tf:tf.add(source,arcname='.',recursive=True,filter=archive_mode)
@@ -492,6 +494,62 @@ def guest_env(base=None,home=None,stats_flag=X64_STATS_FLAG):
     if home is not None:env['CHRIX_HOME']=str(home)
     if stats_flag:env['CHRIX_DEV_CMDLINE']=stats_flag
     return env
+
+
+@contextmanager
+def measurement_daemon(bundle, directory, client_env, record):
+    """Give this exam a dedicated service with the fixed diagnostic flag."""
+    # The on-demand CLI deliberately filters developer flags. Set the single
+    # diagnostic on the private owner, without inheriting the caller's env.
+    sys.path.insert(0, str(ROOT / 'tests/machine-v1'))
+    try:
+        import pipewin
+        import run_real
+    finally:
+        sys.path.pop(0)
+    run_real.assert_isolated_root(directory)
+    token = os.urandom(12).hex()
+    pipe = 'chrix-ops-' + token
+    for part in ('home', 'tmp', 'mnt', 'stage', 'cache'):
+        (directory / part).mkdir()
+    env = run_real.build_daemon_env(directory / 'home', pipe, bundle / 'assets/amd64/manifest.json',
+                                    bundle, directory, directory / 'tmp', directory / 'mnt',
+                                    directory / 'stage', directory / 'cache', token)
+    env['CHRIX_DEV_CMDLINE'] = X64_STATS_FLAG
+    job = run_real.KillOnCloseJob(run_real._load_kernel32())
+    proc = None
+    try:
+        with (directory / 'daemon.log').open('xb') as log:
+            proc = subprocess.Popen([str(bundle / 'chrix.exe'), 'daemon', '--pipe', pipe, '--idle-seconds', '3'],
+                                    env=env, cwd=directory, stdin=subprocess.DEVNULL, stdout=log,
+                                    stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
+        gs.need(job.assign(proc.pid), 'could not isolate measurement daemon')
+        # Hold a connection even while WSL prepares its fixtures. The daemon
+        # should reach its idle timeout only after the final guest stop.
+        hold = pipewin.connect_pipe(pipe, 12)
+        try:
+            record['major'] = run_real.probe_endpoint(pipewin, pipe)['major']
+            client_env['CHRIX_PIPE'] = pipe
+            yield
+            gs.need(proc.poll() is None, 'measurement daemon exited before guest cleanup')
+        finally:
+            hold.close()
+        record['exit'] = proc.wait(timeout=18)
+        gs.need(record['exit'] == 0, 'measurement daemon failed to retire cleanly')
+    finally:
+        job.close()
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=10)
+
+
+def check_measurement_owner(report):
+    if 'privateDaemon' not in report:
+        return
+    owner = report['privateDaemon']
+    if owner.get('major') != 1 or owner.get('exit') != 0 or not report['telemetry'].get('ok'):
+        report.update(passed=False, status='fail', error=report.get('error') or owner.get('error')
+                      or report['telemetry'].get('reason') or 'private daemon or telemetry check failed')
 
 
 def execution_sample(log_text,source='1-start.log'):
@@ -917,8 +975,13 @@ def collect(a):
     gs.need(re.fullmatch(r'/var/tmp/chrix-agent-[A-Za-z0-9]{12}',ref_root),'cannot allocate reference workspace')
     reference_dir=f'{ref_root}/fixture'
     ref_scenario_dir=f'{ref_root}/scenarios'
-    log=(d/'1-start.log').open('xb');proc=None;t0=time.monotonic()
+    log=(d/'1-start.log').open('xb');proc=None
+    services = ExitStack()
     try:
+        if getattr(a, 'private_daemon', False):
+            report['privateDaemon'] = {}
+            services.enter_context(measurement_daemon(bundle, d, env, report['privateDaemon']))
+        t0=time.monotonic()
         cli('create',name,'restricted','--arch','amd64','--offline')
         proc=subprocess.Popen([str(exe),'start',name,'jit'],cwd=d,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,
                               creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
@@ -1037,6 +1100,10 @@ def collect(a):
         finally:
             if proc is not None and proc.poll() is None:proc.terminate();proc.wait(20)
             log.close()
+            try:
+                services.close()
+            except Exception as e:
+                report['privateDaemon']['error'] = f'{type(e).__name__}: {e}'
             raw=(d/'1-start.log').read_bytes() if (d/'1-start.log').is_file() else b''
             report['guest']['logSha256']=sha(raw);report['guest']['workerExit']=None if proc is None else proc.returncode
             report['guest']['unhandledTrap']=b'unhandled trap' in raw
@@ -1050,6 +1117,7 @@ def collect(a):
                                      'samples':[],'reason':f'{type(e).__name__}: {e}'}
             if not report['guest']['unhandledTrap'] and report['guest']['workerExit'] is not None and report['guest']['workerExit']!=0:
                 report.update(passed=False,status='fail',error=report.get('error') or 'guest worker did not exit cleanly')
+            check_measurement_owner(report)
             wsl('--exec','rm','-rf','--',ref_root)
             save(d/'report.json',report)
     print(json.dumps({'status':report.get('status'),'passed':report.get('passed'),'complete':report.get('complete'),
@@ -1074,6 +1142,8 @@ if __name__=='__main__':
                    help='pairing profile: diagnostic (8 pairs), candidate (>=10), release (>=20)')
     p.add_argument('--pairs',type=int,choices=range(1,MAX_PAIRS+1),default=None,
                    help='explicit pairs; defaults by profile: diagnostic 8, candidate 10, release 20')
+    p.add_argument('--private-daemon',action='store_true',
+                   help='start a dedicated Machine API v1 server and require valid x64 execution telemetry')
     p.add_argument('--persistent','--session',dest='persistent',action='store_true',
                    help='also measure the persistent chrix session separately from cold commands')
     p.add_argument('--typescript-root','--typescript',dest='typescript_root',type=Path,default=None,

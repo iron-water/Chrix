@@ -1,4 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType><AssemblyName>chrix</AssemblyName><TargetFramework>net11.0</TargetFramework><PlatformTarget>x64</PlatformTarget><UseAppHost Condition="'$(PublishSingleFile)' != 'true'">false</UseAppHost><CETCompat>true</CETCompat><ApplicationIcon>../tools/chrix-icon.ico</ApplicationIcon><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><AllowUnsafeBlocks>false</AllowUnsafeBlocks><Optimize>true</Optimize></PropertyGroup>
-  <ItemGroup><Compile Include="../native/g3/managed/*.cs" Exclude="../native/g3/managed/Program.cs" Link="Devices/%(Filename)%(Extension)" /></ItemGroup>
+  <ItemGroup><Compile Include="../native/g3/managed/*.cs" Exclude="../native/g3/managed/Program.cs" Link="Devices/%(Filename)%(Extension)" /><ProjectReference Include="../ui/Chrix.Wayland/Protocol/Chrix.Wayland.Protocol.csproj" /><ProjectReference Include="../ui/Chrix.Audio/Chrix.Audio.csproj" /></ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="../api/machine-v1/openrpc.json" LogicalName="Chrix.Machine.OpenRpc" />
+    <InternalsVisibleTo Include="Chrix.Wayland.Tests" />
+    <!-- Keep the deployed CLI and the SDK on the same transport without adding a runtime DLL. -->
+    <Compile Include="../sdk/dotnet/*.cs" Exclude="../sdk/dotnet/MachineTypes.g.cs" Link="Sdk/%(Filename)%(Extension)" />
+  </ItemGroup>
 </Project>

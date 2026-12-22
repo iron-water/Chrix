@@ -12,7 +12,8 @@ internal sealed partial class Engine
     // Emitted IL is itself JIT-compiled by the CLR on first execution. Amortize that
     // cost over more visits before promotion; the first block still probes IL availability.
     const int Width=16;internal int Hot=8192;ulong blockStamp;
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]internal bool Coherent()=>M.WritesToCode==blockStamp;
+    Mmu.CodePage? blockPage;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]internal bool Coherent()=>M.WritesToCode==blockStamp&&M.CodeCurrent(blockPage!);
     internal void FinishSimple(){S.Pc+=4;Left--;Count++;Steps++;}
     internal void Constant(int rd,ulong v){W(rd,v);FinishSimple();}
     internal void AddConstant(int rd,int rn,ulong imm,bool sf){ulong v=R(rn,true)+imm;W(rd,sf?v:(uint)v,true);FinishSimple();}
@@ -38,12 +39,12 @@ internal sealed partial class Engine
             if(!compiled.TryGetValue(key,out b.Code)){
                 // Larger IL costs more CLR first-use time. Give it only to a checked basic block
                 // with a direct back-edge to its own first instruction, not all short-lived code.
-                bool rich=LoopsToStart(ws) && ws.Exists(MayLower);b.Code=Compile(ws,rich);compiled.Add(key,b.Code);if(rich)Specialized++;
+                bool rich=LoopsToStart(ws) && ws.Exists(MayLower);b.Code=Compile(ws,rich,M.Ram.IsSmp);compiled.Add(key,b.Code);if(rich)Specialized++;
             }
             b.Page=page;b.Revision=page.Version;b.Words=ws.ToArray();
         }
         if(Left-pollAt<(uint)b.Words!.Length)return false;
-        ulong before=Steps;blockStamp=M.WritesToCode;try{b.Code(this);}finally{CompiledSteps+=Steps-before;}
+        ulong before=Steps;blockStamp=M.WritesToCode;blockPage=page;try{b.Code(this);}finally{CompiledSteps+=Steps-before;}
         return before!=Steps||Event!=Kind.Budget;
     }
     static bool LoopsToStart(List<uint> words){
@@ -57,12 +58,14 @@ internal sealed partial class Engine
     static bool MayLower(uint w)=>(w&0x3f800000)==0x31000000 ||
         ((w&0x1f200000)==0x0a000000 && (w>>29&3)<3 && (w>>22&3)<2 && (w>>31!=0 || (w&(1<<15))==0)) ||
         ((w&0x7fbf0000)==0x13000000 && (w>>22&1)==w>>31 && (w>>31!=0 || (w&(1<<15))==0));
-    static Action<Engine> Compile(IReadOnlyList<uint> ws,bool rich){
+    static Action<Engine> Compile(IReadOnlyList<uint> ws,bool rich,bool smp){
         var dm=new DynamicMethod("A64_basic_block",typeof(void),[typeof(Engine)],typeof(Engine).Module,false);var il=dm.GetILGenerator();var end=il.DefineLabel();
         void self()=>il.Emit(OpCodes.Ldarg_0);void integer(int x)=>il.Emit(OpCodes.Ldc_I4,x);void wide(ulong v)=>il.Emit(OpCodes.Ldc_I8,(long)v);
         void call(string method)=>il.Emit(OpCodes.Call,typeof(Engine).GetMethod(method,BindingFlags.Instance|BindingFlags.NonPublic)!);
         void reg(int n){self();integer(n);integer(0);call(nameof(R));}
         foreach(uint w in ws){
+            // Another vCPU or DMA may rewrite an instruction after block selection.
+            if(smp){self();call(nameof(Coherent));il.Emit(OpCodes.Brfalse,end);}
             self();if(Wide(w)&&(w>>29&3)!=3){int sh=(int)(w>>21&3)*16;ulong v=(ulong)(w>>5&65535)<<sh;if((w>>29&3)==0)v=~v;
                 integer((int)w&31);wide(w>>31==0?(uint)v:v);call(nameof(Constant));
             }else if(AddI(w)){ulong v=w>>10&4095;if((w&(1<<22))!=0)v<<=12;if((w&(1<<30))!=0)v=0-v;
@@ -84,7 +87,7 @@ internal sealed partial class Engine
             }else if((w&0xfffffc1f) is 0xd61f0000 or 0xd63f0000 or 0xd65f0000){integer((int)(w>>5)&31);integer((w&0xfffffc1f)==0xd63f0000?1:0);call(nameof(RegisterBranch));
             }else {integer((int)w);call(nameof(Step));il.Emit(OpCodes.Brfalse,end);}
             // Only a load/store class or a system instruction can modify executable bytes.
-            if((w&0x0a000000)==0x08000000 || (w&0xffc00000)==0xd5000000){self();call(nameof(Coherent));il.Emit(OpCodes.Brfalse,end);}
+            if(!smp&&((w&0x0a000000)==0x08000000||(w&0xffc00000)==0xd5000000)){self();call(nameof(Coherent));il.Emit(OpCodes.Brfalse,end);}
         }
         il.MarkLabel(end);il.Emit(OpCodes.Ret);return dm.CreateDelegate<Action<Engine>>();
     }

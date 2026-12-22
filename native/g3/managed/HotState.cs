@@ -12,17 +12,47 @@ internal static class LiveWire
     internal const int Block=1<<20,MaxFrame=Block+16,MaxSnapshotBytes=192*1024,KernelBytes=64<<20;
 }
 
+// G2's handoff packet always contains an 800-byte kw_regs bank at offset 120.
+// The live record pairs that packet with either the derived x64 AOT state (the
+// existing format) or the ARM64 register bank itself. The ARM64 VM has no AOT state.
+internal readonly record struct CpuAbi(uint Machine,int StateBytes)
+{
+    internal const uint Amd64=62,Arm64=183,MinRamMiB=48,MaxRamMiB=8192;
+    internal const int Amd64StateBytes=832,RegisterBytes=800,PacketBytes=1624;
+    internal const int Version=1,Pgd=8,Serial=16,Budget=24,Count=32,Features=40,Pending=48,
+        Origin=56,First=64,End=72,Zero=80,Deadline=88,Registers=120;
+    internal bool IsAmd64=>Machine==Amd64;
+    internal static bool TryGet(uint machine,out CpuAbi abi){
+        int bytes=machine switch{Amd64=>Amd64StateBytes,Arm64=>RegisterBytes,_=>0};
+        abi=new(machine,bytes);return bytes!=0;
+    }
+    internal bool MatchesLive(ulong stateBytes,ulong packetBytes)=>stateBytes==(uint)StateBytes&&packetBytes==PacketBytes;
+    // Preserve the reader's older x64 execution packet variants. Hot snapshots
+    // and ARM64 in this worker use only the complete, current packet.
+    internal bool AcceptsPacket(int size)=>size==PacketBytes||IsAmd64&&size is 920 or 1184 or 1336;
+}
+
+internal readonly record struct RamWindow(ulong Origin,ulong First,ulong End)
+{
+    internal const int PageSize=4096;
+    internal bool IsValid=>Origin!=0&&First!=0&&First<End&&End<=((ulong)CpuAbi.MaxRamMiB<<20)&&
+        ((Origin|First|End)&(PageSize-1))==0&&End<=(ulong)long.MaxValue&&Origin<=(ulong)long.MaxValue-End;
+    internal bool Contains(ulong start,ulong length)=>start>=First&&start<=End&&length<=End-start;
+    internal bool HasZeroPage(ulong zero)=>First>=PageSize&&zero<=First-PageSize&&zero%PageSize==0;
+}
+
 internal sealed class HotRamMeta
 {
     internal ulong RamBytes,HeapOrigin,RamFirst,RamEnd,RamZero,LargePageBytes,ReservedSize,DmaEpoch;
-    internal uint LargePagesActive,ReservedRam,PageSize,Machine,Cpus,AotStateBytes,PacketBytes;
+    internal uint LargePagesActive,ReservedRam,PageSize,Machine,Cpus,StateBytes,PacketBytes;
+    internal RamWindow Window=>new(HeapOrigin,RamFirst,RamEnd);
 }
 
 internal sealed class HotVcpuState
 {
     internal const uint FlagParked=1,FlagValid=2;
     internal uint VcpuId,Flags;
-    internal byte[] AotState=[],Packet=[];
+    internal byte[] State=[],Packet=[];
 }
 
 internal sealed class HotRing
@@ -43,29 +73,46 @@ internal sealed class HotDeviceState
 
 internal sealed class HotSnapshotData
 {
-    internal uint Flags,Machine,Cpus,RamMib,AotStateBytes,PacketBytes;
+    internal uint Flags,Machine,Cpus,RamMib,StateBytes,PacketBytes;
     internal ulong ForkTag;
     internal HotRamMeta Ram=new();
     internal readonly List<HotVcpuState> Vcpus=[];
     internal readonly List<HotDeviceState> Devices=[];
 }
 
-// Serializable binary snapshot: AotState + boundary packet per vCPU, RAM section metadata and
-// device state. Guest RAM contents stay in the shared RAM section; this record only describes
-// the section and the machine state captured at an instruction boundary.
+// Serializable binary snapshot: architecture-specific state and common handoff
+// packet per vCPU, RAM metadata, and device state. Restoring execution uses the
+// matching Linux KW_PARK continuation in kernel/RAM, not a saved host stack,
+// JIT pointer, or a replay of these boundary packets.
 internal static class HotSnapshot
 {
     internal const uint FormatVersion=2;
     internal const int HeaderBytes=64,RamMetaBytes=128,VcpuHeaderBytes=16,DeviceHeaderBytes=136,RingBytes=48,TrailerBytes=32;
-    internal const int AotStateBytes=832,PacketBytes=1624,PageSize=4096;
+    internal const int PageSize=RamWindow.PageSize;
     internal const uint FlagBoundary=1,FlagFork=2,FlagRequested=4;
     internal const int MaxCpus=8,MaxDevices=16,MaxRings=8,MaxQueues=8;
     internal static ReadOnlySpan<byte> Magic=>"CHRXHOT\0"u8;
 
-    static void CheckRam(HotRamMeta r,uint machine,uint cpus,uint ramMib,uint aotBytes,uint pktBytes){
-        if(r.PageSize!=PageSize||r.Machine!=machine||r.Cpus!=cpus||r.AotStateBytes!=aotBytes||r.PacketBytes!=pktBytes)throw new InvalidDataException("hot ram shape");
-        if(r.RamEnd!=(ulong)ramMib<<20||r.RamFirst%PageSize!=0||r.RamEnd%PageSize!=0||r.RamFirst>=r.RamEnd||r.RamBytes!=r.RamEnd-r.RamFirst||r.RamBytes==0)throw new InvalidDataException("hot ram range");
-        if(r.RamZero%PageSize!=0||r.RamFirst<PageSize||r.RamZero>r.RamFirst-PageSize)throw new InvalidDataException("hot ram zero");
+    static string? RamError(HotSnapshotData d){
+        var r=d.Ram;
+        if(r.PageSize!=PageSize||r.Machine!=d.Machine||r.Cpus!=d.Cpus||r.StateBytes!=d.StateBytes||r.PacketBytes!=d.PacketBytes)return "shape";
+        if(r.RamEnd!=((ulong)d.RamMib<<20)||!r.Window.IsValid||r.RamBytes!=r.RamEnd-r.RamFirst)return "range";
+        if(!r.Window.HasZeroPage(r.RamZero))return "zero";
+        return null;
+    }
+    static bool ValidVcpuPayload(CpuAbi abi,HotRamMeta ram,HotVcpuState v){
+        if(abi.IsAmd64)return true; // AMD64 v2 payloads remain opaque to the codec.
+        var packet=v.Packet.AsSpan();
+        if(v.Flags!=(HotVcpuState.FlagParked|HotVcpuState.FlagValid)||
+           BinaryPrimitives.ReadUInt32LittleEndian(packet)!=CpuAbi.Version||
+           BinaryPrimitives.ReadUInt32LittleEndian(packet[4..])!=CpuAbi.PacketBytes)return false;
+        ulong pgd=BinaryPrimitives.ReadUInt64LittleEndian(packet[CpuAbi.Pgd..]);
+        return (pgd==0||(pgd%PageSize==0&&ram.Window.Contains(pgd,PageSize)))&&
+            BinaryPrimitives.ReadUInt64LittleEndian(packet[CpuAbi.Origin..])==ram.HeapOrigin&&
+            BinaryPrimitives.ReadUInt64LittleEndian(packet[CpuAbi.First..])==ram.RamFirst&&
+            BinaryPrimitives.ReadUInt64LittleEndian(packet[CpuAbi.End..])==ram.RamEnd&&
+            BinaryPrimitives.ReadUInt64LittleEndian(packet[CpuAbi.Zero..])==ram.RamZero&&
+            packet.Slice(CpuAbi.Registers,CpuAbi.RegisterBytes).SequenceEqual(v.State);
     }
     static bool KnownDevice(uint id)=>id is 1u or 2u or 3u or 9u or 19u;
     static void CheckRing(HotRing ring,ref uint readyMask){
@@ -77,14 +124,18 @@ internal static class HotSnapshot
     }
 
     internal static byte[] Serialize(HotSnapshotData d){
-        if(d.Cpus is <1 or >MaxCpus||d.Vcpus.Count!=(int)d.Cpus||d.Devices.Count>MaxDevices||d.AotStateBytes!=AotStateBytes||d.PacketBytes!=PacketBytes||d.Machine is not (62u or 183u)||d.RamMib is <48 or >8192||(d.Flags&~(FlagBoundary|FlagFork|FlagRequested))!=0)
+        if(!CpuAbi.TryGet(d.Machine,out var abi)||!abi.MatchesLive(d.StateBytes,d.PacketBytes)||
+           d.Cpus is <1 or >MaxCpus||d.Vcpus.Count!=(int)d.Cpus||d.Devices.Count>MaxDevices||
+           d.RamMib is <CpuAbi.MinRamMiB or >CpuAbi.MaxRamMiB||
+           (d.Flags&~(FlagBoundary|FlagFork|FlagRequested))!=0||(!abi.IsAmd64&&(d.Flags&FlagBoundary)==0))
             throw new InvalidDataException("hot snapshot shape");
-        CheckRam(d.Ram,d.Machine,d.Cpus,d.RamMib,d.AotStateBytes,d.PacketBytes);
+        if(RamError(d) is {} ramError)throw new InvalidDataException("hot ram "+ramError);
         uint cpuMask=0;
         foreach(var v in d.Vcpus){
             if(v.VcpuId>=d.Cpus||(cpuMask>>(int)v.VcpuId&1)!=0||(v.Flags&~(HotVcpuState.FlagParked|HotVcpuState.FlagValid))!=0)throw new InvalidDataException("hot vcpu shape");
             cpuMask|=1u<<(int)v.VcpuId;
-            if(v.AotState.Length!=AotStateBytes||v.Packet.Length!=PacketBytes)throw new InvalidDataException("hot vcpu shape");
+            if(!abi.MatchesLive((uint)v.State.Length,(uint)v.Packet.Length))throw new InvalidDataException("hot vcpu shape");
+            if(!ValidVcpuPayload(abi,d.Ram,v))throw new InvalidDataException("hot vcpu abi");
         }
         if(cpuMask!=((1u<<(int)d.Cpus)-1u))throw new InvalidDataException("hot vcpu set");
         uint slots=0;
@@ -96,7 +147,7 @@ internal static class HotSnapshot
             uint readyMask=0;foreach(var ring in dev.Rings)CheckRing(ring,ref readyMask);
         }
         long size=HeaderBytes+RamMetaBytes+4L;
-        foreach(var v in d.Vcpus)size+=VcpuHeaderBytes+v.AotState.Length+v.Packet.Length;
+        foreach(var v in d.Vcpus)size+=VcpuHeaderBytes+v.State.Length+v.Packet.Length;
         foreach(var dev in d.Devices)size+=DeviceHeaderBytes+dev.Rings.Count*RingBytes;
         size+=TrailerBytes;
         if(size>LiveWire.MaxSnapshotBytes)throw new InvalidDataException("hot snapshot too large");
@@ -109,7 +160,7 @@ internal static class HotSnapshot
         BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(pos),d.Machine);pos+=4;
         BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(pos),d.Cpus);pos+=4;
         BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(pos),d.RamMib);pos+=4;
-        BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(pos),d.AotStateBytes);pos+=4;
+        BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(pos),d.StateBytes);pos+=4;
         BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(pos),d.PacketBytes);pos+=4;
         BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(pos),(uint)d.Devices.Count);pos+=4;
         BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(pos),d.ForkTag);pos+=8;
@@ -128,16 +179,16 @@ internal static class HotSnapshot
         BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(pos),r.PageSize);pos+=4;
         BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(pos),r.Machine);pos+=4;
         BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(pos),r.Cpus);pos+=4;
-        BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(pos),r.AotStateBytes);pos+=4;
+        BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(pos),r.StateBytes);pos+=4;
         BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(pos),r.PacketBytes);pos+=4;
         BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(pos),0u);pos+=4;
         pos+=32; // four reserved u64 words keep the section length fixed at 128 bytes
         foreach(var v in d.Vcpus){
             BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(pos),v.VcpuId);pos+=4;
             BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(pos),v.Flags);pos+=4;
-            BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(pos),(uint)v.AotState.Length);pos+=4;
+            BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(pos),(uint)v.State.Length);pos+=4;
             BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(pos),(uint)v.Packet.Length);pos+=4;
-            v.AotState.CopyTo(b,pos);pos+=v.AotState.Length;
+            v.State.CopyTo(b,pos);pos+=v.State.Length;
             v.Packet.CopyTo(b,pos);pos+=v.Packet.Length;
         }
         BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(pos),(uint)d.Devices.Count);pos+=4;
@@ -191,17 +242,18 @@ internal static class HotSnapshot
         uint machine=BinaryPrimitives.ReadUInt32LittleEndian(b[24..]);
         uint cpus=BinaryPrimitives.ReadUInt32LittleEndian(b[28..]);
         uint ramMib=BinaryPrimitives.ReadUInt32LittleEndian(b[32..]);
-        uint aotBytes=BinaryPrimitives.ReadUInt32LittleEndian(b[36..]);
+        uint stateBytes=BinaryPrimitives.ReadUInt32LittleEndian(b[36..]);
         uint pktBytes=BinaryPrimitives.ReadUInt32LittleEndian(b[40..]);
         uint devCount=BinaryPrimitives.ReadUInt32LittleEndian(b[44..]);
-        if(machine is not (62 or 183)){error="machine";return false;}
+        if(!CpuAbi.TryGet(machine,out var abi)){error="machine";return false;}
         if(cpus is <1 or >MaxCpus){error="cpus";return false;}
-        if(ramMib is <48 or >8192){error="ram";return false;}
-        if(aotBytes!=AotStateBytes||pktBytes!=PacketBytes){error="abi";return false;}
+        if(ramMib is <CpuAbi.MinRamMiB or >CpuAbi.MaxRamMiB){error="ram";return false;}
+        if(!abi.MatchesLive(stateBytes,pktBytes)){error="abi";return false;}
+        if(!abi.IsAmd64&&(flags&FlagBoundary)==0){error="flags";return false;}
         if(devCount>MaxDevices){error="devices";return false;}
         if(BinaryPrimitives.ReadUInt64LittleEndian(b[56..])!=0){error="reserved";return false;}
         if(!SHA256.HashData(b[..^TrailerBytes]).AsSpan().SequenceEqual(b[^TrailerBytes..])){error="checksum";return false;}
-        data.Flags=flags;data.Machine=machine;data.Cpus=cpus;data.RamMib=ramMib;data.AotStateBytes=aotBytes;data.PacketBytes=pktBytes;
+        data.Flags=flags;data.Machine=machine;data.Cpus=cpus;data.RamMib=ramMib;data.StateBytes=stateBytes;data.PacketBytes=pktBytes;
         data.ForkTag=BinaryPrimitives.ReadUInt64LittleEndian(b[48..]);
         int pos=HeaderBytes;
         var r=data.Ram;
@@ -218,28 +270,26 @@ internal static class HotSnapshot
         r.PageSize=BinaryPrimitives.ReadUInt32LittleEndian(b[pos..]);pos+=4;
         r.Machine=BinaryPrimitives.ReadUInt32LittleEndian(b[pos..]);pos+=4;
         r.Cpus=BinaryPrimitives.ReadUInt32LittleEndian(b[pos..]);pos+=4;
-        r.AotStateBytes=BinaryPrimitives.ReadUInt32LittleEndian(b[pos..]);pos+=4;
+        r.StateBytes=BinaryPrimitives.ReadUInt32LittleEndian(b[pos..]);pos+=4;
         r.PacketBytes=BinaryPrimitives.ReadUInt32LittleEndian(b[pos..]);pos+=4;
         if(BinaryPrimitives.ReadUInt32LittleEndian(b[pos..])!=0){error="ram-reserved";return false;}pos+=4;
         for(int i=0;i<4;i++){if(BinaryPrimitives.ReadUInt64LittleEndian(b[pos..])!=0){error="ram-reserved";return false;}pos+=8;}
-        if(r.PageSize!=PageSize||r.Machine!=machine||r.Cpus!=cpus||r.AotStateBytes!=aotBytes||r.PacketBytes!=pktBytes){error="ram-shape";return false;}
-        if(r.RamEnd!=(ulong)ramMib<<20||r.RamFirst%PageSize!=0||r.RamEnd%PageSize!=0||r.RamFirst>=r.RamEnd||r.RamBytes!=r.RamEnd-r.RamFirst||r.RamBytes==0){error="ram-range";return false;}
-        if(r.RamZero%PageSize!=0||r.RamFirst<PageSize||r.RamZero>r.RamFirst-PageSize){error="ram-zero";return false;}
+        if(RamError(data) is {} ramError){error="ram-"+ramError;return false;}
         uint cpuMask=0;
         for(uint i=0;i<cpus;i++){
             if(pos+VcpuHeaderBytes>b.Length-TrailerBytes){error="vcpu-truncated";return false;}
             var v=new HotVcpuState{
                 VcpuId=BinaryPrimitives.ReadUInt32LittleEndian(b[pos..]),
-                Flags=BinaryPrimitives.ReadUInt32LittleEndian(b[(pos+4)..]),
-                AotState=null!,Packet=null!};
-            uint ab=BinaryPrimitives.ReadUInt32LittleEndian(b[(pos+8)..]);
+                Flags=BinaryPrimitives.ReadUInt32LittleEndian(b[(pos+4)..])};
+            uint sb=BinaryPrimitives.ReadUInt32LittleEndian(b[(pos+8)..]);
             uint pb=BinaryPrimitives.ReadUInt32LittleEndian(b[(pos+12)..]);
             pos+=VcpuHeaderBytes;
-            if(v.VcpuId>=cpus||(cpuMask>>(int)v.VcpuId&1)!=0||ab!=AotStateBytes||pb!=PacketBytes||(v.Flags&~(HotVcpuState.FlagParked|HotVcpuState.FlagValid))!=0){error="vcpu-shape";return false;}
+            if(v.VcpuId>=cpus||(cpuMask>>(int)v.VcpuId&1)!=0||!abi.MatchesLive(sb,pb)||(v.Flags&~(HotVcpuState.FlagParked|HotVcpuState.FlagValid))!=0){error="vcpu-shape";return false;}
             cpuMask|=1u<<(int)v.VcpuId;
-            if(pos+(int)ab+(int)pb>b.Length-TrailerBytes){error="vcpu-truncated";return false;}
-            v.AotState=b.Slice(pos,(int)ab).ToArray();pos+=(int)ab;
+            if(pos+(int)sb+(int)pb>b.Length-TrailerBytes){error="vcpu-truncated";return false;}
+            v.State=b.Slice(pos,(int)sb).ToArray();pos+=(int)sb;
             v.Packet=b.Slice(pos,(int)pb).ToArray();pos+=(int)pb;
+            if(!ValidVcpuPayload(abi,r,v)){error="vcpu-abi";return false;}
             data.Vcpus.Add(v);
         }
         if(cpuMask!=((1u<<(int)cpus)-1u)){error="vcpu-missing";return false;}

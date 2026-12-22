@@ -1,0 +1,51 @@
+{
+  "virglrenderer": {
+    "file": "virglrenderer-1.3.0.tar.bz2",
+    "url": "https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/1.3.0/virglrenderer-1.3.0.tar.bz2",
+    "sha256": "088040d130eaa0458a978fe7867fbfb1fcf1fdff52bf3b27a00658828bc4189f",
+    "maxBytes": 10000000,
+    "verification": "The SHA-256 matches the MSYS2 mingw-w64-virglrenderer 1.3.0-1 PKGBUILD and the unmodified tarball inside its source package."
+  },
+  "libepoxy": {
+    "file": "libepoxy-1.5.10.tar.gz",
+    "url": "https://codeload.github.com/anholt/libepoxy/tar.gz/refs/tags/1.5.10",
+    "sha256": "a7ced37f4102b745ac86d6a70a9da399cc139ff168ba6b8002b4d8d43c900c15",
+    "maxBytes": 10000000,
+    "verification": "Pinned byte digest of the upstream GitHub tag archive."
+  },
+  "llvm-mingw": {
+    "file": "llvm-mingw-20260616-ucrt-x86_64.zip",
+    "url": "https://github.com/mstorsjo/llvm-mingw/releases/download/20260616/llvm-mingw-20260616-ucrt-x86_64.zip",
+    "sha256": "b9b68a4d276e16fa25802aaba458e4638f64b3884c290aaccdc2d87083b6ca35",
+    "maxBytes": 230000000,
+    "verification": "Digest published alongside the x64 UCRT asset in the maintainer's 20260616 release."
+  },
+  "meson": {
+    "file": "meson-1.11.1-py3-none-any.whl",
+    "url": "https://files.pythonhosted.org/packages/5e/cd/f3a881ff5e601d6bbeff63b38ee2362e1167c47d9cde03eddf8d71a4ffb0/meson-1.11.1-py3-none-any.whl",
+    "sha256": "9b3a023657e393dbc5335b95c561337d49b7a458f5541e47ec44f2cc566e0d80",
+    "maxBytes": 5000000,
+    "verification": "Meson 1.11.1 publisher's PyPI artifact digest."
+  },
+  "pyyaml": {
+    "file": "pyyaml-6.0.3.tar.gz",
+    "url": "https://files.pythonhosted.org/packages/05/8e/961c0007c59b8dd7729d542c61a4d537767a59645b82a0b521206e1e25c2/pyyaml-6.0.3.tar.gz",
+    "sha256": "d76623373421df22fb4cf8817020cbb7ef15c725b9d5e45f17e189bfc384190f",
+    "maxBytes": 5000000,
+    "verification": "PyYAML 6.0.3 publisher's PyPI source artifact digest."
+  },
+  "msys2-reference": {
+    "file": "mingw-w64-virglrenderer-1.3.0-1.src.tar.zst",
+    "url": "https://mirror.msys2.org/mingw/sources/mingw-w64-virglrenderer-1.3.0-1.src.tar.zst",
+    "sha256": "62441bf5542431c93579beccf0e19012b4d9f244244b562911b06190bdc18e0a",
+    "maxBytes": 12000000,
+    "verification": "Official MSYS2 reference recipe, upstream tarball, and two Windows compatibility changes. The build downloads the identical upstream tarball independently."
+  },
+  "mesa-reference": {
+    "file": "mesa-26.0.8.tar.xz",
+    "url": "https://archive.mesa3d.org/mesa-26.0.8.tar.xz",
+    "sha256": "caf1c0061a68e88dfa74967a7e780c0e85d65b6c4e334cd69095a5dc54ad78bc",
+    "maxBytes": 55000000,
+    "verification": "Mesa 26.0.8 upstream release-note digest. Evaluated as source only and not required to build the WGL renderer."
+  }
+}

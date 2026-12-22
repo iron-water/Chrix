@@ -226,6 +226,13 @@ def assemble(args):
         for key, name in ASSETS.items():
             with (stage / 'assets' / name).open('rb') as f:
                 assets[key + 'Sha'] = hashlib.file_digest(f, 'sha256').hexdigest()
+        arm_manifest = inputs / 'assets/manifest.json'
+        if arm_manifest.is_file():
+            arm_assets = json.loads(arm_manifest.read_bytes())
+            if (arm_assets.get('WaylandRelay') is True and arm_assets.get('Architecture') == 'arm64'
+                    and arm_assets.get('Initrd') == ASSETS['Initrd']
+                    and arm_assets.get('InitrdSha') == assets['InitrdSha']):
+                assets['WaylandRelay'] = True
         save(stage / 'assets/manifest.json', assets)
         save(stage / 'inventory.json', inventory(stage))
         inv_sha = hashlib.sha256((stage / 'inventory.json').read_bytes()).hexdigest()

@@ -525,6 +525,17 @@ def wsl_sample(spec: dict, artifacts: dict, distro: str, share_dir: Path, use_dr
             "unit": parsed["unit"], "digest": parsed["digest"], "wallMs": wall_ms, "extra": extra}
 
 
+def wait_private_daemon(directory: Path):
+    # Detached CLI listeners hold a delete-on-close lease. Keep this outside
+    # timing intervals and never remove a lease from an active daemon.
+    lease = directory / 'home' / '.chrixd.lock'
+    deadline = time.monotonic() + 12
+    while lease.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f'private matrix daemon did not release {lease}')
+        time.sleep(0.1)
+
+
 def run_chrix_single_boot(
     cli: Path,
     rt_worker: Path,
@@ -548,6 +559,8 @@ def run_chrix_single_boot(
         shutil.copyfile(overlay_src, rw_disk)
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("CHRIX_", "KW_", "UNKERNEL_", "DOTNET_"))}
         env["CHRIX_HOME"] = str(td / "home")
+        env["CHRIX_PIPE"] = 'chrix-pm-' + os.urandom(12).hex()
+        env["CHRIX_DAEMON_IDLE_SECONDS"] = '1'
         env["CHRIX_RUNTIME"] = str(rt_worker)
         if jitcache_mode == "cold":
             env["CHRIX_NO_JITCACHE"] = "1"
@@ -591,6 +604,8 @@ def run_chrix_single_boot(
                 "wallMs": round((time.perf_counter() - t0) * 1000.0, 1),
                 "stdout": captured_text(exc.stdout), "stderr": captured_text(exc.stderr),
             }
+        finally:
+            wait_private_daemon(td)
 
         combined = p.stdout + "\n" + p.stderr
         parsed = parse_pm_result(combined, spec["bench"])
@@ -736,6 +751,9 @@ class WslLiveSession:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding='utf-8', errors='replace',
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        # wsl.exe forwards stdin verbatim. Windows text-mode CRLF changes the last
+        # argument and even the numeric exit status seen by the persistent bash.
+        self.proc.stdin.reconfigure(newline='\n')
         ready = self._run('printf __PM_WSL_READY__')
         if not ready['ok'] or '__PM_WSL_READY__' not in ready.get('output', ''):
             raise RuntimeError('WSL2 persistent shell did not become ready: ' + ready.get('output', '')[-200:])
@@ -848,6 +866,8 @@ class ChrixLiveSession:
         env = {k: v for k, v in os.environ.items()
                if not k.upper().startswith(('CHRIX_', 'KW_', 'UNKERNEL_', 'DOTNET_'))}
         env['CHRIX_HOME'] = str(home)
+        env['CHRIX_PIPE'] = 'chrix-pm-' + os.urandom(12).hex()
+        env['CHRIX_DAEMON_IDLE_SECONDS'] = '1'
         env['CHRIX_RUNTIME'] = str(self.args.runtime / 'worker')
         env['CHRIX_ASSETS'] = str(live_manifest)
         self.env = env
@@ -977,6 +997,8 @@ class ChrixLiveSession:
                     except OSError:
                         pass
                     self._log = None
+                if self.dir is not None:
+                    wait_private_daemon(self.dir)
 
 
 def live_probe(session, command, spec, expected_digest, state_name):

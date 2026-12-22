@@ -22,6 +22,8 @@ type egressFilterConn struct {
 	proxyPort       uint16
 	forwardTcpPorts map[uint16]bool
 	forwardUdpPorts map[uint16]bool
+	dynamicMu       sync.RWMutex
+	dynamicPorts    map[portReplyKey]int
 
 	writeMu  sync.Mutex
 	writeAcc []byte
@@ -54,6 +56,44 @@ func newEgressFilterConn(inner net.Conn, proxyPort uint16, forwards map[string]s
 		forwardTcpPorts: tcpPorts,
 		forwardUdpPorts: udpPorts,
 	}
+}
+
+type portReplyKey struct {
+	protocol            byte
+	guestPort, peerPort uint16
+}
+
+// Dynamic publications are not direct egress grants. Admit replies only to an
+// actual guest-facing endpoint allocated by an accepted proxy connection.
+func (c *egressFilterConn) allowPortReply(protocol byte, guestPort, peerPort uint16) func() {
+	key := portReplyKey{protocol, guestPort, peerPort}
+	c.dynamicMu.Lock()
+	if c.dynamicPorts == nil {
+		c.dynamicPorts = make(map[portReplyKey]int)
+	}
+	c.dynamicPorts[key]++
+	c.dynamicMu.Unlock()
+	return func() {
+		c.dynamicMu.Lock()
+		defer c.dynamicMu.Unlock()
+		if c.dynamicPorts[key] <= 1 {
+			delete(c.dynamicPorts, key)
+		} else {
+			c.dynamicPorts[key]--
+		}
+	}
+}
+
+func (c *egressFilterConn) forwardReply(proto byte, src, dst uint16, part []byte) bool {
+	if (proto == 6 && c.forwardTcpPorts[src]) || (proto == 17 && c.forwardUdpPorts[src]) {
+		return true // existing unmanaged forward policy is unchanged
+	}
+	if proto == 6 && (len(part) < 20 || (part[13]&0x12) == 0x02) {
+		return false // an outgoing bare SYN is not a forward reply
+	}
+	c.dynamicMu.RLock()
+	defer c.dynamicMu.RUnlock()
+	return c.dynamicPorts[portReplyKey{proto, src, dst}] != 0
 }
 
 func (c *egressFilterConn) allowFrame(frame []byte) bool {
@@ -91,12 +131,7 @@ func (c *egressFilterConn) allowFrame(frame []byte) bool {
 			if dstPort == 53 {
 				return true
 			}
-			if proto == 6 && c.forwardTcpPorts[srcPort] {
-				return true
-			}
-			if proto == 17 && c.forwardUdpPorts[srcPort] {
-				return true
-			}
+			return c.forwardReply(proto, srcPort, dstPort, frame[14+ihl:])
 		}
 		return false
 	}

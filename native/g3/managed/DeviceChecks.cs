@@ -39,6 +39,7 @@ internal static class DeviceChecks
             BinaryPrimitives.WriteUInt64LittleEndian(zmem.AsSpan(8192+128),4096);BinaryPrimitives.WriteUInt32LittleEndian(zmem.AsSpan(8192+136),4096);BinaryPrimitives.WriteUInt16LittleEndian(zmem.AsSpan(8192+140),2);BinaryPrimitives.WriteUInt16LittleEndian(zmem.AsSpan(8192+258),2);
             ZW(80,0);if(zs.Rejects!=1||(zs.Status&64)==0)throw new Exception("zero-page writable DMA not rejected");
         }
+        CheckMeteredDevices();
         // Multi-device quiesce fence (Block + 9P + Ethernet + Vsock) and post-halt quiesce barrier.
         {
             byte[] qmem=new byte[32768];var qdma=new Dma(qmem);
@@ -84,5 +85,57 @@ internal static class DeviceChecks
             if(postVal!=0||postIrq!=0||qbus.Accesses!=accBefore)throw new Exception("access allowed after quiesce");
         }
         Console.WriteLine($"PASS transport: negotiated modern MMIO, TX used=1, nine negative chains/registers={rejects}, no partial completion, reset/retry, feature refusal, resize/IRQ, zero-page RO DMA + RW denial; multi-device quiesce fence & post-halt barrier");return 0;}
-    sealed class TestBlock:IBlock {internal bool Fail;internal int Flushed;public long Length=>1L<<26;public bool ReadOnly=>false;public void Read(long at,Span<byte> b)=>throw new NotSupportedException();public void Write(long at,ReadOnlySpan<byte> b)=>throw new NotSupportedException();public void Flush(){if(Fail)throw new IOException("test writeback");Flushed++;}public void Dispose(){}}
+    static void CheckMeteredDevices()
+    {
+        using var store=new TestBlock();
+        var block=new BlockDevice(store);
+        var frames=new Queue<byte[]>();
+        int admitted=0;
+        var net=new EthernetDevice(_=>[],()=>frames.TryDequeue(out var f)?f:[],
+            submitBatch:batch=>{admitted++;return [1,0];});
+        var counters=new EventCounters();
+        if(counters.Sample().Any(x=>x.HasValue))throw new Exception("invented counters for missing devices");
+        if(counters.Attach([block,net])!=(EventBudgets.Disk|EventBudgets.Rx|EventBudgets.Tx))
+            throw new Exception("wrong device counter capabilities");
+        byte[] mem=new byte[16384];var dma=new Dma(mem);
+        var bus=new DeviceBus([block,net]);
+        void Setup(uint slot,int first,int queues)
+        {
+            void Reg(uint off,uint v)=>bus.Access(dma,slot,off,4,true,v);
+            Reg(112,1);Reg(112,3);Reg(36,1);Reg(32,1);Reg(112,11);
+            for(int i=0;i<queues;i++){
+                uint ring=(uint)(first+i*1024);
+                Reg(48,(uint)i);Reg(56,4);Reg(128,ring);Reg(144,ring+128);Reg(160,ring+256);Reg(68,1);
+            }
+            Reg(112,15);
+        }
+        void Desc(int ring,int i,int offset,int length,ushort flags=0,ushort next=0)
+        {
+            var d=mem.AsSpan(ring+16*i,16);
+            BinaryPrimitives.WriteUInt64LittleEndian(d,(ulong)offset);
+            BinaryPrimitives.WriteUInt32LittleEndian(d[8..],(uint)length);
+            BinaryPrimitives.WriteUInt16LittleEndian(d[12..],flags);
+            BinaryPrimitives.WriteUInt16LittleEndian(d[14..],next);
+        }
+        const int blk=1024,rx=2048,tx=3072;
+        Setup(0,blk,1);Setup(1,rx,2);
+        Desc(blk,0,4096,16+512,1,1);Desc(blk,1,5000,1,2);mem[4096]=1;
+        dma.W16(blk+130,1);bus.Access(dma,0,80,4,true,0);
+        if(mem[5000]!=0||counters.Sample()[3]!=512)throw new Exception("write header or status counted");
+        store.Fail=true;dma.W16(blk+130,2);bus.Access(dma,0,80,4,true,0);
+        if(mem[5000]!=1||counters.Sample()[3]!=512)throw new Exception("failed block write counted");
+        for(int i=0;i<2;i++){
+            int at=6144+i*256;
+            Desc(tx,i,at,12+60+i*4);mem[at+18]=2;mem[at+22]=3;mem[at+23]=1;
+        }
+        dma.W16(tx+134,1);dma.W16(tx+130,2);bus.Access(dma,1,80,4,true,1);
+        if(admitted!=1||counters.Sample()[5]!=60)throw new Exception("TX unaccepted tail included");
+        Thread.Sleep(2);bus.Access(dma,1,80,4,true,1);
+        if(admitted!=2||counters.Sample()[5]!=124)throw new Exception("TX retry double charged");
+        Desc(rx,0,7168,1600,2);frames.Enqueue(new byte[74]);dma.W16(rx+130,1);
+        bus.Access(dma,1,80,4,true,0);
+        if(counters.Sample()[4]!=74)throw new Exception("RX frame charge includes transport bytes");
+        Console.WriteLine("PASS device counters, completed and failed writes, accepted TX prefix and retry, RX payload");
+    }
+    sealed class TestBlock:IBlock {internal bool Fail;internal int Flushed;public long Length=>1L<<26;public bool ReadOnly=>false;public void Read(long at,Span<byte> b)=>throw new NotSupportedException();public void Write(long at,ReadOnlySpan<byte> b){if(Fail)throw new IOException("test failure");}public void Flush(){if(Fail)throw new IOException("test writeback");Flushed++;}public void Dispose(){}}
 }

@@ -47,6 +47,7 @@ internal static class Branching
     static BranchRecord ReadBranchRecord(string branchName)
     {
         string dir = Workspace.ExistingDir(branchName);
+        if (Workspace.PendingLive(dir) != null) throw new FileNotFoundException("branch is not published");
         string f = BranchFile(dir);
         if (!File.Exists(f))
             throw new InvalidOperationException($"'{branchName}' is not a trial branch (missing branch.json); refusing to modify/delete non-branch environment");
@@ -68,6 +69,7 @@ internal static class Branching
         try
         {
             RejectLink(f);
+            if (Workspace.PendingLive(envDir) != null) return null;
             var rec = Workspace.Read<BranchRecord>(f);
             if (rec.Version != RecordVersion || rec.Name != expectedName) return null;
             return rec;
@@ -562,7 +564,7 @@ internal static class Branching
             ? Workspace.AcquireLease(Workspace.Name(source))
             : null;
         var spec = ResolveSource(source, fromSnapshot, fromTemplate, verifyHash, expectedParentId);
-        // RAM ceiling follows the resolved source architecture: amd64 up to 8 GiB, arm64 stays at 1536 MiB.
+        // RAM ceiling follows the resolved source architecture.
         int maxRamMiB = Admission.MaxGuestRamMiBFor(spec.Architecture);
         if (ram != 0 && (ram < Admission.MinGuestRamMiB || ram > maxRamMiB))
             throw new ArgumentException($"RAM must be {Admission.MinGuestRamMiB}..{maxRamMiB} MiB");
@@ -874,6 +876,7 @@ internal static class Branching
         long t0 = Stopwatch.GetTimestamp();
         branchName = Workspace.Name(branchName);
         string dir = Workspace.ExistingDir(branchName);
+        var bound = Workspace.Get(branchName);
         var rec = ReadBranchRecord(branchName);
         if (expectedParent != null && !rec.Parent.Equals(Workspace.Name(expectedParent), StringComparison.OrdinalIgnoreCase))
             throw new UnauthorizedAccessException($"branch '{branchName}' does not belong to parent '{expectedParent}'");
@@ -882,7 +885,7 @@ internal static class Branching
 
         if (forceStop && !Workspace.IsIdle(branchName))
         {
-            int stopRc = Workspace.Stop(branchName);
+            int stopRc = Workspace.Stop(branchName,bound.Id);
             if (stopRc != 0)
                 throw new IOException($"failed to stop branch '{branchName}' cleanly (exit {stopRc})");
         }
@@ -895,14 +898,15 @@ internal static class Branching
         {
             // Re-validate under exclusive lease, then tombstone environment.json so no new start/get can race in
             // after we close the lease handle (required on Windows before moving/deleting the directory).
-            _ = ReadBranchRecord(branchName);
-            _ = Workspace.Get(branchName);
+            if (ReadBranchRecord(branchName)!=rec) throw new UnauthorizedAccessException("branch binding changed");
+            _ = Workspace.Get(branchName,bound.Id);
             RejectLink(envMeta);
             File.Move(envMeta, tombMeta, false);
         }
 
         string trashDir = Path.Combine(Workspace.Home, $".deleting-{token}");
         Directory.Move(dir, trashDir);
+        if (rec.BaseKind=="live") LiveGrants.Forget(bound);
         SafeDeleteTree(trashDir);
 
         return new
@@ -1073,53 +1077,112 @@ internal static class Branching
         if(Directory.Exists(Workspace.Dir(branchName)))throw new IOException("branch already exists");
         long start=Stopwatch.GetTimestamp();
         bool ephemeral=label==null;
-        label??="fork-"+Guid.NewGuid().ToString("N");
-        _=HotCheckpoint(source,label,parent.Id);
-        try{return RestoreLive(parent,label,branchName,start);}
-        finally{
-            // The child keeps private section views. An unnamed fork does not
-            // leave a full persistent image for every task in the parent.
-            if(ephemeral&&Workspace.Get(source,parent.Id).Id==parent.Id){
-                try{HotMachineStore.RemoveOwned(HotMachineStore.PathFor(Workspace.ExistingDir(source),label));}
-                catch(IOException e){Console.Error.WriteLine("[live] retained fork image: "+e.Message);}
+        label=Workspace.Name(label??"fork-"+Guid.NewGuid().ToString("N"));
+        string env=Workspace.ExistingDir(parent.Name),hot=HotMachineStore.Dir(env);
+        string? marker=null;
+        if(ephemeral){
+            Directory.CreateDirectory(hot);HotMachineStore.RejectLink(hot);
+            marker=HotMachineStore.PrivateMarker(env,label);
+            using var reservation=new FileStream(marker,FileMode.CreateNew,FileAccess.Write,FileShare.None);
+        }
+        bool captured=false;
+        try{
+            _=HotCheckpoint(source,label,parent.Id);captured=true;
+            return RestoreLive(parent,label,branchName,start,fork:true,allocateOnConflict:false,cancellation:default);
+        }finally{
+            // A mapped bank may outlive the directory entry; never expose this backing tag.
+            if(marker!=null){
+                try{
+                    _=Workspace.Get(source,parent.Id);
+                    if(captured)HotMachineStore.RemoveOwned(HotMachineStore.PathFor(env,label));
+                    if(!Directory.Exists(HotMachineStore.PathFor(env,label)))File.Delete(marker);
+                }catch(Exception e)when(e is IOException or UnauthorizedAccessException){Console.Error.WriteLine("[live] retained private fork banks");}
             }
         }
     }
 
-    internal static object HotRestore(string source,string label,string target,string? expectedId=null)
-        =>RestoreLive(Workspace.Get(source,expectedId),Workspace.Name(label),Workspace.Name(target),Stopwatch.GetTimestamp());
+    internal static object HotRestore(string source,string label,string target,string? expectedId=null,bool fork=false,
+        bool allocateOnConflict=false,CancellationToken cancellation=default,IsolatedPlacement? isolated=null)
+        =>RestoreLive(Workspace.Get(source,expectedId),Workspace.Name(label),Workspace.Name(target),Stopwatch.GetTimestamp(),fork,allocateOnConflict,cancellation,isolated);
 
-    static object RestoreLive(Instance parent,string label,string target,long start)
+    static object RestoreLive(Instance parent,string label,string target,long start,bool fork,bool allocateOnConflict,CancellationToken cancellation,
+        IsolatedPlacement? isolated=null)
     {
-        var m=HotMachineStore.Load(parent,label);
-        string dir=HotMachineStore.PathFor(Workspace.ExistingDir(parent.Name),label);
-        _=HotMachineStore.State(dir,m);
+        cancellation.ThrowIfCancellationRequested();
+        if(parent.DockerIsolated is {} original && (!fork||isolated==null||isolated.Scope!=original.Scope||
+            isolated.Compatibility!=original.Compatibility||isolated.ManifestSha256!=original.ManifestSha256||isolated.CanBind))
+            throw new UnauthorizedAccessException("The isolated Docker endpoint owns this checkpoint");
+        if(parent.DockerIsolated==null&&isolated!=null)throw new InvalidDataException("Invalid isolated checkpoint source");
+        if(fork&&allocateOnConflict)throw new ArgumentException("fork never inherits host listeners");
+        if(!fork&&HotMachineStore.IsPrivate(Workspace.ExistingDir(parent.Name),label))throw new FileNotFoundException("live checkpoint not found");
+        var loaded=HotMachineStore.Load(parent,label);
+        var origin=new LiveOrigin(parent.Name,parent.Id,label,loaded.EnvelopeSha,fork,allocateOnConflict);
+        var image=HotMachineStore.OpenRestore(parent,origin);
+        var m=image.Record;
         var meta=Workspace.New(target,m.RootSha,"restricted",null,false,[]) with{
-            Architecture="amd64",DefaultRam=m.RamMiB,DefaultCpus=m.Cpus,Lightweight=parent.Lightweight};
+            Architecture=m.Architecture,DefaultRam=m.RamMiB,DefaultCpus=m.Cpus,Lightweight=parent.Lightweight,Live=true,Network=image.Network,
+            DockerEngine=parent.DockerEngine?.Child(),DockerIsolated=isolated};
+        if(image.Network&&!parent.Network)throw new UnauthorizedAccessException("source network authorization was retired");
         string final=Workspace.Dir(target),stage=Workspace.Stage(final),backend;
+        LiveTicket ticket;
         try{
-            using(var src=HotMachineStore.OpenBank(Path.Combine(dir,"overlay.ext4"),m.DiskBytes,m.DiskSha))
+            using(var src=HotMachineStore.OpenBank(Path.Combine(image.Directory,"overlay.ext4"),m.DiskBytes,m.DiskSha))
             using(var dst=new FileStream(Path.Combine(stage,"overlay.ext4"),FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None)){
                 backend=DiskCopy.Copy(src,dst);dst.Flush(true);
                 if(dst.Length!=m.DiskBytes)throw new IOException("short live overlay clone");
             }
             Workspace.CheckExt4Superblock(Path.Combine(stage,"overlay.ext4"));
             var branch=new BranchRecord(RecordVersion,target,parent.Name,parent.Id,"live",label,"live-"+target,
-                "amd64",m.RootSha,m.DiskBytes,null,backend,DateTime.UtcNow.ToString("O"));
+                meta.Architecture,m.RootSha,m.DiskBytes,null,backend,DateTime.UtcNow.ToString("O"));
             Workspace.Write(Path.Combine(stage,"environment.json"),meta);
             Workspace.Write(Path.Combine(stage,"branch.json"),branch);
+            ticket=new(meta.Id,origin,DateTime.UtcNow.AddSeconds(150));
+            Workspace.Write(Path.Combine(stage,Workspace.PendingLiveFile),ticket);
+            cancellation.ThrowIfCancellationRequested();
             Directory.Move(stage,final);
         }catch{Workspace.RemoveStage(stage);throw;}
         try{
-            var child=LiveCli.StartDetached(meta,new(parent.Name,parent.Id,label));
+            LiveGrants.LaunchGrants grants;
+            using(Workspace.AcquireLease(target)){
+                parent=Workspace.Get(parent.Name,parent.Id);
+                if(image.Network&&!parent.Network)throw new UnauthorizedAccessException("source network authorization was retired");
+                if(Workspace.Get(target,meta.Id).Id!=meta.Id||Workspace.PendingLive(final)!=ticket)
+                    throw new InvalidDataException("staged child changed");
+                grants=LiveGrants.Reissue(parent,meta,m.Metadata?.Grants??[],
+                    m.Metadata?.Shares.Select(LiveMetadata.ShareRef).ToArray()??[]);
+                new LiveResources(meta,grants,image).Validate();
+            }
+            _=LiveCli.StartDetached(meta,origin,cancellation,()=>{
+                _=Workspace.Get(target,meta.Id);
+                if(Workspace.PendingLive(final)!=ticket||DateTime.UtcNow>=ticket.PublishByUtc)
+                    throw new InvalidDataException("staged child changed or expired before publication");
+                // Atomic visibility barrier, after the bound guest/9P/ports have all acknowledged readiness.
+                File.Delete(Path.Combine(final,Workspace.PendingLiveFile));
+            });
             return new{environment=target,branch=target,instanceId=meta.Id,parent=parent.Name,checkpoint=label,label,
-                processState=child.GetProperty("restored").GetBoolean(),root=HotMachineStore.GuestRoot,backend="native-section-cow",
-                diskBackend=backend,cpus=m.Cpus,ramBytes=(long)m.RamMiB<<20,readyMs=ElapsedMs(start),grantsRebound=false};
+                processState=true,root=HotMachineStore.GuestRoot,backend="native-section-cow",diskBackend=backend,cpus=m.Cpus,
+                ramBytes=(long)m.RamMiB<<20,readyMs=ElapsedMs(start),grantsRebound=grants.Shares.Length!=0||grants.Permissions.Length!=0};
         }catch{
-            if(Workspace.IsIdle(target)&&Workspace.Get(target,meta.Id).Id==meta.Id)
-                _=Discard(target,false,parent.Name,parent.Id);
+            try{RetireFailedLive(meta,ticket,final);}
+            catch(Exception e)when(e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException or CryptographicException or System.ComponentModel.Win32Exception){
+                Console.Error.WriteLine("[live] unpublished child retained for local cleanup");
+            }
             throw;
         }
+    }
+
+    static void RetireFailedLive(Instance child,LiveTicket ticket,string final)
+    {
+        string token=Guid.NewGuid().ToString("N");
+        using(Workspace.AcquireLease(child.Name)){
+            _=Workspace.Get(child.Name,child.Id);
+            if(Workspace.PendingLive(final)!=ticket)throw new UnauthorizedAccessException("staged child changed during rollback");
+            LiveGrants.Forget(child);
+            File.Move(Path.Combine(final,"environment.json"),Path.Combine(final,".deleting-"+token+".json"));
+        }
+        string dead=Path.Combine(Workspace.Home,".deleting-"+token);
+        Directory.Move(final,dead);
+        SafeDeleteTree(dead);
     }
 
     internal static List<object> HotSnapshots(string envName,string? expectedId=null)

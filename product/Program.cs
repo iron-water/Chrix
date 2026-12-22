@@ -30,6 +30,19 @@ internal static class Program
         return opts;
     }
     internal static int Main(string[] a){try{
+        if (a is ["daemon", ..]) return DaemonServer.Run(a[1..]);
+        if (a is ["--internal-app", ..]) {
+            a = a[1..];
+            if (a is ["start", "--daemon-broker", var machine, var id])
+                return Catalog.ServeBroker(machine, id);
+            if (a is ["start", "--daemon-broker", var replayMachine, var replayId, var mode, var source, var sourceId, var tag])
+                return Catalog.ServeBroker(replayMachine, replayId, new(mode, source, sourceId, tag));
+        } else if (EngineMachine.TryRun(a, out int engine)) return engine;
+        else if (IsolatedBootstrap.TryRun(a, out int isolatedExit)) return isolatedExit;
+        else if (LiveGrants.TryRunOperator(a, out int approval)) return approval;
+        else if (Client.TryRun(a, out int status)) return status;
+        if (a.Length == 0 || a[0] is "help" or "--help")
+            Console.WriteLine("chrix daemon [--resident | --idle-seconds N] [--pipe NAME] [--docker-engine NAME] [--docker-isolated CONFIG] (current user only)");
         if(a.Length==0||a[0] is "--help" or "help")Console.WriteLine("chrix live start ENV | status ENV | fork ENV CHILD | checkpoint ENV LABEL | restore ENV LABEL CHILD | drop CHILD | exec ENV --id ID --cwd PATH -- /PROGRAM [ARG ...] | cancel ENV --id ID");
         if(a.Length>0&&a[0]=="--internal-runtime-owner")return RuntimeOwner.Serve(a);
         if(a.Length==0||a[0] is "--help" or "help")Console.WriteLine("Native amd64: create NAME restricted --arch amd64 --offline; start NAME interp|jit [--init chrix|systemd]. Uses assets/amd64/manifest.json; CHRIX_ASSETS can select a matching local build.");
@@ -216,7 +229,7 @@ internal static class Program
         }
         if(a[0]=="exec"&&(a.Length==3||a.Length==5&&a[3]=="--timeout")){int seconds=a.Length==3?120:int.Parse(a[4]);if(seconds is <1 or >120)throw new ArgumentException("exec timeout 1..120 seconds");var result=Workspace.Call(a[1],new("exec",a[2],Timeout:seconds));Console.OpenStandardOutput().Write(Convert.FromBase64String(result.Base64));return result.Exit;}
         if(a[0]=="stop"&&a.Length==2)return Workspace.Stop(a[1]);
-        if(a[0]=="revoke"&&a.Length==3&&a[2] is "share" or "network" or "observe" or "hostcmd" or "shm" or "egress" or "compute")return Workspace.Call(a[1],new("revoke",a[2])).Exit;
+        if(a[0]=="revoke"&&a.Length==3&&a[2] is "share" or "network" or "observe" or "hostcmd" or "shm" or "egress" or "compute" or "wayland")return Workspace.Call(a[1],new("revoke",a[2])).Exit;
         if(a[0]=="observe"&&a.Length==2){var res=Workspace.Call(a[1],new("observe",""));Console.OpenStandardOutput().Write(Convert.FromBase64String(res.Base64));return res.Exit;}
         if(a[0]=="resize"&&a.Length==3)return Workspace.Call(a[1],new("resize",a[2])).Exit;
         if(a[0]=="put"&&a.Length==4){if(new FileInfo(a[2]).Length>65536)throw new ArgumentException("64 KiB transfer limit");return Workspace.Call(a[1],new("put",a[3],Convert.ToBase64String(File.ReadAllBytes(a[2])))).Exit;}

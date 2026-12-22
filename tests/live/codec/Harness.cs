@@ -12,7 +12,10 @@ namespace HotCodec.Tests;
 internal static class Layout
 {
     internal const int Header=64,RamMeta=128,VcpuHead=16,DevHead=136,RingHead=48,Trailer=32,AotState=832,Packet=1624;
-    internal const int VcpuBody=VcpuHead+AotState+Packet;   // 2472
+    internal const int VcpuBody=VcpuHead+AotState+Packet;   // x64: 2472
+    internal const int ArmRegs=800,PacketRegs=120;
+    internal static int ArmVcpuAt(int index)=>Header+RamMeta+index*(VcpuHead+ArmRegs+Packet);
+    internal static int ArmPacketAt(int index)=>ArmVcpuAt(index)+VcpuHead+ArmRegs;
 
     // Header fields, absolute offsets.
     internal static class H

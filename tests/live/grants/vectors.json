@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "metadata": {
+    "grants": [
+      {"kind": "hostCommands", "grantRef": "20000000000000000000000000000001"},
+      {"kind": "egress", "grantRef": "20000000000000000000000000000002"},
+      {"kind": "sharedMemory", "grantRef": "20000000000000000000000000000003"},
+      {"kind": "compute", "grantRef": "20000000000000000000000000000004"}
+    ],
+    "shares": [
+      {"slot": 4, "mountTag": "host", "guestPath": "/mnt/project", "grantRef": "20000000000000000000000000000005", "mode": "rw",
+       "rootIdentity": {"volumeSerial": "0000000000000001", "fileId": "0102030405060708090a0b0c0d0e0f10"}}
+    ]
+  },
+  "cases": [
+    {"id": "grant-ref-is-opaque-id", "value": "20000000000000000000000000000001", "valid": true},
+    {"id": "grant-ref-not-path", "value": "C:\\secrets", "valid": false},
+    {"id": "grant-ref-not-env", "value": "env:TOKEN", "valid": false},
+    {"id": "grant-ref-not-zero", "value": "00000000000000000000000000000000", "valid": false},
+    {"id": "grant-ref-not-uppercase", "value": "2000000000000000000000000000000A", "valid": false},
+    {"id": "share-metadata-has-no-host-path", "value": {"slot": 4, "mountTag": "host", "guestPath": "/mnt/project", "grantRef": "20000000000000000000000000000005", "mode": "rw", "rootIdentity": {"volumeSerial": "0000000000000001", "fileId": "0102030405060708090a0b0c0d0e0f10"}}, "valid": true},
+    {"id": "share-metadata-rejects-secret-field", "value": {"slot": 4, "mountTag": "host", "guestPath": "/mnt/project", "grantRef": "20000000000000000000000000000005", "mode": "rw", "hostPath": "C:\\secret", "rootIdentity": {"volumeSerial": "0000000000000001", "fileId": "0102030405060708090a0b0c0d0e0f10"}}, "valid": false},
+    {"id": "share-mode-never-widens", "source": "ro", "requested": "rw", "result": "ro"},
+    {"id": "share-mode-can-tighten", "source": "rw", "requested": "ro", "result": "ro"},
+    {"id": "share-mode-keeps-rw", "source": "rw", "requested": "rw", "result": "rw"}
+  ],
+  "reissue": [
+    {"id": "revoked-permission-is-not-reissued", "source": ["20000000000000000000000000000001"], "active": [], "expect": []},
+    {"id": "active-permission-gets-new-child-ref", "source": ["20000000000000000000000000000002"], "active": ["20000000000000000000000000000002"], "expectCount": 1, "notReuse": true},
+    {"id": "child-shares-preserve-or-tighten-mode", "sourceMode": "rw", "requestedMode": "ro", "expectMode": "ro"},
+    {"id": "compute-without-shm-is-dropped", "permissions": ["compute"], "shm": false, "computeNeedsShm": true, "expectCompute": false},
+    {"id": "compute-with-shm-survives", "permissions": ["compute", "sharedMemory"], "shm": true, "computeNeedsShm": true, "expectCompute": true}
+  ]
+}

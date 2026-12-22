@@ -1,0 +1,14 @@
+{
+  "snapshot": "20261124T000000Z",
+  "keyringSha256": "80a36b0a6de2f69f49d2df75ef473ccde121e9e190b9ea01d20a4f63778d5c31",
+  "releases": {
+    "resolute": "45f95ce276cdba3e41870516a130e03c58b8b7a79e9546b0efe9e526d255740c",
+    "resolute-updates": "be61ca1bc9a6b006757c9e582419f6645cc58550cfecb547c0f575af8d06f4b2",
+    "resolute-security": "bcaef70bcc180a14fc578c46b225664458eeb98ee8655881171866249c9f2cf8"
+  },
+  "packages": {
+    "docker.io": {"version": "29.1.3-0ubuntu4.1", "sha256": "bbae502879eff3c76fdccc3e5fb850298fe3ea328cec74be4923d7a78b288c46"},
+    "containerd": {"version": "2.2.2-0ubuntu1.2", "sha256": "61c93f6ada553c84c42c756f5615d370cc68412ba13d8f3d1849aca600452127"},
+    "runc": {"version": "1.4.0-0ubuntu1", "sha256": "5a89a8b31dbc92ab0c977ac3348ee9fe7a7c884d0ec5b81912d9901d8d898661"}
+  }
+}

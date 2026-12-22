@@ -14,30 +14,38 @@ for f in fui fui.dll FumoHost FumoHost.dll; do
 	[ -f "$ROOT/$f" ] || { echo "BLOCKED: FUI root missing $f" >&2; exit 77; }
 done
 DOTNET=$(command -v dotnet 2>/dev/null || true)
-if [ -z "$DOTNET" ] && [ -x /opt/dotnet/dotnet ]; then DOTNET=/opt/dotnet/dotnet; fi
+for candidate in "$(cd "$ROOT" && pwd)/.dotnet" "${DOTNET_ROOT:-}" /opt/dotnet "${HOME:-}/.dotnet"; do
+    if [ -n "$candidate" ] && [ -x "$candidate/dotnet" ]; then
+        DOTNET_ROOT=$candidate
+        DOTNET=$DOTNET_ROOT/dotnet
+        export DOTNET_ROOT
+        break
+    fi
+done
 if [ -z "$DOTNET" ]; then
 	echo "BLOCKED: .NET runtime not found for FUI" >&2
 	exit 77
 fi
-if [ -x /opt/dotnet/dotnet ] && [ -z "${DOTNET_ROOT:-}" ]; then
-	DOTNET_ROOT=/opt/dotnet
-	export DOTNET_ROOT
-fi
 export DOTNET_CLI_TELEMETRY_OPTOUT=1
-chmod +x "$ROOT/FumoHost" "$ROOT/fui" 2>/dev/null || true
+# Leave the supplied installation and its file modes intact.
+run_fumohost() {
+    if [ -x "$ROOT/FumoHost" ]; then "$ROOT/FumoHost" "$@"
+    else "$DOTNET" "$ROOT/FumoHost.dll" "$@"
+    fi
+}
 if [ "$CHECK" = check ]; then
-	"$ROOT/FumoHost" --version >/dev/null 2>&1 || {
+	run_fumohost --version >/dev/null 2>&1 || {
 		echo "BLOCKED: FumoHost cannot start (missing .NET or FUI native deps)" >&2
 		exit 77
 	}
 	printf '%s\n' 'agent-ops scenario fui ok'
 	exit 0
 fi
-if ! "$ROOT/FumoHost" --version >/dev/null; then
+if ! run_fumohost --version >/dev/null; then
 	echo "FAIL: FumoHost --version failed" >&2
 	exit 1
 fi
-if ! "$ROOT/FumoHost" --help >/dev/null; then
+if ! run_fumohost --help >/dev/null; then
 	echo "FAIL: FumoHost --help failed" >&2
 	exit 1
 fi

@@ -25,22 +25,32 @@ internal static class Fixtures
         LargePageBytes=LargePageSize,ReservedSize=(ulong)ramMib<<19,DmaEpoch=Epoch,
         LargePagesActive=(uint)(RamBytes(ramMib)/LargePageSize),ReservedRam=1,
         PageSize=HotSnapshot.PageSize,Machine=machine,Cpus=cpus,
-        AotStateBytes=HotSnapshot.AotStateBytes,PacketBytes=HotSnapshot.PacketBytes};
+        StateBytes=(uint)(machine==183?Layout.ArmRegs:Layout.AotState),PacketBytes=Layout.Packet};
 
     internal static HotSnapshotData Snapshot(uint cpus,uint ramMib=48,uint machine=62,uint flags=HotSnapshot.FlagBoundary,ulong forkTag=0)
     {
+        var ram=Ram(machine,cpus,ramMib);
         var d=new HotSnapshotData{Flags=flags,Machine=machine,Cpus=cpus,RamMib=ramMib,ForkTag=forkTag,
-            AotStateBytes=HotSnapshot.AotStateBytes,PacketBytes=HotSnapshot.PacketBytes,Ram=Ram(machine,cpus,ramMib)};
-        for(uint v=0;v<cpus;v++)d.Vcpus.Add(Vcpu(v));
+            StateBytes=ram.StateBytes,PacketBytes=ram.PacketBytes,Ram=ram};
+        for(uint v=0;v<cpus;v++)d.Vcpus.Add(Vcpu(v,ram));
         return d;
     }
 
-    // Every captured vCPU is parked at the boundary. Packet/AotState bytes only need to differ per
-    // vCPU so a misplaced or truncated record shows up in the comparison.
-    internal static HotVcpuState Vcpu(uint id,bool parked=true)=>new(){
-        VcpuId=id,Flags=HotVcpuState.FlagValid|(parked?HotVcpuState.FlagParked:0u),
-        AotState=Noise(HotSnapshot.AotStateBytes,unchecked((int)(id*104729+11))),
-        Packet=Noise(HotSnapshot.PacketBytes,unchecked((int)(id*15485863+7)))};
+    // AMD64 v2 stores an opaque boundary pair. ARM64 stores the exact kw_regs
+    // bank from a real-shaped G2 packet; idle secondaries may have no user root.
+    static HotVcpuState Vcpu(uint id,HotRamMeta ram){
+        byte[] state=Noise((int)ram.StateBytes,unchecked((int)(id*104729+11)));
+        byte[] packet;
+        if(ram.Machine==183){
+            packet=new byte[Layout.Packet];
+            Bytes.W32(packet,0,1);Bytes.W32(packet,4,Layout.Packet);
+            Bytes.W64(packet,8,id!=0?0:ram.RamEnd-4096);
+            Bytes.W64(packet,56,ram.HeapOrigin);Bytes.W64(packet,64,ram.RamFirst);
+            Bytes.W64(packet,72,ram.RamEnd);Bytes.W64(packet,80,ram.RamZero);
+            state.CopyTo(packet,Layout.PacketRegs);
+        }else packet=Noise(Layout.Packet,unchecked((int)(id*15485863+7)));
+        return new HotVcpuState{VcpuId=id,Flags=HotVcpuState.FlagValid|HotVcpuState.FlagParked,State=state,Packet=packet};
+    }
 
     static byte[] Noise(int n,int seed){byte[] b=new byte[n];new Random(seed).NextBytes(b);return b;}
 
@@ -137,7 +147,7 @@ internal static class Fixtures
     internal static int Size(HotSnapshotData d)
     {
         long size=Layout.Header+Layout.RamMeta+4;
-        foreach(var v in d.Vcpus)size+=Layout.VcpuHead+v.AotState.Length+v.Packet.Length;
+        foreach(var v in d.Vcpus)size+=Layout.VcpuHead+v.State.Length+v.Packet.Length;
         foreach(var dev in d.Devices)size+=Layout.DevHead+dev.Rings.Count*Layout.RingHead;
         return (int)(size+Layout.Trailer);
     }
@@ -149,7 +159,7 @@ internal static class Fixtures
         Eq32(what+".machine",a.Machine,b.Machine);
         Eq32(what+".cpus",a.Cpus,b.Cpus);
         Eq32(what+".ramMib",a.RamMib,b.RamMib);
-        Eq32(what+".aotStateBytes",a.AotStateBytes,b.AotStateBytes);
+        Eq32(what+".aotStateBytes",a.StateBytes,b.StateBytes);
         Eq32(what+".packetBytes",a.PacketBytes,b.PacketBytes);
         Eq64(what+".forkTag",a.ForkTag,b.ForkTag);
         SameRam(a.Ram,b.Ram,what+".ram");
@@ -173,16 +183,16 @@ internal static class Fixtures
         Eq32(what+".pageSize",a.PageSize,b.PageSize);
         Eq32(what+".machine",a.Machine,b.Machine);
         Eq32(what+".cpus",a.Cpus,b.Cpus);
-        Eq32(what+".aotStateBytes",a.AotStateBytes,b.AotStateBytes);
+        Eq32(what+".aotStateBytes",a.StateBytes,b.StateBytes);
         Eq32(what+".packetBytes",a.PacketBytes,b.PacketBytes);
     }
     static void SameVcpu(HotVcpuState a,HotVcpuState b,string what)
     {
         Eq32(what+".vcpuId",a.VcpuId,b.VcpuId);
         Eq32(what+".flags",a.Flags,b.Flags);
-        EqInt(what+".aotLength",a.AotState.Length,b.AotState.Length);
+        EqInt(what+".aotLength",a.State.Length,b.State.Length);
         EqInt(what+".packetLength",a.Packet.Length,b.Packet.Length);
-        EqBytes(what+".aotState",a.AotState,b.AotState);
+        EqBytes(what+".aotState",a.State,b.State);
         EqBytes(what+".packet",a.Packet,b.Packet);
     }
     static void SameDevice(HotDeviceState a,HotDeviceState b,string what)

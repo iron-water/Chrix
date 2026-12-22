@@ -51,6 +51,95 @@ internal static class Selftest
         }
         Console.WriteLine($"PASS {count} checked hot ALU blocks and 8 branch shapes: widths, shifts, NZCV, SP/ZR, reserved encodings, retirement and rewritten executable mappings");
     }
+    internal static void CheckPhysical(bool jit){
+        const ulong boundary=1UL<<32,first=boundary-2*4096,code=boundary+3*4096,data=code+4096;
+        const ulong textVa=0x4000,codeAlias=0x6000,dataVa=0x7000,dataAlias=0x8000;
+        const uint add=0xf8e10043,cas=0xc8e0fc41,casp=0x4860fc44,ldxr=0xc85ffc45,stxr=0xc806fc47;
+        const uint ldxp=0xc87f0440,stxp=0xc8261444,clrex=0xd5033f5f;
+        var ram=new Physical(new byte[12*4096],first){IsSmp=true};ram.EnableArm64();
+        ulong Leaf(ulong p,ulong flags)=>((p>>12)<<10)|flags;
+        ulong table=first+3*4096;
+        for(int i=0;i<3;i++)ram.Write(first+(uint)i*4096,8,Leaf(first+(uint)(i+1)*4096,1));
+        ram.Write(table+4*8,8,Leaf(code,0x5b));ram.Write(table+6*8,8,Leaf(code,0xd7));
+        ram.Write(table+7*8,8,Leaf(data,0xd7));ram.Write(table+8*8,8,Leaf(data,0xd7));
+        ram.Write(table+9*8,8,Leaf(first,0xd7));
+        Engine Cpu(){var cpu=new Engine(ram,jit){Hot=1};cpu.M.Context(first,1);cpu.W(2,dataVa);cpu.S.Put8(Semantics.Cpu,255);return cpu;}
+        var e=Cpu();var peer=Cpu();
+        Need(e.M.TranslateRead(dataVa)==data&&e.M.TranslateExec(textVa)==code,"64-bit high PA walk");
+        // One CPU is using a cached high executable page while the other stores via a writable alias.
+        ram.Write(code,4,0xd2800020); // mov x0,#1
+        var page=e.M.Code(textVa);uint gen=e.M.FrameGen(code);
+        Need(e.M.IsCodeFrame(code)&&!e.M.IsCodeFrame(code|(1UL<<44)),"full PFN checked before bitmap index");
+        peer.M.Write(codeAlias,4,0xd2800040); // mov x0,#2
+        Need(!e.M.CodeCurrent(page)&&e.M.FrameGen(code)==gen+1&&e.M.Fetch(textVa)==0xd2800040,"remote high code-frame store");
+        gen=e.M.FrameGen(code);
+        ram.Write(code,4,0xd2800060);ram.InvalidateCodeRange(code,4);
+        Need(e.M.FrameGen(code)==gen+1&&e.M.Fetch(textVa)==0xd2800060,"DMA code-frame generation");
+        gen=e.M.FrameGen(code);e.S.InvalidateCode(textVa);
+        Need(e.M.FrameGen(code)==gen+1,"IC IVAU through RX alias");
+
+        void Retire(Engine cpu,uint word){
+            peer.M.Write(codeAlias+0x100,4,word);
+            cpu.S.Pc=textVa+0x100;
+            Need(cpu.Run(1,cpu.Count,false)==Kind.Budget&&cpu.Left==0,$"atomic opcode {word:x8}");
+        }
+        ram.Write(data,8,41);ram.Write(first+64,8,0x123456789abcdef0UL);
+        e.W(1,1);Retire(e,add);
+        Need(e.R(3)==41&&ram.Read(data,8)==42&&e.M.Read(0x9040,8)==0x123456789abcdef0UL,"high LDADD and distinct low frame");
+        e.W(0,41);e.W(1,66);Retire(e,cas);
+        Need(e.R(0)==42&&ram.Read(data,8)==42,"failed CAS cannot write");
+        Retire(e,cas);Need(ram.Read(data,8)==66,"successful CAS");
+        ram.Write(data+8,8,77);e.W(0,66);e.W(1,77);e.W(4,88);e.W(5,99);Retire(e,casp);
+        Need(ram.Read(data,8)==88&&ram.Read(data+8,8)==99&&e.R(0)==66&&e.R(1)==77,"CASP X pair order");
+        Retire(e,casp);Need(ram.Read(data,8)==88&&ram.Read(data+8,8)==99&&e.R(0)==88&&e.R(1)==99,"failed CASP is all-or-nothing");
+        Retire(e,ldxp);e.W(4,77);e.W(5,66);Retire(e,stxp);
+        Need(e.R(6)==0&&ram.Read(data,8)==77&&ram.Read(data+8,8)==66,"LDXP/STXP pair");
+
+        e.W(7,100);Retire(e,ldxr);peer.M.Write(dataAlias,8,10);peer.M.Write(dataAlias,8,77);Retire(e,stxr);
+        Need(e.R(6)==1&&ram.Read(data,8)==77,"STXR rejects inter-vCPU ABA through alias");
+        Retire(e,ldxr);ram.InvalidateCodeRange(data,8);Retire(e,stxr);
+        Need(e.R(6)==1&&ram.Read(data,8)==77,"STXR rejects completed DMA even on unmarked data");
+        Retire(e,ldxr);Retire(e,clrex);Retire(e,stxr);
+        Need(e.R(6)==1&&ram.Read(data,8)==77,"CLREX clears the local monitor");
+        Retire(e,ldxr);Retire(e,stxr);Need(e.R(6)==0&&ram.Read(data,8)==100,"uncontended STXR");
+        Retire(e,stxr);Need(e.R(6)==1,"STXR consumes its monitor");
+
+        e.W(2,dataVa+1);peer.M.Write(codeAlias+0x100,4,add);e.S.Pc=textVa+0x100;
+        Need(e.Run(1,123,false)==Kind.Misaligned&&e.Count==123&&e.Left==1&&e.Address==dataVa+1&&ram.Read(data,8)==100,"precise misaligned RMW");
+        e.W(2,dataVa);e.S.Put8(Semantics.Cpu,255-32);
+        Need(e.Run(1,123,false)==Kind.Illegal&&e.Instruction==add&&e.Count==123&&e.Left==1&&ram.Read(data,8)==100,"LSE feature downgrade is precise");
+        e.S.Put8(Semantics.Cpu,255);ram.Write(table+7*8,8,Leaf(data,0x53));e.M.Context(first,2);
+        Need(e.Run(1,123,false)==Kind.Fault&&e.Direction==1&&e.Count==123&&e.Left==1&&e.Address==dataVa&&ram.Read(data,8)==100,"precise RMW write permission");
+        ram.Write(table+7*8,8,Leaf(data,0xd7));
+
+        // The single-vCPU path must also invalidate a reservation on the second
+        // granule of an unaligned store, including an ABA write of the same value.
+        var single=new Physical(new byte[8192],first);single.EnableArm64();var one=single.Arm64!;
+        var r1=one.LoadExclusive(first+16,8);one.Write(first+13,8,0);
+        Need(!one.StoreExclusive(r1,first+16,8,1,0),"UP unaligned write invalidates second granule");
+        var r2=one.LoadExclusive(first,8);one.Write(first+32,4,0);
+        Need(one.StoreExclusive(r2,first,8,42,0),"UP unrelated granule preserves reservation");
+        var r3=one.LoadExclusive(first,8);one.Write(first+15,1,0);
+        Need(!one.StoreExclusive(r3,first,8,42,0),"UP ABA on same granule");
+
+        // Four simultaneous vCPUs, one high physical operand, exact retirement and total.
+        peer.M.Write(codeAlias+0x200,4,add);peer.M.Write(codeAlias+0x204,4,0x17ffffff);
+        ram.Write(data,8,0);
+        using var start=new Barrier(4);
+        var failures=new Exception?[4];
+        var threads=Enumerable.Range(0,4).Select(id=>new Thread(()=>{
+            try{
+                var cpu=Cpu();cpu.S.Pc=textVa+0x200;cpu.W(1,1);
+                Need(start.SignalAndWait(5000),"SMP start barrier timed out");
+                Need(cpu.Run(4000,0,false)==Kind.Budget&&cpu.Count==4000&&(!jit||cpu.CompiledSteps>0),"SMP atomic loop retirement");
+            }catch(Exception ex){failures[id]=ex;}
+        }){IsBackground=true}).ToArray();
+        foreach(var t in threads)t.Start();
+        foreach(var t in threads)Need(t.Join(5000),"SMP test vCPU timed out");
+        if(failures.FirstOrDefault(x=>x!=null) is {} failure)throw new InvalidDataException("SMP test vCPU",failure);
+        Need(ram.Read(data,8)==8000,"lost update in contended ARM64 RMW");
+        Console.WriteLine($"PASS ARM64 physical mode={(jit?"jit":"interp")} highPA={data:x} atomicTotal=8000 CASP=true ABA=true DMA=true SMC=true");
+    }
     internal static void Run(string oracle,bool jit){
         byte[] ram=new byte[12*4096];for(int i=1;i<=3;i++)Pte(ram,i,0,(ulong)((i+1)<<10)|1);
         Pte(ram,4,4,(5UL<<10)|0x5b);Pte(ram,4,6,(5UL<<10)|0xd7);Pte(ram,4,7,(7UL<<10)|0xd7);

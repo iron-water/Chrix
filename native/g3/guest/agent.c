@@ -27,6 +27,7 @@ static long long clockms(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&
 #include "file-stream.h"
 #include "terminal.h"
 #include "tcp-stream.h"
+#include "process-stream.h"
 static int guest_http_loopback(const char *port_str,const unsigned char *data,uint32_t len,int seconds,int *used){
     char *endp=NULL;long port=strtol(port_str,&endp,10);
     if(!port_str[0]||!endp||*endp||port<1||port>65535||len==0||len>49152)return EINVAL;
@@ -76,22 +77,26 @@ static int guest_http_loopback(const char *port_str,const unsigned char *data,ui
 static int command(char *s,int seconds,int *n,int sock,uint32_t id){int pipes[2];if(pipe(pipes))return 125;pid_t child=fork();if(!child){setpgid(0,0);close(pipes[0]);dup2(pipes[1],1);dup2(pipes[1],2);close(pipes[1]);int f=open("/dev/null",O_RDONLY);dup2(f,0);close(f);execl("/bin/sh","sh","-c",s,(char*)0);_exit(127);}close(pipes[1]);if(child<0){close(pipes[0]);return 125;}setpgid(child,child);fcntl(pipes[0],F_SETFL,O_NONBLOCK);long long end=clockms()+seconds*1000,next=clockms()+200;int status=0,done=0,eof=0,reason=0;*n=0;
     while(!done||!eof){struct pollfd p={pipes[0],POLLIN,0};poll(&p,1,5);for(;;){char buf[4096];ssize_t k=read(pipes[0],buf,sizeof(buf));if(!k){eof=1;break;}if(k<0)break;if(*n+k>LIMIT){reason=75;break;}memcpy(result+*n,buf,k);*n+=k;}if(!done)done=waitpid(child,&status,WNOHANG)==child;if(clockms()>=end)reason=124;else if(!done&&clockms()>=next){unsigned char q[5]={6};memcpy(q+1,&id,4);if(frame(sock,q,5)!=1||reply[0])reason=130;next=clockms()+200;}if(reason)break;}
     if(reason){kill(-child,SIGKILL);if(!done)waitpid(child,&status,0);}close(pipes[0]);return reason?reason:WIFEXITED(status)?WEXITSTATUS(status):128+WTERMSIG(status);}
-static int work(int f){uint64_t agent_id;if(getrandom(&agent_id,sizeof(agent_id),0)!=sizeof(agent_id))return -1;int tagged=1;long long last_active=clockms();
+/* The accounting session services only bounded EXA1 operations. A long ARG1
+ * command or file transfer on either ordinary session cannot consume its lease. */
+static int work(int f,int accounting){uint64_t agent_id;if(getrandom(&agent_id,sizeof(agent_id),0)!=sizeof(agent_id))return -1;int tagged=1;long long last_active=clockms();
     for(int i=0;i<XFER_SLOTS;i++)if(slots[i].active)xfer_close(&slots[i]);
     pty_expire(1);stream_expire(1);
-    for(;;){xfer_expire();pty_expire(0);stream_expire(0);req[0]=1;memcpy(req+1,&agent_id,8);int n=frame(f,req,tagged?9:1);if(n<1)return -1;
+    for(;;){xfer_expire();pty_expire(0);stream_expire(0);process_reap();req[0]=1;memcpy(req+1,&agent_id,8);req[9]=1;int n=frame(f,req,accounting?10:tagged?9:1);if(n<1)return -1;
         /* Older brokers do not recognize the tagged poll. Only negotiate polling:
          * never emulate run with a shell, or replay a rejected file transfer. */
-        if(tagged&&n==4&&!memcmp(reply,"DENY",4)){tagged=0;continue;}
+        if(tagged&&n==4&&!memcmp(reply,"DENY",4)){if(accounting)return 1;tagged=0;continue;}
         if(reply[0]==0){long long idle=clockms()-last_active;unsigned wait_us=idle<100?200u:(idle<2000?1000u:(idle<10000?5000u:(idle<30000?25000u:50000u)));usleep(wait_us);continue;}
         last_active=clockms();if(n<13)return -1;unsigned op=reply[0],deadline=reply[5];uint32_t id,len;uint16_t plen;memcpy(&id,reply+1,4);memcpy(&plen,reply+6,2);memcpy(&len,reply+8,4);
         if(plen>4096||len>LIMIT||n!=12+plen+(int)len||!plen||memchr(reply+12,0,plen))return -1;char path[4097];memcpy(path,reply+12,plen);path[plen]=0;int rc=0,used=0;
-        if(op==2&&deadline>0&&deadline<=120)rc=command(path,deadline,&used,f,id);
+        if(accounting&&(op<20||op>22))rc=EOPNOTSUPP;
+        else if(op==2&&deadline>0&&deadline<=120)rc=command(path,deadline,&used,f,id);
         else if(op==8)rc=arg_run(path,reply+12+plen,len,deadline,&used,f,id);
         else if(op>=9&&op<=13)rc=xfer(op,path,reply+12+plen,len,&used);
         else if(op>=14&&op<=17)rc=pty_op(op,path,reply+12+plen,len,&used,f);
         else if(op==18)rc=guest_http_loopback(path,reply+12+plen,len,deadline,&used);
         else if(op>=19&&op<=21)rc=stream_op(op,path,reply+12+plen,len,&used,deadline);
+        else if(op==22)rc=accounting==(len!=0)?process_open(path,reply+12+plen,len,&used):EOPNOTSUPP;
         else if(op==3&&path[0]=='/'){int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);struct stat st;if(fd<0)rc=errno;else{if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size<0||st.st_size>LIMIT)rc=27;else if(stream(fd,result,(size_t)st.st_size,0))rc=EIO;else used=st.st_size;close(fd);}}
         else if(op==4&&path[0]=='/'){/* Never implicitly overwrite a guest file. */int fd=open(path,O_CREAT|O_EXCL|O_NOFOLLOW|O_WRONLY,0600);if(fd<0)rc=errno;else{if(stream(fd,reply+12+plen,len,1)||fsync(fd))rc=EIO;close(fd);if(rc)unlink(path);}}
         else if(op==7&&!strcmp(path,"poweroff")&&len==0)rc=kill(1,0)?errno:0;
@@ -99,4 +104,22 @@ static int work(int f){uint64_t agent_id;if(getrandom(&agent_id,sizeof(agent_id)
         /* PID 1 is Ubuntu's systemd. Signal 38 is Linux/glibc SIGRTMIN+4, documented
          * by systemd as starting poweroff.target. musl reserves a different SIGRTMIN. */
         if(op==7&&!rc){if(kill(1,38))return -1;pause();}}}
-int main(void){signal(SIGPIPE,SIG_IGN);/* Two independently framed sessions, separate address spaces and per-command process groups. */if(fork()<0)return 1;for(;;){int f=socket(AF_VSOCK,SOCK_STREAM|SOCK_CLOEXEC,0);if(f>=0){struct sockaddr_vm a={.svm_family=AF_VSOCK,.svm_cid=VMADDR_CID_HOST,.svm_port=4040};if(!connect(f,(struct sockaddr*)&a,sizeof(a)))work(f);close(f);}sleep(1);}}
+static int agent_loop(int accounting){
+    for(;;){
+        int f=socket(AF_VSOCK,SOCK_STREAM|SOCK_CLOEXEC,0);
+        if(f>=0){
+            struct sockaddr_vm a={.svm_family=AF_VSOCK,.svm_cid=VMADDR_CID_HOST,.svm_port=4040};
+            if(!connect(f,(struct sockaddr*)&a,sizeof(a))&&work(f,accounting)==1){close(f);return 0;}
+            close(f);
+        }
+        sleep(1);
+    }
+}
+int main(void){
+    signal(SIGPIPE,SIG_IGN);
+    /* Independent ordinary sessions preserve the legacy command/stream ABI. */
+    pid_t dedicated=fork();
+    if(!dedicated)return agent_loop(1);
+    if(fork()<0)return 1;
+    return agent_loop(0);
+}

@@ -1,0 +1,119 @@
+{
+  "format": "chrix.audio.wire/1",
+  "byteOrder": "little",
+  "major": 1,
+  "transport": {
+    "port": 4046,
+    "cid": 2,
+    "note": "virtio-vsock stream from guest CID 3 to host CID 2. 4040-4045 stay owned by control/hostcmd/shm/compute/wayland/docker; 4046 is audio only. Not an IP or Windows listening port."
+  },
+  "frame": {
+    "prefix": "u32",
+    "prefixCounts": "headerAndPayload",
+    "minBytes": 24,
+    "maxBytes": 262140,
+    "headerBytes": 24,
+    "header": [
+      { "name": "magic", "type": "u32", "const": 826561857, "constHex": "41554431" },
+      { "name": "major", "type": "u16" },
+      { "name": "kind", "type": "u16" },
+      { "name": "seq", "type": "u32", "min": 1 },
+      { "name": "reserved", "type": "u32", "const": 0 },
+      { "name": "epoch", "type": "u64" }
+    ]
+  },
+  "reply": {
+    "kind": 32768,
+    "fixedBytes": 8,
+    "helloBytes": 28,
+    "fields": [
+      { "name": "status", "type": "u16" },
+      { "name": "eventCount", "type": "u16", "max": "eventsPerReply" },
+      { "name": "value", "type": "u32" }
+    ],
+    "note": "value is negotiated features on a successful hello, free render frames on play, and zero otherwise. A failed hello reply is 8 bytes; a successful hello reply is 28 bytes (fixed + rate,channels,format,chunkFrames,renderFrames,captureFrames)."
+  },
+  "requests": {
+    "hello": { "id": 1, "record": "hello", "bytes": 20 },
+    "play": { "id": 2, "record": "play" },
+    "poll": { "id": 3, "record": "empty", "bytes": 0 },
+    "bye": { "id": 4, "record": "empty", "bytes": 0 }
+  },
+  "events": {
+    "captureData": { "id": 1, "record": "captureData" },
+    "stopped": { "id": 2, "record": "stopped" }
+  },
+  "records": {
+    "hello": [
+      { "name": "rate", "type": "u32", "min": "rateMin", "max": "rateMax" },
+      { "name": "channels", "type": "u16", "min": 1, "max": "channelsMax" },
+      { "name": "format", "type": "u16", "min": 1, "max": 1 },
+      { "name": "features", "type": "u32", "min": 1, "max": 3 },
+      { "name": "chunkFrames", "type": "u32", "min": "chunkFramesMin", "max": "chunkFramesMax" }
+    ],
+    "helloReply": [
+      { "name": "rate", "type": "u32", "min": "rateMin", "max": "rateMax" },
+      { "name": "channels", "type": "u16", "min": 1, "max": "channelsMax" },
+      { "name": "format", "type": "u16", "min": 1, "max": 1 },
+      { "name": "chunkFrames", "type": "u32", "min": "chunkFramesMin", "max": "chunkFramesMax" },
+      { "name": "renderFrames", "type": "u32", "min": "renderFramesMin", "max": "renderFramesMax" },
+      { "name": "captureFrames", "type": "u32", "min": 0, "max": "captureFramesMax" }
+    ],
+    "play": [
+      { "name": "pcm", "type": "bytes", "length": "self", "min": 1, "max": "playBytesMax" }
+    ],
+    "empty": [],
+    "eventHeader": [
+      { "name": "kind", "type": "u16" },
+      { "name": "reserved", "type": "u16", "const": 0 },
+      { "name": "bytes", "type": "u32", "max": "frameMaxPayload" }
+    ],
+    "captureData": [
+      { "name": "pcm", "type": "bytes", "length": "self", "min": 1, "max": "captureBytesMax" }
+    ],
+    "stopped": [
+      { "name": "status", "type": "u16" },
+      { "name": "reserved", "type": "u16", "const": 0 }
+    ]
+  },
+  "features": {
+    "playback": 1,
+    "capture": 2
+  },
+  "requiredFeatures": [],
+  "formats": {
+    "s16le": 1
+  },
+  "status": {
+    "ok": 0,
+    "versionMismatch": 1,
+    "denied": 2,
+    "busy": 3,
+    "limit": 4,
+    "unsupported": 5,
+    "badState": 6,
+    "badBuffer": 7,
+    "revoked": 8,
+    "closed": 9,
+    "unavailable": 10,
+    "stopped": 11
+  },
+  "limits": {
+    "rateMin": 8000,
+    "rateMax": 96000,
+    "channelsMax": 2,
+    "chunkFramesMin": 256,
+    "chunkFramesMax": 8192,
+    "playBytesMax": 65536,
+    "playFramesMax": 16384,
+    "captureBytesMax": 32768,
+    "captureFramesMax": 8192,
+    "renderFramesMin": 4096,
+    "renderFramesMax": 96000,
+    "captureQueueFramesMax": 48000,
+    "eventsPerReply": 4,
+    "flowsPerLease": 4,
+    "helloTimeoutMs": 5000,
+    "frameMaxPayload": 262116
+  }
+}

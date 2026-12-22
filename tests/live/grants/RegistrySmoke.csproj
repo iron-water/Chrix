@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <UseAppHost>false</UseAppHost>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="RegistrySmoke.cs" />
+    <Compile Include="../../../product/LiveGrants.cs;../../../product/SecretVault.cs;../../../product/HostCommands.cs;../../../product/HostComputeBridge.cs;../../../product/SecretEgressProxy.cs;../../../product/ShmStore.cs" />
+  </ItemGroup>
+</Project>

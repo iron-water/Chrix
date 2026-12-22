@@ -18,6 +18,7 @@ param(
     [string[]]$Assets,
     [string]$AotWork,
     [switch]$SkipAot,
+    [switch]$KernelGateOnly,
     [switch]$RequireComplete
 )
 # Chrix product build entry (offline-first).
@@ -25,6 +26,8 @@ param(
 # AOT/DynJIT DLL into one runtime directory. Missing pieces are listed explicitly;
 # pass -RequireComplete to fail when a required runtime piece is absent.
 # Existing callers that only need the CLI/Worker keep working without -RequireComplete.
+# -KernelGateOnly runs only the amd64/arm64 guest kernel gates (validates and copies
+# kernels, builds nothing) for packaging preflight checks.
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if(!$Out){$Out=Join-Path $root '.work/product'}
@@ -74,6 +77,117 @@ function Get-PeMachine([string]$Path) {
     }catch{return 0}finally{if($fs){$fs.Dispose()}}
 }
 function Test-PeImage([string]$Path) { return ((Get-PeMachine $Path) -ne 0) }
+# Both guest kernels are x64-host PE32+ images built by native/g1/kernel/pe.py:
+# host machine 0x8664, optional-header magic PE32+ and a first dedicated `.chrix`
+# section at RVA 0x1000 whose raw start holds the CHRXG1 ABI descriptor
+# (tag at +0, hook magic at +112, guest machine 62|183 at +128, version 1 at +132).
+function Test-GuestKernelPackage([string]$Path,[int]$GuestMachine) {
+    if(-not (Test-Path -LiteralPath $Path -PathType Leaf)){return 'file not found'}
+    $fs=$null;$br=$null
+    try{
+        $fs=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+        if($fs.Length -lt 0x40){return 'too small for a PE image'}
+        $br=New-Object IO.BinaryReader($fs)
+        if($br.ReadUInt16() -ne 0x5A4D){return 'not an MZ PE image'}
+        $fs.Position=0x3C
+        $pe=$br.ReadUInt32()
+        if(([long]$pe + 24) -gt $fs.Length){return 'PE header out of range'}
+        $fs.Position=$pe
+        if($br.ReadUInt32() -ne 0x00004550){return 'missing PE signature'}
+        $hostMachine=$br.ReadUInt16()
+        $sectionCount=$br.ReadUInt16()
+        $fs.Position=[long]$pe + 20
+        $optSize=$br.ReadUInt16()
+        if($hostMachine -ne 0x8664){return ("host PE is not x64 (machine 0x{0:x4})" -f $hostMachine)}
+        if($optSize -lt 2){return 'missing PE optional header'}
+        $fs.Position=[long]$pe + 24
+        if($br.ReadUInt16() -ne 0x20B){return 'host PE is not PE32+'}
+        if($sectionCount -lt 1){return 'PE has no sections'}
+        $table=[long]$pe + 24 + $optSize
+        if(($table + [long]$sectionCount * 40) -gt $fs.Length){return 'PE section table out of range'}
+        $chrixName='.chrix' + [char]0 + [char]0
+        $chrix=@()
+        for($i=0;$i -lt $sectionCount;$i++){
+            $fs.Position=$table + [long]$i * 40
+            $rawName=$br.ReadBytes(8)
+            $vsize=$br.ReadUInt32();$rva=$br.ReadUInt32();$rawSize=$br.ReadUInt32();$rawPtr=$br.ReadUInt32()
+            if($rawName.Length -eq 8 -and [string]::CompareOrdinal([Text.Encoding]::ASCII.GetString($rawName),$chrixName) -eq 0){
+                $chrix+=[pscustomobject]@{Index=$i;VirtualSize=$vsize;Rva=$rva;RawSize=$rawSize;RawPtr=$rawPtr}
+            }
+        }
+        if($chrix.Count -eq 0){return 'missing dedicated .chrix descriptor section'}
+        if($chrix.Count -gt 1){return "duplicate .chrix sections ($($chrix.Count))"}
+        $s=$chrix[0]
+        if($s.Index -ne 0){return "descriptor .chrix section is not first (index $($s.Index))"}
+        if($s.Rva -ne 0x1000){return ("descriptor .chrix section RVA is 0x{0:x}, expected 0x1000" -f $s.Rva)}
+        if([Math]::Min([long]$s.VirtualSize,[long]$s.RawSize) -lt 136){return 'descriptor .chrix section smaller than 136 bytes'}
+        if([long]$s.RawPtr -lt 1 -or ([long]$s.RawPtr + [long]$s.RawSize) -gt $fs.Length){return 'descriptor .chrix raw data out of range'}
+        $fs.Position=[long]$s.RawPtr
+        $desc=$br.ReadBytes(136)
+        if($desc.Length -ne 136){return 'truncated CHRXG1 descriptor'}
+        $tag=[byte[]](0x43,0x48,0x52,0x58,0x47,0x31,0,0)
+        for($i=0;$i -lt 8;$i++){if($desc[$i] -ne $tag[$i]){return 'missing CHRXG1 descriptor tag in .chrix'}}
+        $fs.Position=[long]$s.RawPtr + 112
+        $hookMagic=$br.ReadUInt64()
+        if($hookMagic -ne 0x334D4D494F435258){return ("missing CHRXG1 hook magic at +112 (0x{0:x16})" -f $hookMagic)}
+        $fs.Position=[long]$s.RawPtr + 128
+        $guest=$br.ReadUInt32()
+        $version=$br.ReadUInt32()
+        if($guest -ne $GuestMachine){return "descriptor guest machine $guest != expected $GuestMachine"}
+        if($version -ne 1){return "descriptor ABI version $version != 1"}
+        return $null
+    }catch{return "unreadable PE kernel: $($_.Exception.Message)"}finally{if($br){$br.Dispose()}elseif($fs){$fs.Dispose()}}
+}
+function Add-GuestKernelGate([string]$OutRoot,[string]$Component,[string]$Label,[int]$GuestMachine,[bool]$RequiredIfMissing,[string]$SourcePath,[string]$MissingHint){
+    $dest=Join-Path $OutRoot $Component
+    $null=[IO.Directory]::CreateDirectory((Split-Path -Parent $dest))
+    if($SourcePath -and (Test-Path -LiteralPath $SourcePath -PathType Leaf)){
+        $bad=Test-GuestKernelPackage $SourcePath $GuestMachine
+        if($bad){
+            Add-Missing $Component "not a valid $Label guest kernel ($bad): $SourcePath" $MissingHint $true
+        }else{
+            Copy-Item -LiteralPath $SourcePath -Destination $dest -Force
+            Write-Host "[chrix-build] kernel $Label <- $SourcePath (sha256=$(Get-Sha256 $dest))"
+        }
+        return
+    }
+    if(Test-Path -LiteralPath $dest -PathType Leaf){
+        $bad=Test-GuestKernelPackage $dest $GuestMachine
+        if($bad){
+            Add-Missing $Component "existing destination is not a valid $Label guest kernel ($bad): $dest" "remove the invalid destination or $MissingHint" $true
+        }else{
+            Write-Host "[chrix-build] kernel $Label kept: $dest"
+        }
+        return
+    }
+    Add-Missing $Component "missing (looked at $SourcePath)" $MissingHint $RequiredIfMissing
+}
+function Invoke-GuestKernelGates([string]$OutRoot,[string]$KernelSource,[string]$Arm64KernelSource,[bool]$Arm64Required=$false){
+    Add-GuestKernelGate $OutRoot 'x64/chrix-kernel.dll' 'amd64' 62 $true $KernelSource 'build with CHRIX_ISA=amd64 tools/chrix-kernel.sh or pass -Kernel <chrix-kernel.dll>'
+    Add-GuestKernelGate $OutRoot 'worker/chrix-kernel.dll' 'arm64' 183 $Arm64Required $Arm64KernelSource 'build with CHRIX_ISA=arm64 tools/chrix-kernel.sh or pass -Arm64Kernel <chrix-kernel.dll>'
+}
+if($KernelGateOnly){
+    $gateKernel=if($Kernel){Resolve-InputPath $Kernel $root}else{Join-Path $root '.work/product/x64/chrix-kernel.dll'}
+    $gateArmKernel=if($Arm64Kernel){Resolve-InputPath $Arm64Kernel $root}else{Join-Path $root '.work/product/worker/chrix-kernel.dll'}
+    Invoke-GuestKernelGates $out $gateKernel $gateArmKernel ([bool]$Arm64Kernel)
+    if($missing.Count -eq 0){
+        Write-Host '[chrix-build] kernel gate passed: amd64 and arm64 guest kernels validated'
+    }else{
+        Write-Host "[chrix-build] kernel gate open items ($($missing.Count)):"
+        foreach($m in $missing){
+            $sev=if($m.Required){'required'}else{'optional'}
+            Write-Host ("  - [{0}] {1}: {2}" -f $sev,$m.Component,$m.Detail)
+            if($m.Hint){Write-Host ("      hint: {0}" -f $m.Hint)}
+        }
+        $gateRequired=@($missing | Where-Object {$_.Required})
+        if($gateRequired.Count -gt 0){
+            $gateNames=@($gateRequired | ForEach-Object {$_.Component})
+            throw ("missing required runtime components: "+($gateNames -join ', '))
+        }
+        Write-Host '[chrix-build] kernel gate passed: required guest kernels validated'
+    }
+    return
+}
 
 function Copy-AssetSet([string]$ManifestFile,[string]$OutRoot){
     $srcDir=Split-Path -Parent $ManifestFile
@@ -228,39 +342,10 @@ Copy-Item -LiteralPath "$worker/chrix-owner.exe" -Destination (Join-Path $out 'c
 if(Test-Path -LiteralPath "$worker/projfsbridge.dll"){Copy-Item -LiteralPath "$worker/projfsbridge.dll" -Destination (Join-Path $out 'projfsbridge.dll') -Force}
 if(Test-Path -LiteralPath "$worker/cfbridge.dll"){Copy-Item -LiteralPath "$worker/cfbridge.dll" -Destination (Join-Path $out 'cfbridge.dll') -Force}
 
-# ---- 5. Guest kernels (x64/chrix-kernel.dll amd64, worker/chrix-kernel.dll arm64) ----
+# ---- 5. Guest kernels (x64-host PE32+: amd64 descriptor machine 62, arm64 machine 183) ----
 $kernelSrc=if($Kernel){Resolve-InputPath $Kernel $root}else{Join-Path $root '.work/product/x64/chrix-kernel.dll'}
-$destKernel=Join-Path $out 'x64/chrix-kernel.dll'
-$null=[IO.Directory]::CreateDirectory((Split-Path -Parent $destKernel))
-if($kernelSrc -and (Test-Path -LiteralPath $kernelSrc -PathType Leaf)){
-    $mach=Get-PeMachine $kernelSrc
-    if($mach -ne 0x8664){
-        Add-Missing 'x64/chrix-kernel.dll' "not an amd64 guest kernel (PE machine 0x$($mach.ToString('x'))): $kernelSrc" 'build with CHRIX_ISA=amd64 tools/chrix-kernel.sh or pass -Kernel <chrix-kernel.dll>' $true
-    }else{
-        Copy-Item -LiteralPath $kernelSrc -Destination $destKernel -Force
-        Write-Host "[chrix-build] kernel x64 <- $kernelSrc (sha256=$(Get-Sha256 $destKernel))"
-    }
-}elseif(Test-Path -LiteralPath $destKernel -PathType Leaf){
-    Write-Host "[chrix-build] kernel x64 kept: $destKernel"
-}else{
-    Add-Missing 'x64/chrix-kernel.dll' "missing (looked at $kernelSrc)" 'build with: wsl -d Ubuntu-26.04 --cd <repo> --exec env CHRIX_ISA=amd64 bash tools/chrix-kernel.sh (or pass -Kernel <path>)' $true
-}
-
 $armKernelSrc=if($Arm64Kernel){Resolve-InputPath $Arm64Kernel $root}else{Join-Path $root '.work/product/worker/chrix-kernel.dll'}
-$destArmKernel=Join-Path $out 'worker/chrix-kernel.dll'
-if($armKernelSrc -and (Test-Path -LiteralPath $armKernelSrc -PathType Leaf)){
-    $mach=Get-PeMachine $armKernelSrc
-    if($mach -ne 0xAA64){
-        Add-Missing 'worker/chrix-kernel.dll' "not an arm64 guest kernel (PE machine 0x$($mach.ToString('x'))): $armKernelSrc" 'build with CHRIX_ISA=arm64 tools/chrix-kernel.sh or pass -Arm64Kernel <chrix-kernel.dll>' $false
-    }else{
-        Copy-Item -LiteralPath $armKernelSrc -Destination $destArmKernel -Force
-        Write-Host "[chrix-build] kernel arm64 <- $armKernelSrc (sha256=$(Get-Sha256 $destArmKernel))"
-    }
-}elseif(Test-Path -LiteralPath $destArmKernel -PathType Leaf){
-    Write-Host "[chrix-build] kernel arm64 kept: $destArmKernel"
-}else{
-    Add-Missing 'worker/chrix-kernel.dll' "missing (looked at $armKernelSrc)" 'build with: wsl -d Ubuntu-26.04 --cd <repo> --exec bash tools/chrix-kernel.sh (or pass -Arm64Kernel <path>)' $false
-}
+Invoke-GuestKernelGates $out $kernelSrc $armKernelSrc ([bool]$Arm64Kernel)
 
 # ---- 6. Guest images + asset manifests ----
 $assetSpecs=@()
@@ -401,9 +486,9 @@ if($AotDll){
                     $winToolchainBin=''
                     if($tcCand){
                         $winToolchain=(Resolve-InputPath $tcCand.Trim() $root)
-                        if(Test-Path -LiteralPath (Join-Path $winToolchain 'clang.exe') -PathType Leaf -and (Test-Path -LiteralPath (Join-Path $winToolchain 'lld-link.exe') -PathType Leaf)){
+                        if((Test-Path -LiteralPath (Join-Path $winToolchain 'clang.exe') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $winToolchain 'lld-link.exe') -PathType Leaf)){
                             $winToolchainBin=$winToolchain
-                        }elseif(Test-Path -LiteralPath (Join-Path $winToolchain 'bin/clang.exe') -PathType Leaf -and (Test-Path -LiteralPath (Join-Path $winToolchain 'bin/lld-link.exe') -PathType Leaf)){
+                        }elseif((Test-Path -LiteralPath (Join-Path $winToolchain 'bin/clang.exe') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $winToolchain 'bin/lld-link.exe') -PathType Leaf)){
                             $winToolchainBin=Join-Path $winToolchain 'bin'
                         }
                     }
@@ -460,7 +545,7 @@ if($AotDll){
                         $aotArgs+='--dynjit-only'
                     }
                     if(-not $elfMissing){
-                        $aotArgs+=@('--release','--work',$workDir,'--out',$destAot)
+                        $aotArgs+=@('--release','--architectural-steps','--work',$workDir,'--out',$destAot)
                         if($proof){
                             $aotArgs+=@('--proof-manifest',$proof)
                         }else{

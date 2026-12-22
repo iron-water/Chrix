@@ -1,0 +1,284 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://chrix.invalid/api/provider-v1/contract.json",
+  "title": "FuFuCode workspace-selected execution and Chrix setting locks",
+  "description": "G1 P2 contract; JSON Schemas in $defs describe normalized data, not new Machine API methods.",
+  "type": "object",
+  "$defs": {
+    "providerId": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}(?![\\s\\S])"},
+    "machineName": {"$ref": "../machine-v1/openrpc.json#/components/schemas/MachineName"},
+    "machineInstanceId": {"$ref": "../machine-v1/openrpc.json#/components/schemas/InstanceId"},
+    "grantRef": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}(?![\\s\\S])",
+      "not": {"const": "00000000000000000000000000000000"},
+      "description": "Immutable, owner-scoped, non-secret reference; never an environment variable, host path, secret locator or bearer capability."
+    },
+    "guestDirectory": {"$ref": "../machine-v1/openrpc.json#/components/schemas/WorkspaceGuestPath", "x-maxUtf8Bytes": 4095},
+    "chrixWorkspaceBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "name", "instanceId", "guestRoot"],
+      "properties": {
+        "version": {"const": 1},
+        "name": {"$ref": "#/$defs/machineName"},
+        "instanceId": {"$ref": "#/$defs/machineInstanceId"},
+        "guestRoot": {"$ref": "#/$defs/guestDirectory"}
+      }
+    },
+    "workspaceRecordFragment": {
+      "type": "object",
+      "properties": {
+        "executionProviderId": {"$ref": "#/$defs/providerId"},
+        "executionBinding": {"type": "object"}
+      },
+      "dependentRequired": {
+        "executionProviderId": ["executionBinding"],
+        "executionBinding": ["executionProviderId"]
+      },
+      "if": {"required": ["executionProviderId"], "properties": {"executionProviderId": {"const": "chrix"}}},
+      "then": {"properties": {"executionBinding": {"$ref": "#/$defs/chrixWorkspaceBinding"}}}
+    },
+    "commandRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["callId", "command", "workingDirectory", "timeoutMs"],
+      "properties": {
+        "callId": {"type": "string", "minLength": 1},
+        "command": {"type": "string", "minLength": 1, "pattern": "^[^\\u0000]*(?![\\s\\S])"},
+        "requestedShell": {"type": "string", "minLength": 1},
+        "workingDirectory": {"type": "string", "minLength": 1, "description": "Host's observed and authorized cwd after workspace materialization/cwd guard; not a guest path alias."},
+        "timeoutMs": {"type": "integer", "minimum": 1, "maximum": 3600000}
+      }
+    },
+    "commandResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["executionId", "exitCode", "timedOut"],
+      "properties": {
+        "executionId": {"type": "string", "minLength": 1},
+        "exitCode": {"type": "integer", "minimum": 0, "maximum": 255},
+        "timedOut": {"type": "boolean"}
+      }
+    },
+    "instanceGrantList": {"type": "array", "items": {"$ref": "#/$defs/grantRef"}, "uniqueItems": true},
+    "portBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol", "hostIp", "hostPort", "guestPort"],
+      "properties": {
+        "protocol": {"enum": ["tcp", "udp"]},
+        "hostIp": {"const": "127.0.0.1"},
+        "hostPort": {"type": "integer", "minimum": 1024, "maximum": 65535},
+        "guestPort": {"type": "integer", "minimum": 1, "maximum": 65535}
+      },
+      "description": "Exact match including both ports and protocol; admin/non-loopback are not agent settings in provider v1."
+    },
+    "budgetLimit": {
+      "type": ["integer", "null"],
+      "minimum": 1,
+      "maximum": 9007199254740991,
+      "description": "null means no limit for this dimension. Positive integers denote ceilings; zero is never unbounded. A numeric bound rejects null."
+    },
+    "eventWritePrefix": {"anyOf": [{"const": "/"}, {"$ref": "#/$defs/guestDirectory"}], "maxLength": 256, "x-maxUtf8Bytes": 256}
+  },
+  "x-provider": {
+    "version": 1,
+    "repositoryBaselines": {"chrix": "3475f77", "fuFuCode": "6750e637"},
+    "identity": {
+      "extensionId": "chrix",
+      "workspaceMaterializerName": "chrix",
+      "workspaceServiceId": "workspace:chrix",
+      "executionProviderId": "chrix",
+      "bindingAuthority": "FuFuCode host-managed ready WorkspaceRecord; pin to session and recheck before launch. Not project JSON, cwd, command, UI current project or app-wide last registration."
+    },
+    "interfaces": {
+      "existingLocal": "FuFuCode.Core.Backend.ISandboxExecutionService",
+      "sessionExecution": "FuFuCode.Core.Backend.ISessionSandboxExecutionService",
+      "sessionExecutionMethod": "ExecuteAsync(SessionExecutionContext context, SessionCommandRequest request, ISessionCommandOutput output, CancellationToken cancellationToken)",
+      "sessionExecutionReturn": "ValueTask<SessionCommandResult>",
+      "sessionProviderId": "string ProviderId { get; }",
+      "sessionAvailability": "SessionExecutionAvailability Availability { get; }",
+      "outputMethod": "WriteAsync(SessionCommandChannel channel, ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken)",
+      "outputReturn": "ValueTask",
+      "registrationCardinality": "collection",
+      "lookup": "exact normalized ProviderId in one leased ExtensionRuntime.Services snapshot; duplicates fail before execution",
+      "legacyDefault": "preserve WindowsWriteSandbox -> existing legacy ISandboxExecutionService -> local on routes with no executionProviderId",
+      "sessionProviderCanReturnUseLocal": false
+    },
+    "hostPlatform": {"os": "windows", "osArchitecture": "x64", "processArchitecture": "x64"},
+    "guestShells": {"default": "/bin/sh", "explicit": {"sh": "/bin/sh", "bash": "/bin/bash"}, "arg": "-c", "importHostEnvironment": false, "importHostShellProfile": false},
+    "routingOrder": ["fumoApprovalAndScheduler", "workspaceMaterialization", "validateCommandCwdAndTimeout", "verifyPinnedWorkspaceRoute", "enforceHostOnlyGuards", "leaseSelectedProvider", "guestShellAndCwdMapping", "machineApi"],
+    "routingRules": [
+      {"when": "unbound", "route": "legacyDefault", "reason": null},
+      {"when": "nonWindowsOrNonX64BeforeBindingAndFallbackAllowed", "route": "normalWorkspaceSelection", "reason": "providerUnavailable"},
+      {"when": "nonWindowsOrNonX64BeforeBindingAndFallbackForbidden", "route": "reject", "reason": "providerUnavailable"},
+      {"when": "nonWindowsOrNonX64ForBoundWorkspace", "route": "reject", "reason": "providerUnavailable"},
+      {"when": "providerMissingDisabledOrConnectionUnavailableForBoundWorkspace", "route": "reject", "reason": "providerUnavailable"},
+      {"when": "multipleProvidersWithSelectedId", "route": "reject", "reason": "providerConflict"},
+      {"when": "missingStaleOrChangedBinding", "route": "reject", "reason": "bindingInvalid"},
+      {"when": "projectionUnsupported", "route": "reject", "reason": "capabilityUnavailable"},
+      {"when": "effectiveWriteIsolationRequiredForChrix", "route": "reject", "reason": "isolationUnsupported"},
+      {"when": "hostJobRequiredForChrix", "route": "reject", "reason": "hostBatchUnsupported"},
+      {"when": "liveForkMissingBeforeBranchSelectionWithCompatibleColdSource", "route": "chrixCold", "reason": "coldFallback"},
+      {"when": "liveOnlyStateOrExplicitLiveRequiredOrColdOutsideEffectiveLocks", "route": "reject", "reason": "capabilityUnavailable"},
+      {"when": "guestRouteReady", "route": "chrixGuest", "reason": null}
+    ],
+    "machineApi": {
+      "openRpc": "../machine-v1/openrpc.json",
+      "major": 1,
+      "commands": ["initialize", "machine.get", "stream.open", "stream.close", "exec.run", "exec.cancel"],
+      "workspaceLifecycle": ["machine.create", "machine.configure", "machine.start", "machine.stop", "machine.delete", "snapshot.fork", "snapshot.restore"],
+      "instanceIdReceipt": "instanceId",
+      "instanceGuardParam": "expectedId",
+      "instanceGuardValue": "pinned instanceId from the host record (or the verified receipt of a newly created child)",
+      "guardedOperations": ["machine.get", "exec.run", "exec.cancel", "machine.configure", "machine.start", "machine.stop", "machine.delete", "snapshot.fork", "snapshot.restore", "fs.mount", "fs.umount", "share.list", "share.add", "share.remove", "permissions.get", "permissions.configure", "port.list", "port.publish", "port.unpublish"],
+      "optionalGuardedOperations": {"G8": ["events.configure", "budget.get", "budget.set", "budget.clear"]},
+      "branching": {
+        "forkMethod": "snapshot.fork",
+        "restoreMethod": "snapshot.restore",
+        "coldKind": "cold",
+        "coldCapability": "snapshots",
+        "sourceGuard": "name + expectedId selects the already-pinned source; target must not exist",
+        "childIdentity": "use the returned fresh instanceId for all later child operations, never the source instanceId",
+        "coldChildState": "stopped",
+        "coldProcessState": false
+      },
+      "projection": {
+        "capability": "workspaceProjection",
+        "mountMethod": "fs.mount",
+        "mountParamsRequiredByProvider": ["name", "expectedId", "path", "hostPath"],
+        "mountReceiptFields": ["name", "instanceId", "path", "hostPath", "backend", "mounted"],
+        "unmountMethod": "fs.umount",
+        "unmountParamsRequiredByProvider": ["name", "expectedId"],
+        "direction": "guestToHost",
+        "source": "verified child instance and canonical guestRoot",
+        "destination": "host-owned, reserved WorkspaceIdentity.ViewRoot; no alternate destination",
+        "requiredMachineState": "running",
+        "inheritOnBranch": false,
+        "readyRequires": ["confirmedInstance", "confirmedProjection", "matchingGuestSourceAndHostDestination", "verifiedWorkspaceContents"],
+        "cleanup": "retire the host route; fs.umount is scoped to one projection per expectedId, so require ownership of the instance lifecycle and verified recorded projection; otherwise leave cleanup unresolved"
+      },
+      "features": {
+        "machine": {"capabilities": [], "methods": ["machine.create", "machine.configure"]},
+        "egress": {"capabilities": ["hostPermissions"], "methods": ["permissions.get", "permissions.configure"], "permissionKind": "egress"},
+        "hostCommands": {"capabilities": ["hostPermissions"], "methods": ["permissions.get", "permissions.configure"], "permissionKind": "hostCommands"},
+        "sharedMemory": {"capabilities": ["hostPermissions"], "methods": ["permissions.get", "permissions.configure"], "permissionKind": "sharedMemory"},
+        "compute": {"capabilities": ["hostPermissions"], "methods": ["permissions.get", "permissions.configure"], "permissionKind": "compute"},
+        "hostShares": {"capabilities": ["hostShares"], "methods": ["share.list", "share.add", "share.remove"]},
+        "portForward": {"capabilities": ["portForward"], "methods": ["port.list", "port.publish", "port.unpublish"]},
+        "kernelEvents": {"capabilities": ["kernelEvents"], "methods": ["events.configure"]},
+        "budgets": {"capabilities": ["resourceBudgets"], "methods": ["budget.get", "budget.set", "budget.clear"], "limitsEncoding": "canonical unsigned decimal string on wire; integer or null in FuFuCode"}
+      },
+      "processStateOnColdFallback": false,
+      "idempotency": "no replay of exec.run or a mutation after ambiguous dispatch; cancellation targets only its original executionId and instance",
+      "identityPrecondition": "Machine API must enforce the pinned instanceId under the same service operation/lease; checking machine.get then acting on name without a server-side guard is insufficient.",
+      "networkPrecondition": "An empty egress reference list must leave the guest offline; a supported reference must activate the strict policy without direct fallback. Do not start if the SDK/daemon cannot confirm the effective authority."
+    },
+    "resultCodes": ["providerUnavailable", "providerConflict", "bindingInvalid", "workspaceNotReady", "isolationUnsupported", "hostBatchUnsupported", "capabilityUnavailable", "unsupportedShell", "cwdOutsideMapping", "invalidValue", "lockDenied", "grantInvalid", "executionUnknown", "coldFallback"]
+  },
+  "x-lockPolicy": {
+    "owner": "FuFuCode CapabilityRegistry / PermissionCatalogService / PermissionLockStore",
+    "namespace": "chrix.",
+    "defaultLockState": "free",
+    "modelExposed": true,
+    "promptVisible": false,
+    "lockable": true,
+    "lockLayers": ["global", "project", "session"],
+    "modelMayWriteLockLayers": ["session"],
+    "modelSessionChange": "tightenOnly",
+    "humanActions": ["grant", "unlock", "widen"],
+    "hardLockDenies": "a requested mutation of that key, including new applied grants/destinations; pure queries do not mutate",
+    "layerMerge": "any locked -> locked; bounded intersects; invalid layer or empty intersection -> locked; no implicit widening",
+    "valueScopes": ["newMachine", "stoppedMachine", "machine", "task"],
+    "boundModes": {
+      "range": {"fields": ["minimum", "maximum"], "comparison": "inclusive", "nullAllowedWhenBounded": false},
+      "valueEnum": {"fields": ["enum"], "comparison": "exactCanonicalValue"},
+      "itemEnum": {"fields": ["enum"], "comparison": "everyCanonicalItem", "emptyValueAllowedWhenBounded": true, "stringComparison": "ordinal"}
+    },
+    "setter": "validate shape and canonicalize, resolve target/capabilities, evaluate the complete effective mutation in the session's governance, verify actual owner-scoped references and call SDK once under the instance/revision guard",
+    "dormantMetadata": "keep trusted declarative capability metadata for issued lock keys after disable/uninstall; no handler, no model mutation, no invalidation of unrelated locks"
+  },
+  "x-lockKeys": {
+    "chrix.machine.arch": {
+      "defaultValue": "amd64", "schema": {"enum": ["amd64", "arm64"]}, "boundMode": "valueEnum", "valueScopes": ["newMachine"], "feature": "machine",
+      "notes": "arm64 guest requires arch.arm64; never switch the ISA silently."
+    },
+    "chrix.machine.image": {
+      "defaultValue": "default", "schema": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._:-]{0,127}(?![\\s\\S])"}, "boundMode": "valueEnum", "valueScopes": ["newMachine"], "feature": "machine",
+      "notes": "Catalog IDs only, not host paths, image URLs or credential-bearing locators. Caller aliases such as default resolve via matching architecture/runtime before accepting a bounded create."
+    },
+    "chrix.machine.cpus": {
+      "defaultValue": 1, "schema": {"type": "integer", "minimum": 1, "maximum": 8}, "boundMode": "range", "valueScopes": ["newMachine", "stoppedMachine"], "feature": "machine"
+    },
+    "chrix.machine.ramMiB": {
+      "defaultValue": 512, "schema": {"type": "integer", "minimum": 48, "maximum": 8192}, "boundMode": "range", "valueScopes": ["newMachine", "stoppedMachine"], "feature": "machine",
+      "notes": "512 is the regular workspace default (64 for separately selected lightweight profile); conjunct with actual backend/arch admission. Baseline arm64 max 1536, not a promise for P8. Never clamp a rejected request."
+    },
+    "chrix.machine.live": {
+      "defaultValue": false, "schema": {"type": "boolean"}, "boundMode": "valueEnum", "valueScopes": ["newMachine", "stoppedMachine"], "feature": "machine",
+      "notes": "true requires liveFork; an adaptive workspace fork may choose cold only before an effect and after lock/capability recheck, not for an explicit live requirement."
+    },
+    "chrix.network.egress": {
+      "defaultValue": [], "schema": {"$ref": "#/$defs/instanceGrantList", "maxItems": 1}, "boundMode": "itemEnum", "valueScopes": ["newMachine", "machine"], "feature": "egress",
+      "notes": "No ref => offline. One eligible strict egress-policy ref (direct egress blocked); raw policy bodies, secret material and host config paths are not agent knobs."
+    },
+    "chrix.hostCommands": {
+      "defaultValue": [], "schema": {"$ref": "#/$defs/instanceGrantList", "maxItems": 32}, "boundMode": "itemEnum", "valueScopes": ["newMachine", "machine"], "feature": "hostCommands",
+      "notes": "Refs authorize exact broker-validated entries, never arbitrary command text or host executable/callback registration."
+    },
+    "chrix.shares": {
+      "defaultValue": [], "schema": {"$ref": "#/$defs/instanceGrantList", "maxItems": 16}, "boundMode": "itemEnum", "valueScopes": ["newMachine", "machine"], "feature": "hostShares",
+      "notes": "Each ref fixes root identity, owner, guest path and maximum ro/rw access. Guest-to-host projection is distinct from a host directory grant; if a plan also grants a host directory to the guest, it must pass this lock."
+    },
+    "chrix.ports": {
+      "defaultValue": [], "schema": {"type": "array", "items": {"$ref": "#/$defs/portBinding"}, "maxItems": 256, "uniqueItems": true}, "boundMode": "itemEnum", "valueScopes": ["newMachine", "machine"], "feature": "portForward",
+      "notes": "No listener by default. Changing a host port, address, guest port or protocol is a different value. Child does not inherit listeners."
+    },
+    "chrix.sharedMemory": {
+      "defaultValue": [], "schema": {"$ref": "#/$defs/instanceGrantList", "maxItems": 1}, "boundMode": "itemEnum", "valueScopes": ["newMachine", "machine"], "feature": "sharedMemory",
+      "notes": "Grant must bind regions, scope and rights; an inference bridge cannot implicitly enable it to avoid this key."
+    },
+    "chrix.computeBridge": {
+      "defaultValue": [], "schema": {"$ref": "#/$defs/instanceGrantList", "maxItems": 1}, "boundMode": "itemEnum", "valueScopes": ["newMachine", "machine"], "feature": "compute",
+      "notes": "One broker-validated ref for exact named local endpoints and existing quotas, not arbitrary URLs or host bytes."
+    },
+    "chrix.events.enabled": {
+      "defaultValue": false, "schema": {"type": "boolean"}, "boundMode": "valueEnum", "valueScopes": ["machine"], "feature": "kernelEvents"
+    },
+    "chrix.events.writePrefixes": {
+      "defaultValue": [], "schema": {"type": "array", "items": {"$ref": "#/$defs/eventWritePrefix"}, "maxItems": 8, "uniqueItems": true}, "boundMode": "itemEnum", "valueScopes": ["machine"], "feature": "kernelEvents",
+      "notes": "Canonical absolute guest prefixes, checked ordinally at segment boundaries. Empty collects no fileWrite events; / is explicit all-path capture and must itself be permitted."
+    },
+    "chrix.events.retentionSeconds": {
+      "defaultValue": 3600, "schema": {"type": "integer", "minimum": 1, "maximum": 86400}, "boundMode": "range", "valueScopes": ["machine"], "feature": "kernelEvents"
+    },
+    "chrix.budget.cpuTimeNs": {
+      "defaultValue": null, "schema": {"$ref": "#/$defs/budgetLimit"}, "boundMode": "range", "valueScopes": ["machine", "task"], "feature": "budgets"
+    },
+    "chrix.budget.retiredInstructions": {
+      "defaultValue": null, "schema": {"$ref": "#/$defs/budgetLimit"}, "boundMode": "range", "valueScopes": ["machine", "task"], "feature": "budgets"
+    },
+    "chrix.budget.memoryBytes": {
+      "defaultValue": null, "schema": {"$ref": "#/$defs/budgetLimit"}, "boundMode": "range", "valueScopes": ["machine", "task"], "feature": "budgets"
+    },
+    "chrix.budget.diskWriteBytes": {
+      "defaultValue": null, "schema": {"$ref": "#/$defs/budgetLimit"}, "boundMode": "range", "valueScopes": ["machine", "task"], "feature": "budgets"
+    },
+    "chrix.budget.networkRxBytes": {
+      "defaultValue": null, "schema": {"$ref": "#/$defs/budgetLimit"}, "boundMode": "range", "valueScopes": ["machine", "task"], "feature": "budgets"
+    },
+    "chrix.budget.networkTxBytes": {
+      "defaultValue": null, "schema": {"$ref": "#/$defs/budgetLimit"}, "boundMode": "range", "valueScopes": ["machine", "task"], "feature": "budgets"
+    },
+    "chrix.budget.onExceed": {
+      "defaultValue": "pause", "schema": {"enum": ["pause", "terminate"]}, "boundMode": "valueEnum", "valueScopes": ["machine", "task"], "feature": "budgets", "wireField": "action"
+    }
+  },
+  "x-notAgentSettings": [
+    "daemon bootstrap/path/endpoint and signing/distribution", "host elevation/firewall/WinTun/secret material or secret locators",
+    "raw host grant definitions, host callback/executable registration and standalone Docker context selection",
+    "host script profiles, environment export and workspace routing identity",
+    "Chrix desktop all-machines visibility, graphics/clipboard/audio/devices and whole-machine replay controls until separately reviewed"
+  ]
+}

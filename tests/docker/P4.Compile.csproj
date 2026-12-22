@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../product/Docker/Isolated/*.cs"
+             Exclude="../../product/Docker/Isolated/IsolatedHost.cs;../../product/Docker/Isolated/IsolatedPorts.cs;../../product/Docker/Isolated/IsolatedShares.cs" />
+    <Compile Include="P4.CompileSurface.cs" />
+    <Compile Include="P4.Unit.cs" />
+    <Compile Include="../../product/GuestProgram.cs" />
+  </ItemGroup>
+</Project>

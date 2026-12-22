@@ -17,6 +17,19 @@ class Measurement(unittest.TestCase):
         self.assertEqual(s['candidate/r1']['pairedMedianRatioCI95'],[.5,.5]);rows[-1]['valid']=False
         self.assertEqual(perf['summary'](rows,labels),{})
 
+    def test_broker_receipt_accepts_legacy_and_current_isolated_workers(self):
+        check = perf['broker_ok']
+        old = b'[broker] appContainer=true capabilities=0 jobLimit=1 calls=7 exit=0'
+        current = old.replace(b'jobLimit=', b'workerElevated=False jobLimit=') + b' ioPrio=0 wsBoost=True'
+        for raw in (old, current):
+            self.assertTrue(check(b'other output\r\n' + raw + b'\r\n'))
+            self.assertFalse(check(raw + b'\n' + raw))
+            self.assertFalse(check(raw + b' exit=9'))
+            for key in (b'jobLimit=1', b'appContainer=true', b'capabilities=0', b'exit=0'):
+                self.assertFalse(check(raw.replace(key,b'')))
+                self.assertFalse(check(raw.replace(key,key+b'1')))
+        self.assertFalse(check(current.replace(b'workerElevated=False',b'workerElevated=True')))
+
     def test_console_order_and_halt_are_required(self):
         marks=['PAIR-READY','PAIR-WORK=100'];halt='[host] kernel exited: halt (code 0)'
         with tempfile.TemporaryDirectory() as d:

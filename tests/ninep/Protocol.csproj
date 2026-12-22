@@ -1,4 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net11.0</TargetFramework><PlatformTarget>x64</PlatformTarget><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
-  <ItemGroup><Compile Include="../../native/g3/managed/NineP.cs"/><Compile Include="../../native/g3/managed/Virtio.cs"/><Compile Include="../../native/g3/managed/Rpc.cs"/><Compile Include="../../native/g3/managed/Net.cs"/><Compile Include="../../native/g3/managed/Models.cs"/></ItemGroup>
+  <ItemGroup><Compile Include="../../native/g3/managed/HotState.cs"/><Compile Include="../../native/g3/managed/NineP.cs"/><Compile Include="../../native/g3/managed/Virtio.cs"/><Compile Include="../../native/g3/managed/Rpc.cs"/><Compile Include="../../native/g3/managed/Net.cs"/><Compile Include="../../native/g3/managed/Models.cs"/></ItemGroup>
+  <ItemGroup><Compile Include="../../native/g3/managed/KernelEvents.cs;../../native/g3/managed/ReplayWire.cs;../../native/g3/managed/Vsock.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="../../native/g3/managed/WaylandResource.cs;../../native/g3/managed/AudioResource.cs;../../native/g3/managed/VirglResource.cs" /></ItemGroup>
 </Project>

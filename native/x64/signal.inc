@@ -25,7 +25,7 @@ static int setup_rt_frame(struct ksignal *ksig,sigset_t *set,struct pt_regs *reg
  struct kw_regs *u=&regs->user;struct chrix_sc c={}; struct x64_frame __user *sf;
  unsigned long sp=u->sp-128, top=sigsp(sp,ksig);int err;
  int use_xsave=(u->_pad==CHRIX_XFP4_ABI);
- struct chrix_xsave_frame xs={.fx={.cwd=0x37f,.mxcsr=u->fpcr,.mask=0xffbf}};
+ struct chrix_xsave_frame xs={.fx={.cwd=0x37f,.mxcsr=u->fpcr,.mask=0xffff}};
  size_t fp_size=use_xsave?sizeof(xs):sizeof(xs.fx);void __user *fp;
  if(!(ksig->ka.sa.sa_flags & SA_RESTORER) || !ksig->ka.sa.sa_restorer) return -EFAULT;
  fp=(void __user *)round_down(top-fp_size,64);sf=(void __user *)(round_down((unsigned long)fp-sizeof(*sf),16)-8);
@@ -55,7 +55,7 @@ SYSCALL_DEFINE0(rt_sigreturn)
  struct chrix_xsave_frame xs={.fx={.cwd=0x37f,.mxcsr=0x1f80}};current->restart_block.fn=do_no_restart_syscall;
  if(!access_ok(sf,sizeof(*sf)) || copy_from_user(&c,&sf->uc.sc,sizeof(c)) || copy_from_user(&set,&sf->uc.mask,sizeof(set)) || c.ip>=TASK_SIZE || c.sp>=TASK_SIZE || c.cs!=0x33 || c.ss!=0x2b || c.gs || c.fs || restore_altstack(&sf->uc.stack)) {force_sig(SIGSEGV);return 0;}
  if(c.fpstate){
-  if((c.fpstate&15) || copy_from_user(&xs.fx,(void __user *)c.fpstate,sizeof(xs.fx)) || (xs.fx.mxcsr&~0xffbfU)) {force_sig(SIGSEGV);return 0;}
+  if((c.fpstate&15) || copy_from_user(&xs.fx,(void __user *)c.fpstate,sizeof(xs.fx)) || (xs.fx.mxcsr&~0xffffU)) {force_sig(SIGSEGV);return 0;}
   if(xs.fx.sw[0]==CHRIX_FP_XSTATE_MAGIC1 && u->_pad==CHRIX_XFP4_ABI){
    if((c.fpstate&63) || copy_from_user(&xs,(void __user *)c.fpstate,sizeof(xs)) || xs.magic2!=CHRIX_FP_XSTATE_MAGIC2 || (xs.xfeatures & ~7ULL) || xs.xcomp_bv) {force_sig(SIGSEGV);return 0;}
    if(xs.xfeatures & 4ULL)memcpy(current->thread.chrix_ymmh,xs.ymmh,sizeof(xs.ymmh));

@@ -1344,11 +1344,19 @@ internal sealed partial class Cpu
         if(op is 0x19 or 0x39){if(!is256)throw new Unsupported();VexWrite128(rm,Avx2.ExtractVector128(GetYmm(rg),(byte)(imm&1)));return;}
         if(op is 0x06 or 0x46){if(!is256)throw new Unsupported();SetYmm(rg,Avx2.Permute2x128(GetYmm(vvvv),VexRead256(rm),imm));return;}
         if(op is 0x00 or 0x01){if(!is256)throw new Unsupported();var b=VexRead256(rm);SetYmm(rg,op==0x00?Avx2.Permute4x64(b.AsUInt64(),imm).AsByte():Avx2.Permute4x64(b.AsDouble(),imm).AsByte());return;}
-        // VPEXTRB/W/D/Q (14/15/16) & VPINSRB/W/D/Q (20/22)
-        if(op is 0x14 or 0x15 or 0x16){
-            var s=xmm[rg];ulong v=op==0x14?s.GetElement(imm&15):op==0x15?s.AsUInt16().GetElement(imm&7):isW?s.AsUInt64().GetElement(imm&1):s.AsUInt32().GetElement(imm&3);
-            if(rm.Reg<0){ulong ea=segment+Addr(rm);int sz=op==0x14?1:op==0x15?2:isW?8:4;M.TryWriteN(ea,sz,v);ThrowIfMmuFault(M);}
-            else r[rm.Reg]=v;
+        // VPEXTRB/W/D/Q (14/15/16), VEXTRACTPS (17), VPINSRB/W/D/Q (20/22).
+        if(op is >=0x14 and <=0x17){
+            if(op==0x17&&(is256||vvvv!=0))throw new Unsupported();
+            int size=op switch{0x14=>1,0x15=>2,0x16 when isW=>8,_=>4};
+            var source=xmm[rg];
+            ulong value=size switch{
+                1=>source.GetElement(imm&15),
+                2=>source.AsUInt16().GetElement(imm&7),
+                8=>source.AsUInt64().GetElement(imm&1),
+                _=>source.AsUInt32().GetElement(imm&3)
+            };
+            if(rm.Reg<0){M.TryWriteN(segment+Addr(rm),size,value);ThrowIfMmuFault(M);}
+            else r[rm.Reg]=value;
             return;
         }
         if(op is 0x20 or 0x22){
