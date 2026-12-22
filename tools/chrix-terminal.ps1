@@ -484,7 +484,7 @@ function Resolve-HostFuiLinuxSync {
         [bool]$RootOverrideBound
     )
     if ($SkipSync) {
-        return [pscustomobject]@{ Enabled = $false; Root = ""; Source = ""; VersionId = ""; VersionDir = ""; Reason = "disabled" }
+        return [pscustomobject]@{ Enabled = $false; Root = ""; Source = ""; VersionId = ""; VersionDir = ""; RuntimeArchive = ""; RuntimeVersion = ""; Reason = "disabled" }
     }
     $candRoot = ""
     if ($RootOverrideBound) {
@@ -495,30 +495,43 @@ function Resolve-HostFuiLinuxSync {
         $candRoot = "C:\CustomPrograms\FuFuCode\fui-linux"
     }
     if ([string]::IsNullOrWhiteSpace($candRoot)) {
-        return [pscustomobject]@{ Enabled = $false; Root = ""; Source = ""; VersionId = ""; VersionDir = ""; Reason = "unconfigured" }
+        return [pscustomobject]@{ Enabled = $false; Root = ""; Source = ""; VersionId = ""; VersionDir = ""; RuntimeArchive = ""; RuntimeVersion = ""; Reason = "unconfigured" }
     }
     $candRoot = $candRoot.Trim()
     $ptrPath = Join-Path $candRoot "current.txt"
     if (-not (Test-Path -LiteralPath $ptrPath -PathType Leaf)) {
-        return [pscustomobject]@{ Enabled = $false; Root = $candRoot; Source = ""; VersionId = ""; VersionDir = ""; Reason = "no-current-pointer" }
+        return [pscustomobject]@{ Enabled = $false; Root = $candRoot; Source = ""; VersionId = ""; VersionDir = ""; RuntimeArchive = ""; RuntimeVersion = ""; Reason = "no-current-pointer" }
     }
     $verId = ([System.IO.File]::ReadAllText($ptrPath)).Trim()
     if ([string]::IsNullOrWhiteSpace($verId) -or $verId -notmatch '^[A-Za-z0-9._-]+$') {
-        return [pscustomobject]@{ Enabled = $false; Root = $candRoot; Source = $ptrPath; VersionId = ""; VersionDir = ""; Reason = "invalid-version-id" }
+        return [pscustomobject]@{ Enabled = $false; Root = $candRoot; Source = $ptrPath; VersionId = ""; VersionDir = ""; RuntimeArchive = ""; RuntimeVersion = ""; Reason = "invalid-version-id" }
     }
     $verDir = Join-Path (Join-Path $candRoot "versions") $verId
     foreach ($req in @("fui", "fui.dll", "FumoHost", "FumoHost.dll")) {
         if (-not (Test-Path -LiteralPath (Join-Path $verDir $req) -PathType Leaf)) {
-            return [pscustomobject]@{ Enabled = $false; Root = $candRoot; Source = $ptrPath; VersionId = ""; VersionDir = ""; Reason = "incomplete-version-dir" }
+            return [pscustomobject]@{ Enabled = $false; Root = $candRoot; Source = $ptrPath; VersionId = ""; VersionDir = ""; RuntimeArchive = ""; RuntimeVersion = ""; Reason = "incomplete-version-dir" }
+        }
+    }
+    $rtArchive = ""
+    $rtVersion = ""
+    $candRtArchive = Join-Path $candRoot "runtime\dotnet-runtime-linux-x64.tar.gz"
+    $candRtVerPath = Join-Path $candRoot "runtime\version.txt"
+    if ((Test-Path -LiteralPath $candRtArchive -PathType Leaf) -and (Test-Path -LiteralPath $candRtVerPath -PathType Leaf)) {
+        $rv = ([System.IO.File]::ReadAllText($candRtVerPath)).Trim()
+        if ($rv -and $rv -match '^[A-Za-z0-9._-]+$') {
+            $rtArchive = $candRtArchive
+            $rtVersion = $rv
         }
     }
     return [pscustomobject]@{
-        Enabled    = $true
-        Root       = $candRoot
-        Source     = $ptrPath
-        VersionId  = $verId
-        VersionDir = $verDir
-        Reason     = "ready"
+        Enabled        = $true
+        Root           = $candRoot
+        Source         = $ptrPath
+        VersionId      = $verId
+        VersionDir     = $verDir
+        RuntimeArchive = $rtArchive
+        RuntimeVersion = $rtVersion
+        Reason         = "ready"
     }
 }
 
@@ -1361,7 +1374,11 @@ $lines = New-Object System.Collections.Generic.List[string]
 $lines.Add("rm -f /run/chrix-session/next.sh")
 $lines.Add('if [ -x /opt/dotnet/dotnet ]; then')
 $lines.Add('    export DOTNET_ROOT=/opt/dotnet')
+$lines.Add('    export DOTNET_ROOT_X64=/opt/dotnet')
 $lines.Add('    case ":$PATH:" in *":/opt/dotnet:"*) ;; *) export PATH="/opt/dotnet:$PATH" ;; esac')
+$lines.Add('    if [ -z "${DOTNET_SYSTEM_GLOBALIZATION_INVARIANT:-}" ] && ! ldconfig -p 2>/dev/null | grep -q "libicuuc\.so"; then')
+$lines.Add('        export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1')
+$lines.Add('    fi')
 $lines.Add('fi')
 $lines.Add('if [ -d "$HOME/.local/bin" ]; then')
 $lines.Add('    case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac')
@@ -1415,18 +1432,111 @@ if [ -x /opt/fufucode-fui/current/fui ] && [ -x /opt/fufucode-fui/current/FumoHo
 else
   printf '__CHRIX_FUI_VER=\n'
 fi
+if [ -f /opt/fufucode-fui/fui ] && grep -qF 'DOTNET_ROOT=/opt/dotnet' /opt/fufucode-fui/fui 2>/dev/null; then
+  printf '__CHRIX_FUI_WRAP=ok\n'
+else
+  printf '__CHRIX_FUI_WRAP=stale\n'
+fi
+if [ -x /opt/dotnet/dotnet ] && [ -f /opt/dotnet/.version ]; then
+  printf '__CHRIX_DOTNET_VER=%s\n' "$(tr -d ' \t\r\n' < /opt/dotnet/.version 2>/dev/null || true)"
+else
+  printf '__CHRIX_DOTNET_VER=\n'
+fi
 '@
 }
 $prepOut = & $chrixExe exec $EnvName $prepCmd --timeout 10 2>$null
 if ($LASTEXITCODE -eq 0) {
     if ($fuiSync.Enabled) {
         $guestFuiVer = ""
+        $guestFuiWrap = ""
+        $guestDotnetVer = ""
         foreach ($line in @($prepOut)) {
             if ($line -match '^__CHRIX_FUI_VER=(.*)$') {
                 $guestFuiVer = $Matches[1].Trim()
-                break
+            } elseif ($line -match '^__CHRIX_FUI_WRAP=(.*)$') {
+                $guestFuiWrap = $Matches[1].Trim()
+            } elseif ($line -match '^__CHRIX_DOTNET_VER=(.*)$') {
+                $guestDotnetVer = $Matches[1].Trim()
             }
         }
+        if ($fuiSync.RuntimeArchive -and $fuiSync.RuntimeVersion -and ($guestDotnetVer -ne $fuiSync.RuntimeVersion)) {
+            Write-Host "[chrix] syncing .NET $($fuiSync.RuntimeVersion) linux-x64 runtime..." -ForegroundColor DarkGray
+            $guestRtArchive = "/tmp/chrix-dotnet-$sessionScriptId.tar.gz"
+            try {
+                & $chrixExe upload $EnvName $fuiSync.RuntimeArchive $guestRtArchive *> $null
+                if ($LASTEXITCODE -eq 0) {
+                    $installRtSh = @'
+set -e
+RT_BASE="/opt/dotnet"
+RT_VER="__RTVER__"
+ARCHIVE="__ARCHIVE__"
+STAGE="/opt/.dotnet-staging-__SID__"
+OLD="/opt/.dotnet-old-__SID__"
+cleanup() { rm -rf "$STAGE" "$ARCHIVE" "$OLD"; }
+trap cleanup EXIT
+
+mkdir -p /opt
+rm -rf "$STAGE" "$OLD"
+mkdir -p "$STAGE"
+tar --no-same-owner -xzf "$ARCHIVE" -C "$STAGE"
+test -x "$STAGE/dotnet"
+chmod -R u+rwX,go+rX "$STAGE"
+chmod 0755 "$STAGE/dotnet"
+chown -R root:root "$STAGE"
+printf '%s\n' "$RT_VER" > "$STAGE/.version"
+chmod 0644 "$STAGE/.version"
+
+if [ -d "$RT_BASE" ]; then
+  mv "$RT_BASE" "$OLD"
+fi
+mv "$STAGE" "$RT_BASE"
+'@.Replace("__RTVER__", $fuiSync.RuntimeVersion).Replace("__ARCHIVE__", $guestRtArchive).Replace("__SID__", $sessionScriptId)
+                    $installRtB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($installRtSh))
+                    & $chrixExe exec $EnvName "printf '%s' '$installRtB64' | base64 -d | sh" --timeout 60 *> $null
+                    if ($LASTEXITCODE -ne 0) {
+                        Write-Warning "[chrix] .NET linux-x64 runtime install failed (exit $LASTEXITCODE)."
+                    }
+                } else {
+                    Write-Warning "[chrix] .NET linux-x64 runtime upload failed (exit $LASTEXITCODE)."
+                }
+            } catch {
+                Write-Warning "[chrix] .NET linux-x64 runtime sync failed: $($_.Exception.Message)"
+            }
+        }
+        $wrapperSh = @'
+FUI_BASE="/opt/fufucode-fui"
+mkdir -p "$FUI_BASE" /usr/local/bin
+cat <<'WR_EOF' > "$FUI_BASE/.fui.tmp"
+#!/bin/sh
+if [ -z "${DOTNET_ROOT:-}" ] && [ -x /opt/dotnet/dotnet ]; then
+  export DOTNET_ROOT=/opt/dotnet
+  export DOTNET_ROOT_X64=/opt/dotnet
+fi
+if [ -z "${DOTNET_SYSTEM_GLOBALIZATION_INVARIANT:-}" ] && ! ldconfig -p 2>/dev/null | grep -q 'libicuuc\.so'; then
+  export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
+fi
+exec /opt/fufucode-fui/current/fui "$@"
+WR_EOF
+chmod 0755 "$FUI_BASE/.fui.tmp"
+mv -f "$FUI_BASE/.fui.tmp" "$FUI_BASE/fui"
+
+cat <<'WR_EOF' > "$FUI_BASE/.FumoHost.tmp"
+#!/bin/sh
+if [ -z "${DOTNET_ROOT:-}" ] && [ -x /opt/dotnet/dotnet ]; then
+  export DOTNET_ROOT=/opt/dotnet
+  export DOTNET_ROOT_X64=/opt/dotnet
+fi
+if [ -z "${DOTNET_SYSTEM_GLOBALIZATION_INVARIANT:-}" ] && ! ldconfig -p 2>/dev/null | grep -q 'libicuuc\.so'; then
+  export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
+fi
+exec /opt/fufucode-fui/current/FumoHost "$@"
+WR_EOF
+chmod 0755 "$FUI_BASE/.FumoHost.tmp"
+mv -f "$FUI_BASE/.FumoHost.tmp" "$FUI_BASE/FumoHost"
+
+ln -sfn /opt/fufucode-fui/fui /usr/local/bin/fui
+ln -sfn /opt/fufucode-fui/FumoHost /usr/local/bin/FumoHost
+'@
         if ($guestFuiVer -ne $fuiSync.VersionId) {
             Write-Host "[chrix] syncing FuFuCode FUI ($($fuiSync.VersionId))..." -ForegroundColor DarkGray
             $tmpFuiTar = Join-Path ([System.IO.Path]::GetTempPath()) "chrix-fui-$sessionScriptId.tar.gz"
@@ -1446,7 +1556,7 @@ if ($LASTEXITCODE -eq 0) {
                 }
                 & $chrixExe upload $EnvName $tmpFuiTar $guestFuiArchive *> $null
                 if ($LASTEXITCODE -eq 0) {
-                    $installFuiSh = @'
+                    $installFuiSh = (@'
 set -e
 FUI_BASE="/opt/fufucode-fui"
 VER="__VER__"
@@ -1488,23 +1598,7 @@ mv "$STAGE" "$TARGET"
 ln -sfn "versions/$VER" "$FUI_BASE/.current.lnk"
 mv -Tf "$FUI_BASE/.current.lnk" "$FUI_BASE/current"
 
-cat <<'WR_EOF' > "$FUI_BASE/.fui.tmp"
-#!/bin/sh
-exec /opt/fufucode-fui/current/fui "$@"
-WR_EOF
-chmod 0755 "$FUI_BASE/.fui.tmp"
-mv -f "$FUI_BASE/.fui.tmp" "$FUI_BASE/fui"
-
-cat <<'WR_EOF' > "$FUI_BASE/.FumoHost.tmp"
-#!/bin/sh
-exec /opt/fufucode-fui/current/FumoHost "$@"
-WR_EOF
-chmod 0755 "$FUI_BASE/.FumoHost.tmp"
-mv -f "$FUI_BASE/.FumoHost.tmp" "$FUI_BASE/FumoHost"
-
-mkdir -p /usr/local/bin
-ln -sfn /opt/fufucode-fui/fui /usr/local/bin/fui
-ln -sfn /opt/fufucode-fui/FumoHost /usr/local/bin/FumoHost
+'@ + $wrapperSh + @'
 
 printf '%s\n' "$VER" > "$FUI_BASE/.current.tmp"
 chmod 0644 "$FUI_BASE/.current.tmp"
@@ -1518,7 +1612,7 @@ for d in "$FUI_BASE/versions"/* "$FUI_BASE/versions"/.old-*; do
     *) rm -rf "$d" 2>/dev/null || true ;;
   esac
 done
-'@.Replace("__VER__", $fuiSync.VersionId).Replace("__ARCHIVE__", $guestFuiArchive).Replace("__SID__", $sessionScriptId)
+'@).Replace("__VER__", $fuiSync.VersionId).Replace("__ARCHIVE__", $guestFuiArchive).Replace("__SID__", $sessionScriptId)
                     $installFuiB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($installFuiSh))
                     & $chrixExe exec $EnvName "printf '%s' '$installFuiB64' | base64 -d | sh" --timeout 60 *> $null
                     if ($LASTEXITCODE -ne 0) {
@@ -1532,6 +1626,9 @@ done
             } finally {
                 if (Test-Path -LiteralPath $tmpFuiTar) { Remove-Item -LiteralPath $tmpFuiTar -Force -ErrorAction SilentlyContinue }
             }
+        } elseif ($guestFuiWrap -ne "ok") {
+            $wrapB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes("set -e`n" + $wrapperSh))
+            & $chrixExe exec $EnvName "printf '%s' '$wrapB64' | base64 -d | sh" --timeout 15 *> $null
         }
     }
     $tmpLocal = Join-Path ([System.IO.Path]::GetTempPath()) "chrix-sess-$sessionScriptId.sh"
