@@ -642,19 +642,24 @@ function Validate-PassEnvNames {
 
 function Resolve-ChrixRuntime {
     param([string]$Explicit)
-    $candidates = @()
-    if ($Explicit) { $candidates += $Explicit }
+    $explicitCandidates = @()
+    if ($Explicit) { $explicitCandidates += $Explicit }
     if ($env:CHRIX_RUNTIME) {
         $rtParent = Split-Path -Parent $env:CHRIX_RUNTIME
-        if ((Split-Path -Leaf $env:CHRIX_RUNTIME) -eq "worker" -and $rtParent) { $candidates += $rtParent }
-        $candidates += $env:CHRIX_RUNTIME
+        if ((Split-Path -Leaf $env:CHRIX_RUNTIME) -eq "worker" -and $rtParent) { $explicitCandidates += $rtParent }
+        $explicitCandidates += $env:CHRIX_RUNTIME
     }
-    $candidates += @(
+    $autoCandidates = @(
+        (Join-Path $RepoRoot ".work\product-v1\merge-v326\rc14p"),
+        (Join-Path $RepoRoot ".work\core-m1\final-package"),
         (Join-Path $RepoRoot ".work\p32-rt"),
         (Join-Path $RepoRoot ".work\w13-aot\bundle-v7"),
         (Join-Path $env:LOCALAPPDATA "Chrix\runtime")
     )
-    foreach ($c in $candidates | Select-Object -Unique) {
+    # Explicit overrides accept any runtime with chrix.exe + worker; auto-discovery prefers
+    # complete amd64-bootable runtimes (including x64\chrix-kernel.dll + assets\amd64\manifest.json)
+    # so an incomplete staged deploy (e.g. missing kernel/assets) never shadows a bootable build.
+    foreach ($c in $explicitCandidates | Select-Object -Unique) {
         if (-not $c) { continue }
         $exe = Join-Path $c "chrix.exe"
         $wrk = Join-Path $c "worker\Chrix.Worker.exe"
@@ -662,7 +667,26 @@ function Resolve-ChrixRuntime {
             return (Resolve-Path -LiteralPath $c).Path
         }
     }
-    throw "Chrix runtime not found. Build first with: .\tools\chrix-build.ps1 -WithNetwork -Out .work\p32-rt"
+    foreach ($c in $autoCandidates | Select-Object -Unique) {
+        if (-not $c) { continue }
+        $exe = Join-Path $c "chrix.exe"
+        $wrk = Join-Path $c "worker\Chrix.Worker.exe"
+        $krn = Join-Path $c "x64\chrix-kernel.dll"
+        $ast = Join-Path $c "assets\amd64\manifest.json"
+        if ((Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $wrk) -and (Test-Path -LiteralPath $krn) -and (Test-Path -LiteralPath $ast)) {
+            return (Resolve-Path -LiteralPath $c).Path
+        }
+    }
+    foreach ($c in $autoCandidates | Select-Object -Unique) {
+        if (-not $c) { continue }
+        $exe = Join-Path $c "chrix.exe"
+        $wrk = Join-Path $c "worker\Chrix.Worker.exe"
+        $krn = Join-Path $c "x64\chrix-kernel.dll"
+        if ((Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $wrk) -and (Test-Path -LiteralPath $krn)) {
+            return (Resolve-Path -LiteralPath $c).Path
+        }
+    }
+    throw "Bootable Chrix amd64 runtime not found (need chrix.exe, worker\Chrix.Worker.exe, and x64\chrix-kernel.dll). Build first with: .\tools\chrix-build.ps1 -WithNetwork -Out .work\p32-rt"
 }
 
 function Resolve-ChrixAssets {
@@ -672,6 +696,8 @@ function Resolve-ChrixAssets {
     if ($env:CHRIX_ASSETS) { $candidates += $env:CHRIX_ASSETS }
     $candidates += @(
         (Join-Path $RtRoot "assets\amd64\manifest.json"),
+        (Join-Path $RepoRoot ".work\product-v1\merge-v326\rc14p\assets\amd64\manifest.json"),
+        (Join-Path $RepoRoot ".work\core-m1\final-package\assets\amd64\manifest.json"),
         (Join-Path $RepoRoot ".work\f12-assets\manifest.json"),
         (Join-Path $RepoRoot ".work\f01-assets\manifest.json"),
         (Join-Path $RepoRoot ".work\w13-aot\amd64-assets-git\manifest.json"),
@@ -941,9 +967,12 @@ $chrixExe = Join-Path $rtRoot "chrix.exe"
 $env:CHRIX_RUNTIME = Join-Path $rtRoot "worker"
 $env:CHRIX_ASSETS = Resolve-ChrixAssets -Explicit $Assets -RtRoot $rtRoot
 
+$chrixHelpText = (& $chrixExe --help 2>&1 | Out-String)
+$usesChrixDaemon = ($chrixHelpText -match '\bchrix daemon\b')
+
 $hostInfo = (& $chrixExe host-info | ConvertFrom-Json)
 if ($LASTEXITCODE -ne 0) { throw "chrix host-info failed (exit $LASTEXITCODE)" }
-$useAdminOptIn = [bool]($AdminOptIn -or $hostInfo.IsElevated)
+$useAdminOptIn = [bool]($AdminOptIn -or (-not $usesChrixDaemon -and $hostInfo.IsElevated))
 
 if ($forwardSpec.HasPrivilegedPorts -and (-not $hostInfo.IsElevated -or -not $useAdminOptIn)) {
     throw "Forwarding privileged host ports (<1024) requires an elevated Windows Terminal session with --admin-opt-in."
@@ -999,8 +1028,8 @@ if (-not $shareBound -and $effectiveShare) {
 $startArgsPreview = @("start", $EnvName, $Mode, "--cpus", "$Cpus", "--ram", "$Ram", "--disk-cache", $DiskCache)
 if ($Systemd) { $startArgsPreview += @("--init", "systemd") }
 if ($useAdminOptIn) { $startArgsPreview += "--admin-opt-in" }
-if ($hostInfo.HasLargePagePrivilege) { $startArgsPreview += "--large-pages" }
-if ($hostInfo.HasIncreaseBasePriorityPrivilege -or $hostInfo.IsElevated) { $startArgsPreview += @("--priority", "above-normal") }
+if (-not $usesChrixDaemon -and $hostInfo.HasLargePagePrivilege) { $startArgsPreview += "--large-pages" }
+if (-not $usesChrixDaemon -and ($hostInfo.HasIncreaseBasePriorityPrivilege -or $hostInfo.IsElevated)) { $startArgsPreview += @("--priority", "above-normal") }
 if (-not $effectiveOffline) { $startArgsPreview += "--net-fast" }
 if ($AllowNonLoopbackForward) { $startArgsPreview += "--allow-non-loopback-forward" }
 if ($egressPolicyFull) { $startArgsPreview += @("--egress-policy", $egressPolicyFull) }
