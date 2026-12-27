@@ -42,9 +42,11 @@ internal static class Program
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_hot_capture_aotstate(uint vcpu,[Out] byte[] dst,uint cap);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_hot_copy_vcpu_state(uint vcpu,[Out] byte[] dst,uint cap);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_hot_copy_packet(uint vcpu,[Out] byte[] dst,uint cap);
+    [DllImport(Shim,ExactSpelling=true)]static extern int g3_live_prepare_bitmaps(ulong[] ramBits,uint ramBitCount,ulong kernelBits);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_live_prepare(nint ram,nint kernel);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_live_resume();
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_live_seal();
+    [DllImport(Shim,ExactSpelling=true)]static extern int g3_live_free_map_meta([Out] ulong[] out2);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_live_chunk(uint bank,ulong off,[Out] byte[] bytes,uint count);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_hot_ram_meta([Out] ulong[] meta,uint count);
     [DllImport(Shim,ExactSpelling=true)]static extern long g3_hot_dma_epoch();
@@ -205,11 +207,27 @@ internal static class Program
         using WorkerEvents? evs=meter!=null?new WorkerEvents(events!, (int)cpus,meter):null;
         using var meterThreads=meter!=null?new CountdownEvent((int)cpus-1):null;
         if(live!=null){
-            byte[] init=live.Call(LiveWire.Prepare);
+            byte[] init=live.Call(LiveWire.Prepare,payload:[1]);
             if(init.Length<16)return 252;
             nint ram=(nint)BinaryPrimitives.ReadInt64LittleEndian(init),kernel=(nint)BinaryPrimitives.ReadInt64LittleEndian(init.AsSpan(8));
             if((ram==0)!=(kernel==0)||(ram==0&&init.Length!=16))return 252;
-            if(ram!=0&&(replay!=null||!HotSnapshot.TryParse(init.AsSpan(16),out image,out _)||image.RamMib!=mib||image.Cpus!=cpus||image.Machine!=machine))return 252;
+            if(ram!=0){
+                if(replay!=null||init.Length<20)return 252;
+                int stateLen=BinaryPrimitives.ReadInt32LittleEndian(init.AsSpan(16));
+                if(stateLen<=0||stateLen>LiveWire.MaxSnapshotBytes||20+stateLen>init.Length)return 252;
+                if(!HotSnapshot.TryParse(init.AsSpan(20,stateLen),out image,out _)||image.RamMib!=mib||image.Cpus!=cpus||image.Machine!=machine)return 252;
+                int bmOff=20+stateLen;
+                if(bmOff<init.Length){
+                    if(bmOff+4>init.Length)return 252;
+                    uint ramBits=BinaryPrimitives.ReadUInt32LittleEndian(init.AsSpan(bmOff));
+                    int ramWords=(int)((ramBits+63u)>>6);
+                    if(ramBits>8192u||bmOff+4+ramWords*8+8!=init.Length)return 252;
+                    ulong[] words=new ulong[ramWords];
+                    for(int wi=0;wi<ramWords;wi++)words[wi]=BinaryPrimitives.ReadUInt64LittleEndian(init.AsSpan(bmOff+4+wi*8));
+                    ulong kernelBits=BinaryPrimitives.ReadUInt64LittleEndian(init.AsSpan(bmOff+4+ramWords*8));
+                    if(g3_live_prepare_bitmaps(words,ramBits,kernelBits)!=1)return 252;
+                }
+            }
             if(g3_live_prepare(ram,kernel)!=1)throw new IOException("live section mapping unavailable");
         }
         int RunVcpuLoop(uint vcpuId,int rc)=>abi.IsAmd64?RunX64Vcpu(bs,vcpuId,rc,meter):RunArm64Vcpu(bs,vcpuId,rc);
@@ -379,7 +397,7 @@ internal static class Program
     sealed class HotRuntime(BootState bs)
     {
         internal void Poll(ResourceClient client,CancellationToken stop){
-            while(!stop.WaitHandle.WaitOne(25)){
+            while(!stop.WaitHandle.WaitOne(4)){
                 try{
                     byte[] request=client.Call(LiveWire.Poll);
                     if(request.Length==0)continue;
@@ -425,17 +443,30 @@ internal static class Program
                 if(g3_live_seal()!=LiveWire.KernelBytes||!Capture(out var data))throw new IOException("incomplete native state");
                 byte[] snapshot=HotSnapshot.Serialize(data);
                 client.Call(LiveWire.Begin,payload:[..request,..snapshot]);
-                byte[] chunk=new byte[LiveWire.Block],frame=new byte[LiveWire.MaxFrame];request.CopyTo(frame,0);
-                for(uint bank=0;bank<2;bank++){
-                    BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(4),bank);
-                    ulong end=bank==0?data.Ram.RamBytes:LiveWire.KernelBytes;
-                    for(ulong offset=0;offset<end;offset+=LiveWire.Block){
-                        int n=(int)Math.Min((ulong)LiveWire.Block,end-offset);
-                        if(g3_live_chunk(bank,offset,chunk,(uint)n)!=n)throw new IOException("live section changed");
-                        BinaryPrimitives.WriteUInt64LittleEndian(frame.AsSpan(8),offset);
-                        int used=chunk.AsSpan(0,n).ContainsAnyExcept((byte)0)?n:0;
-                        chunk.AsSpan(0,used).CopyTo(frame.AsSpan(16));
-                        client.CallSpanBody(LiveWire.Chunk,frame.AsSpan(0,16+used));
+                bool directCaptured=false;
+                ulong[] freeMeta=new ulong[2];
+                if(g3_live_free_map_meta(freeMeta)==1){
+                    Span<byte> fastCmd=stackalloc byte[24];
+                    request.CopyTo(fastCmd);
+                    BinaryPrimitives.WriteUInt32LittleEndian(fastCmd[4..],uint.MaxValue);
+                    BinaryPrimitives.WriteUInt64LittleEndian(fastCmd[8..],freeMeta[0]);
+                    BinaryPrimitives.WriteUInt64LittleEndian(fastCmd[16..],freeMeta[1]);
+                    byte[] fastReply=client.CallSpanBody(LiveWire.Chunk,fastCmd);
+                    directCaptured=fastReply.Length==1&&fastReply[0]==1;
+                }
+                if(!directCaptured){
+                    byte[] chunk=new byte[LiveWire.Block],frame=new byte[LiveWire.MaxFrame];request.CopyTo(frame,0);
+                    for(uint bank=0;bank<2;bank++){
+                        BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(4),bank);
+                        ulong end=bank==0?data.Ram.RamBytes:LiveWire.KernelBytes;
+                        for(ulong offset=0;offset<end;offset+=LiveWire.Block){
+                            int n=(int)Math.Min((ulong)LiveWire.Block,end-offset);
+                            if(g3_live_chunk(bank,offset,chunk,(uint)n)!=n)throw new IOException("live section changed");
+                            BinaryPrimitives.WriteUInt64LittleEndian(frame.AsSpan(8),offset);
+                            int used=chunk.AsSpan(0,n).ContainsAnyExcept((byte)0)?n:0;
+                            chunk.AsSpan(0,used).CopyTo(frame.AsSpan(16));
+                            client.CallSpanBody(LiveWire.Chunk,frame.AsSpan(0,16+used));
+                        }
                     }
                 }
                 if(g3_hot_parked_mask()!=expect||(ulong)g3_hot_dma_epoch()!=data.Ram.DmaEpoch)throw new IOException("lost pause barrier");

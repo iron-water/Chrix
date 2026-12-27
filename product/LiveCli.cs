@@ -68,11 +68,12 @@ internal static class LiveCli
             return Control.Request(pipe,operation,timeout.Token,pid).GetAwaiter().GetResult();
         }
         try{
+            int pollMs=10;
             while(Alive(child)&&!budget.IsCancellationRequested){
                 JsonElement? verified=null;
                 try{
                     var agent=Probe(new("daemon-run-id","agent-ready",Timeout:1),1500);
-                    if(agent.Exit!=0){budget.Token.WaitHandle.WaitOne(100);continue;}
+                    if(agent.Exit!=0){budget.Token.WaitHandle.WaitOne(pollMs);pollMs=pollMs<25?pollMs+5:50;continue;}
                     var status=Probe(new("live-status","status",Timeout:1),1600);
                     if(status.Exit==0){
                         var s=JsonSerializer.Deserialize<JsonElement>(Convert.FromBase64String(status.Base64));
@@ -86,7 +87,8 @@ internal static class LiveCli
                     publish?.Invoke();
                     return ready;
                 }
-                budget.Token.WaitHandle.WaitOne(100);
+                budget.Token.WaitHandle.WaitOne(pollMs);
+                pollMs=pollMs<25?pollMs+5:50;
             }
             cancellation.ThrowIfCancellationRequested();
             bool expired=Alive(child);

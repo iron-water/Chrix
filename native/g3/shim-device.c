@@ -190,7 +190,8 @@ static LONG CALLBACK chrix_commit_ram(EXCEPTION_POINTERS *fault) {
          * dispatch. Do not acknowledge an already protected or released page. */
         MEMORY_BASIC_INFORMATION info;
         if(VirtualQuery((void *)(base+off),&info,sizeof(info))==sizeof(info)&&
-           info.AllocationBase==(void *)base&&info.State==MEM_COMMIT&&info.Protect==PAGE_READWRITE)
+           (uintptr_t)info.AllocationBase>=base&&(uintptr_t)info.AllocationBase<base+g_reserved_size&&
+           info.State==MEM_COMMIT&&info.Protect==PAGE_READWRITE)
             return EXCEPTION_CONTINUE_EXECUTION;
     }
     return EXCEPTION_CONTINUE_SEARCH;

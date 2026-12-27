@@ -5,7 +5,7 @@ namespace Chrix.Product;
 internal static class Program
 {
     internal static string Runtime=>Path.GetFullPath(Environment.GetEnvironmentVariable("CHRIX_RUNTIME")??Path.Combine(AppContext.BaseDirectory,"worker"));
-    internal static string Hash(string file){using var f=File.OpenRead(file);return Convert.ToHexString(SHA256.HashData(f)).ToLowerInvariant();}
+    internal static string Hash(string file)=>DiskCopy.HashFile(file);
     static bool ParseDiskCache(string v)=>v switch{"durable"=>false,"unsafe"=>true,_=>throw new ArgumentException("disk-cache must be durable or unsafe")};
     static uint ParseAutoOrUint(string v,out bool isAuto){if(v.Equals("auto",StringComparison.OrdinalIgnoreCase)){isAuto=true;return 0u;}isAuto=false;return uint.Parse(v);}
     static EgressPolicyOptions? BuildEgressPolicy(string? policyFile,string? mode,List<string> allow,List<string> secrets,string? upstreamCa,bool? blockDirect){

@@ -120,6 +120,8 @@ internal static class Broker
             return svc.Value;
         }
         openedStream.Position = 0;
+        if (openedStream is FileStream fs)
+            return DiskCopy.SparseSha256(fs).Equals(expectedSha256, StringComparison.OrdinalIgnoreCase);
         return Convert.ToHexString(SHA256.HashData(openedStream)).Equals(expectedSha256, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -240,6 +242,8 @@ internal static class Broker
             : null;
 
         IBlock? roBlock = null; RangeBlock? rangeBlock = null;
+        FileStream? roLowerStream = null;
+        Task<bool>? lowerVerifyTask = null;
         try
         {
             if (p.RangeManifest != null && p.RangeUrl != null)
@@ -253,15 +257,16 @@ internal static class Broker
             }
             else if (p.Lower != null)
             {
-                var ro = new FileStream(p.Lower, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-                try
+                if (p.LowerHash == null) throw new InvalidDataException("root image digest mismatch");
+                roLowerStream = new FileStream(p.Lower, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+                string lowerPath = p.Lower, lowerHash = p.LowerHash;
+                FileStream roRef = roLowerStream;
+                lowerVerifyTask = Task.Run(() =>
                 {
-                    if (p.LowerHash == null || !VerifyImmutableDigest(p.Lower, ro, p.LowerHash, out bool lowerFast))
+                    if (!VerifyImmutableDigest(lowerPath, roRef, lowerHash, out bool lowerFast))
                         throw new InvalidDataException("root image digest mismatch");
-                    fastVerifyAny |= lowerFast;
-                    roBlock = new FileBlock(ro, true);
-                }
-                catch { ro.Dispose(); throw; }
+                    return lowerFast;
+                });
             }
 
             if (p.Upper != null && (Path.GetFileName(p.Upper) != "overlay.ext4" || File.GetAttributes(p.Upper).HasFlag(FileAttributes.ReparsePoint)))
@@ -274,11 +279,24 @@ internal static class Broker
                 Span<byte> sb = stackalloc byte[136]; rw.Position = 1024; rw.ReadExactly(sb);
                 if (rw.Length % 512 != 0 || sb[56] != 0x53 || sb[57] != 0xef || !sb.Slice(120, 12).SequenceEqual("chrix-g1-rw\0"u8))
                     throw new InvalidDataException("not a Chrix ext4 upper");
+                rw.Position = 0;
             }
+            var rwBlock = rw == null ? null : new FileBlock(rw, false, durable: !p.UnsafeDiskCache);
 
             replay?.CheckBoot(p, rw ?? throw new IOException("replay overlay required"));
             var host = p.HostResources;
             if (p.Live != null && (host != p.Live.Resources || control == null)) throw new InvalidDataException("live resource owner missing");
+            // Construct LiveSession BEFORE awaiting RuntimeOwner/lowerVerifyTask so bank verification
+            // (overlay.ext4, ram.bin, kernel.bin) overlaps 100% with AppContainer staging and squashfs hashing.
+            using var live = p.Live == null ? null : new LiveSession(p, p.Live, rw ?? throw new IOException("live overlay required"), rwBlock == null ? null : () => rwBlock.WriteSeq);
+            if (lowerVerifyTask != null)
+            {
+                bool lowerFast = lowerVerifyTask.GetAwaiter().GetResult();
+                lowerVerifyTask = null;
+                fastVerifyAny |= lowerFast;
+                roBlock = new FileBlock(roLowerStream!, true);
+                roLowerStream = null;
+            }
             using var share = p.Share == null ? null : new NinePShare(p.Share, p.ShareWrite);
             if (host?.Share is { } registered)
             {
@@ -405,11 +423,10 @@ internal static class Broker
                 using var rsp = warmRsp ?? new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable, 1024 * 1024);
                 warmCin = warmCout = warmReq = warmRsp = null;
 
-                using var live = p.Live == null ? null : new LiveSession(p, p.Live, rw ?? throw new IOException("live overlay required"));
                 var wayland = p.Wayland;
                 var audio = p.Audio;
                 var virgl = replay == null ? p.Virgl : null;
-                var session = new ResourceSession(roBlock, rw == null ? null : new FileBlock(rw, false, durable: !p.UnsafeDiskCache), share, epoch, control != null ? control.Service : b => b.AsSpan().SequenceEqual("G3-CONTROL-PING"u8) ? b : "DENY"u8.ToArray(), net, hostCmd != null ? hostCmd.DispatchGuest : null, shm != null ? b => shm.Handle(b, fromGuest: true) : null, p.Cpus, computeBridge != null ? computeBridge.DispatchGuest : null, live == null ? null : live.Service, engine == null ? null : engine.ServeRelay, engine != null ? engine.ServeShare : isolatedShares == null ? null : isolatedShares.Serve, wayland == null ? null : wayland.Dispatch, audio == null ? null : audio.Dispatch, telemetry == null ? null : telemetry.Worker, replay == null ? null : replay.Worker, virgl == null ? null : virgl.Dispatch);
+                var session = new ResourceSession(roBlock, rwBlock, share, epoch, control != null ? control.Service : b => b.AsSpan().SequenceEqual("G3-CONTROL-PING"u8) ? b : "DENY"u8.ToArray(), net, hostCmd != null ? hostCmd.DispatchGuest : null, shm != null ? b => shm.Handle(b, fromGuest: true) : null, p.Cpus, computeBridge != null ? computeBridge.DispatchGuest : null, live == null ? null : live.Service, engine == null ? null : engine.ServeRelay, engine != null ? engine.ServeShare : isolatedShares == null ? null : isolatedShares.Serve, wayland == null ? null : wayland.Dispatch, audio == null ? null : audio.Dispatch, telemetry == null ? null : telemetry.Worker, replay == null ? null : replay.Worker, virgl == null ? null : virgl.Dispatch);
                 if (hostCmd != null) session.OnRevokeHostCmd = hostCmd.RevokeAll;
                 if (shm != null) session.OnRevokeShm = shm.Revoke;
                 if (computeBridge != null) session.OnRevokeCompute = computeBridge.Revoke;
@@ -662,6 +679,8 @@ internal static class Broker
         }
         finally
         {
+            if (lowerVerifyTask != null) { try { _ = lowerVerifyTask.GetAwaiter().GetResult(); } catch { } }
+            roLowerStream?.Dispose();
             roBlock?.Dispose();
             if (coldOwnerTask != null)
             {

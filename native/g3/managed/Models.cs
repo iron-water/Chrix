@@ -52,9 +52,11 @@ internal interface IPipelinedBlock:IBlock
 internal sealed class FileBlock(FileStream f,bool ro,bool durable=true):IBlock
 {
     readonly long len=f.Length;
+    long writeSeq;
     public long Length=>len;public bool ReadOnly=>ro;
+    internal long WriteSeq=>Volatile.Read(ref writeSeq);
     public void Read(long at,Span<byte> b){int done=0;while(done<b.Length){int n=RandomAccess.Read(f.SafeFileHandle,b[done..],at+done);if(n==0)throw new EndOfStreamException();done+=n;}}
-    public void Write(long at,ReadOnlySpan<byte> b){if(ro)throw new UnauthorizedAccessException();RandomAccess.Write(f.SafeFileHandle,b,at);}
+    public void Write(long at,ReadOnlySpan<byte> b){if(ro)throw new UnauthorizedAccessException();Interlocked.Increment(ref writeSeq);RandomAccess.Write(f.SafeFileHandle,b,at);}
     public void Flush(){if(!ro&&durable)f.Flush(true);}public void Dispose()=>f.Dispose();
 }
 internal sealed class BlockDevice(IBlock store):Virtio(2,1,(1u<<1)|(1u<<2)|(1u<<6)|(1u<<9)|(store.ReadOnly?1u<<5:0))

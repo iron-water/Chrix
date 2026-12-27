@@ -460,6 +460,7 @@ internal static class DiskCopy
     const uint FsctlDuplicateExtentsToFile=0x00098344;
     const uint FsctlSetSparse=0x000900C4;
     const uint FsctlQueryAllocatedRanges=0x000940CF;
+    static readonly byte[] Zero1MiB=new byte[1<<20];
     [StructLayout(LayoutKind.Sequential)]struct Extents{internal nint Source;internal long From,To,Bytes;}
     [StructLayout(LayoutKind.Sequential)]struct FileRange{internal long Offset,Length;}
     [DllImport("kernel32.dll",SetLastError=true)]static extern bool DeviceIoControl(SafeFileHandle h,uint code,ref Extents data,int len,nint output,int outSize,out int got,nint overlapped);
@@ -467,10 +468,108 @@ internal static class DiskCopy
     [DllImport("kernel32.dll",SetLastError=true)]static extern bool DeviceIoControl(SafeFileHandle h,uint code,ref FileRange query,int inSize,[Out] FileRange[] ranges,int outSize,out int got,nint overlapped);
     [DllImport("kernel32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)]static extern bool GetDiskFreeSpaceW(string? root,out uint sectorsPerCluster,out uint bytesPerSector,out uint freeClusters,out uint totalClusters);
     [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]static extern bool SetFileValidData(SafeFileHandle hFile,long validDataLength);
+    [DllImport("chrix-job",ExactSpelling=true)]static extern int chrix_sha256_sparse_handle(SafeFileHandle file,ulong length,[Out] byte[] outSha32);
+    [DllImport("chrix-job",ExactSpelling=true)]static extern int chrix_sha256_copy_sparse(SafeFileHandle srcFile,SafeFileHandle dstFile,ulong length,int flushDst,[Out] byte[] outSha32);
     internal static bool TrySetFileValidData(SafeFileHandle handle,long length){
         if(!OperatingSystem.IsWindows()||length<=0)return false;
         if(!HostCapabilities.HasPrivilege("SeManageVolumePrivilege")||!HostCapabilities.TryEnablePrivilege("SeManageVolumePrivilege"))return false;
         return SetFileValidData(handle,length);
+    }
+    static void AppendZeros(IncrementalHash hash,long count){
+        while(count>0){
+            int step=(int)Math.Min(Zero1MiB.Length,count);
+            hash.AppendData(Zero1MiB,0,step);
+            count-=step;
+        }
+    }
+    static bool TryQueryAllocatedRanges(FileStream file,long len,out List<FileRange> result){
+        result=[];
+        if(!OperatingSystem.IsWindows()||len<(1L<<20))return false;
+        if(!File.GetAttributes(file.SafeFileHandle).HasFlag(FileAttributes.SparseFile))return false;
+        var ranges=new FileRange[256];
+        long pos=0;
+        while(pos<len){
+            var q=new FileRange{Offset=pos,Length=len-pos};
+            bool ok=DeviceIoControl(file.SafeFileHandle,FsctlQueryAllocatedRanges,ref q,Marshal.SizeOf<FileRange>(),ranges,ranges.Length*Marshal.SizeOf<FileRange>(),out int got,0);
+            int err=ok?0:Marshal.GetLastWin32Error();
+            if(!ok&&err!=234)return false; // 234 = ERROR_MORE_DATA
+            int cnt=got/Marshal.SizeOf<FileRange>();
+            if(cnt==0)break;
+            for(int i=0;i<cnt;i++){
+                var r=ranges[i];
+                if(r.Offset<pos||r.Length<=0||r.Offset>len-r.Length)return false;
+                result.Add(r);
+                pos=r.Offset+r.Length;
+            }
+            if(ok)break;
+        }
+        return true;
+    }
+    // Bit-identical SHA-256 using native SHA-NI zero-hole acceleration (with managed fallback).
+    internal static string SparseSha256(FileStream file){
+        long len=file.Length;
+        if(len==0){file.Position=0;return Convert.ToHexStringLower(SHA256.HashData(ReadOnlySpan<byte>.Empty));}
+        if(OperatingSystem.IsWindows()&&len>=(1L<<20)){
+            try{
+                if(file.CanWrite)file.Flush(false);
+                file.Position=0;
+                byte[] digest=new byte[32];
+                if(chrix_sha256_sparse_handle(file.SafeFileHandle,(ulong)len,digest)==1){
+                    file.Position=0;
+                    return Convert.ToHexStringLower(digest);
+                }
+            }catch(DllNotFoundException){}
+            catch(EntryPointNotFoundException){}
+        }
+        using var hash=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] buf=System.Buffers.ArrayPool<byte>.Shared.Rent(1<<20);
+        try{
+            if(TryQueryAllocatedRanges(file,len,out var ranges)){
+                long cursor=0;
+                foreach(var r in ranges){
+                    if(r.Offset>cursor)AppendZeros(hash,r.Offset-cursor);
+                    file.Position=r.Offset;
+                    long rem=r.Length;
+                    while(rem>0){
+                        int want=(int)Math.Min(buf.Length,rem);
+                        file.ReadExactly(buf.AsSpan(0,want));
+                        hash.AppendData(buf,0,want);
+                        rem-=want;
+                    }
+                    cursor=r.Offset+r.Length;
+                }
+                if(cursor<len)AppendZeros(hash,len-cursor);
+            }else{
+                file.Position=0;
+                long rem=len;
+                while(rem>0){
+                    int want=(int)Math.Min(buf.Length,rem);
+                    file.ReadExactly(buf.AsSpan(0,want));
+                    hash.AppendData(buf,0,want);
+                    rem-=want;
+                }
+            }
+            file.Position=0;
+            return Convert.ToHexStringLower(hash.GetHashAndReset());
+        }finally{System.Buffers.ArrayPool<byte>.Shared.Return(buf,clearArray:true);}
+    }
+    internal static string HashFile(string path){
+        using var f=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete);
+        return SparseSha256(f);
+    }
+    internal static (ulong[] Words,uint Bits) QueryNonZero1MiBBitmap(FileStream file,long length){
+        if(length<=0)return ([],0u);
+        uint bits=checked((uint)((length+(1L<<20)-1)>>20));
+        var words=new ulong[(bits+63u)>>6];
+        if(TryQueryAllocatedRanges(file,length,out var ranges)){
+            foreach(var r in ranges){
+                long first=r.Offset>>20,last=(r.Offset+r.Length-1)>>20;
+                for(long c=first;c<=last;c++)words[c>>6]|=1UL<<((int)c&63);
+            }
+        }else{
+            for(uint c=0;c<bits;c++)words[c>>6]|=1UL<<((int)c&63);
+        }
+        return (words,bits);
     }
     static long QueryClusterSize(string? path){
         if(!OperatingSystem.IsWindows()||string.IsNullOrEmpty(path))return 65536;
@@ -491,48 +590,110 @@ internal static class DiskCopy
         }
     }
     internal static string Copy(string src,string dst){using var s=new FileStream(src,FileMode.Open,FileAccess.Read,FileShare.Read);using var d=new FileStream(dst,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None);var result=Copy(s,d,QueryClusterSize(dst));d.Flush(true);return result;}
+    // Single-pass copy + bit-identical SHA-256: uses ReFS block-clone + SparseSha256 when supported,
+    // or NTFS FSCTL_QUERY_ALLOCATED_RANGES sparse copy + incremental SHA-256 with zero-hole skip.
+    internal static string CopyAndHash(FileStream s,FileStream d,out string sha256,bool flush=true,long clusterSize=65536){
+        long len=s.Length;
+        bool srcSparse=OperatingSystem.IsWindows()&&File.GetAttributes(s.SafeFileHandle).HasFlag(FileAttributes.SparseFile);
+        if(OperatingSystem.IsWindows()&&len>0){
+            var vol=HostCapabilities.InspectPathVolume(d.Name);
+            long effCluster=vol.ClusterBytes>0?vol.ClusterBytes:clusterSize;
+            if(vol.SupportsBlockClone&&len%effCluster==0&&
+               string.Equals(vol.VolumeRoot,HostCapabilities.InspectPathVolume(s.Name).VolumeRoot,StringComparison.OrdinalIgnoreCase)){
+                // ReFS FSCTL_DUPLICATE_EXTENTS_TO_FILE duplicates on-disk extents; flush any dirty
+                // Cache Manager pages in a writable source first so the clone is byte-identical.
+                if(s.CanWrite)s.Flush(true);
+                if(srcSparse)DeviceIoControl(d.SafeFileHandle,FsctlSetSparse,0,0,0,0,out _,0);
+                d.SetLength(len);
+                bool cloned=true;
+                long chunk=(1L<<30)&~(effCluster-1);
+                for(long off=0;off<len;){
+                    long n=Math.Min(chunk,len-off);
+                    var info=new Extents{Source=s.SafeFileHandle.DangerousGetHandle(),From=off,To=off,Bytes=n};
+                    if(!DeviceIoControl(d.SafeFileHandle,FsctlDuplicateExtentsToFile,ref info,Marshal.SizeOf<Extents>(),0,0,out _,0)){cloned=false;break;}
+                    off+=n;
+                }
+                if(cloned){
+                    if(flush)d.Flush(true);
+                    sha256=SparseSha256(d);
+                    return "block-clone";
+                }
+            }
+        }
+        if(OperatingSystem.IsWindows()&&len>=(1L<<20)){
+            try{
+                if(s.CanWrite)s.Flush(false);
+                s.Position=0;d.SetLength(0);d.Position=0;
+                byte[] digest=new byte[32];
+                if(chrix_sha256_copy_sparse(s.SafeFileHandle,d.SafeFileHandle,(ulong)len,flush?1:0,digest)==1){
+                    s.Position=0;d.Position=0;
+                    sha256=Convert.ToHexStringLower(digest);
+                    return "copy";
+                }
+            }catch(DllNotFoundException){}
+            catch(EntryPointNotFoundException){}
+        }
+        d.SetLength(0);d.Position=0;s.Position=0;
+        bool sparse=OperatingSystem.IsWindows()&&len>=(1L<<20)&&DeviceIoControl(d.SafeFileHandle,FsctlSetSparse,0,0,0,0,out _,0);
+        if(sparse)d.SetLength(len);
+        using var hash=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] buf=System.Buffers.ArrayPool<byte>.Shared.Rent(1<<20);
+        try{
+            if(sparse&&TryQueryAllocatedRanges(s,len,out var ranges)){
+                long cursor=0;
+                foreach(var r in ranges){
+                    if(r.Offset>cursor)AppendZeros(hash,r.Offset-cursor);
+                    s.Position=r.Offset;
+                    long off=r.Offset,end=r.Offset+r.Length;
+                    while(off<end){
+                        int want=(int)Math.Min(buf.Length,end-off);
+                        Span<byte> span=buf.AsSpan(0,want);
+                        s.ReadExactly(span);
+                        hash.AppendData(span);
+                        if(span.ContainsAnyExcept((byte)0)){d.Position=off;d.Write(span);}
+                        off+=want;
+                    }
+                    cursor=end;
+                }
+                if(cursor<len)AppendZeros(hash,len-cursor);
+            }else{
+                for(long off=0;off<len;){
+                    int want=(int)Math.Min(buf.Length,len-off);
+                    Span<byte> span=buf.AsSpan(0,want);
+                    s.ReadExactly(span);
+                    hash.AppendData(span);
+                    if(!sparse||span.ContainsAnyExcept((byte)0)){d.Position=off;d.Write(span);}
+                    off+=want;
+                }
+            }
+            if(flush)d.Flush(true);
+            sha256=Convert.ToHexStringLower(hash.GetHashAndReset());
+            return "copy";
+        }finally{System.Buffers.ArrayPool<byte>.Shared.Return(buf,clearArray:true);}
+    }
     // A freshly created template destination has no stale extents. Validate
     // the same bytes that we write and avoid rereading a dense GiB of zeros.
     internal static bool MaterializeTemplate(FileStream source, FileStream destination, string expected)
+        => MaterializeTemplate(source, destination, expected, out _);
+    internal static bool MaterializeTemplate(FileStream source, FileStream destination, string expected, out string backend)
     {
         if (source.Position != 0 || destination.Length != 0 || destination.Position != 0)
             throw new ArgumentException("Template copy requires a fresh destination and a rewound source.");
-        long length = source.Length;
+        long cluster = OperatingSystem.IsWindows() ? QueryClusterSize(destination.Name) : 65536;
         if (OperatingSystem.IsWindows())
         {
             var volume = HostCapabilities.InspectPathVolume(destination.Name);
             if (volume.SupportsBlockClone && volume.ClusterBytes > 0 &&
                 string.Equals(volume.VolumeRoot, HostCapabilities.InspectPathVolume(source.Name).VolumeRoot, StringComparison.OrdinalIgnoreCase))
             {
-                if (!Convert.ToHexStringLower(SHA256.HashData(source)).Equals(expected, StringComparison.OrdinalIgnoreCase)) return false;
+                if (!SparseSha256(source).Equals(expected, StringComparison.OrdinalIgnoreCase)) { backend = "block-clone"; return false; }
                 source.Position = 0;
-                Copy(source, destination, volume.ClusterBytes);
+                backend = Copy(source, destination, volume.ClusterBytes);
                 return true;
             }
         }
-        bool sparse = OperatingSystem.IsWindows() && length >= 1 << 20 &&
-            DeviceIoControl(destination.SafeFileHandle, FsctlSetSparse, 0, 0, 0, 0, out _, 0);
-        if (sparse) destination.SetLength(length);
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(1 << 20);
-        try
-        {
-            for (long offset = 0; offset < length;)
-            {
-                int count = (int)Math.Min(1 << 20, length - offset);
-                Span<byte> chunk = buffer.AsSpan(0, count);
-                source.ReadExactly(chunk);
-                hash.AppendData(chunk);
-                if (!sparse || chunk.ContainsAnyExcept((byte)0))
-                {
-                    destination.Position = offset;
-                    destination.Write(chunk);
-                }
-                offset += count;
-            }
-            return Convert.ToHexStringLower(hash.GetHashAndReset()).Equals(expected, StringComparison.OrdinalIgnoreCase);
-        }
-        finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
+        backend = CopyAndHash(source, destination, out string actual, flush: false, clusterSize: cluster);
+        return actual.Equals(expected, StringComparison.OrdinalIgnoreCase);
     }
     internal static string Copy(FileStream s,FileStream d,long clusterSize=65536){
         bool cloned=false;long len=s.Length;

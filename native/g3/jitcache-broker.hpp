@@ -681,27 +681,50 @@ static inline bool consume_misses(PreparedCache &jc, BackgroundState &bg, bool f
         }
         if (!idOk && !final) bg.disabled = true;
         if (idOk) {
-            std::unordered_map<Key, uint32_t, KeyHash> keyToRecOff;
-            std::vector<Key> keysOrdered;
-            std::vector<uint8_t> recStream;
-            recStream.reserve(4u * 1024u * 1024u);
-
             std::filesystem::path dirPath(jc.cacheDir);
             std::wstring curLatest;
             uint64_t curSeq = 0;
             find_latest_cache(dirPath, jc.buildTag, curLatest, curSeq);
 
-            std::vector<uint8_t> oldBlob;
+            /* Map the existing cache blob read-only instead of copying up to 192 MiB into private heap. */
+            struct MappedRo {
+                HANDLE hf = INVALID_HANDLE_VALUE;
+                HANDLE hm = nullptr;
+                const uint8_t *view = nullptr;
+                size_t size = 0;
+                void close() {
+                    if (view) { UnmapViewOfFile(view); view = nullptr; }
+                    if (hm) { CloseHandle(hm); hm = nullptr; }
+                    if (hf != INVALID_HANDLE_VALUE) { CloseHandle(hf); hf = INVALID_HANDLE_VALUE; }
+                    size = 0;
+                }
+                ~MappedRo() { close(); }
+                bool open(const std::wstring &p, uint32_t maxBytes) {
+                    hf = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    if (hf == INVALID_HANDLE_VALUE) return false;
+                    LARGE_INTEGER sz{};
+                    if (!GetFileSizeEx(hf, &sz) || sz.QuadPart < static_cast<LONGLONG>(sizeof(JitCacheHdr)) ||
+                        sz.QuadPart > static_cast<LONGLONG>(maxBytes)) return false;
+                    hm = CreateFileMappingW(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
+                    if (!hm) return false;
+                    view = static_cast<const uint8_t *>(MapViewOfFile(hm, FILE_MAP_READ, 0, 0, static_cast<SIZE_T>(sz.QuadPart)));
+                    if (!view) return false;
+                    size = static_cast<size_t>(sz.QuadPart);
+                    return true;
+                }
+            } oldMap;
+
             JitCacheHdr oldHdr{};
             bool oldOk = false;
             if (!curLatest.empty()) {
-                if (!read_file_bounded(curLatest, oldBlob, CHRIX_JITCACHE_MAX_BYTES)) {
+                if (!oldMap.open(curLatest, CHRIX_JITCACHE_MAX_BYTES)) {
                     jitc_note(JITC_R_DISCARD_IO);
                 } else {
                     unsigned orc = JITC_SIZE;
-                    if (oldBlob.size() >= sizeof(JitCacheHdr)) {
-                        std::memcpy(&oldHdr, oldBlob.data(), sizeof(oldHdr));
-                        orc = jitc_check_header(&oldHdr, oldBlob.size(), jc.buildTag);
+                    if (oldMap.size >= sizeof(JitCacheHdr)) {
+                        std::memcpy(&oldHdr, oldMap.view, sizeof(oldHdr));
+                        orc = jitc_check_header(&oldHdr, oldMap.size, jc.buildTag);
                     }
                     if (orc != JITC_OK) {
                         jitc_note(jitc_reason_for_status(orc));
@@ -712,62 +735,6 @@ static inline bool consume_misses(PreparedCache &jc, BackgroundState &bg, bool f
                         oldOk = true;
                     }
                 }
-            }
-            if (oldOk) {
-                const auto *oldSlots = reinterpret_cast<const JitCacheSlot *>(oldBlob.data() + sizeof(JitCacheHdr));
-                uint64_t maxOldKeys = (std::min<uint64_t>)(oldHdr.n_records, oldHdr.n_slots);
-                keyToRecOff.reserve(static_cast<size_t>((std::min<uint64_t>)(maxOldKeys * 2u + nEntries + 64u, 1u << 20)));
-                for (uint32_t s = 0; s < oldHdr.n_slots; ++s) {
-                    const JitCacheSlot &sl = oldSlots[s];
-                    if (sl.rec_off == 0) continue;
-                    if (sl.off >= 4096u || (sl.flags & ~15u) != 0u) {
-                        jc.discarded++;
-                        jitc_note(JITC_R_DISCARD_SLOT);
-                        continue;
-                    }
-                    /* Structural + checksum validation of the old record, then identity and key binding:
-                     * only records that provably belong to this DLL and this slot key are carried over. */
-                    const JitTplHdr *th = jitcache_validate_tpl(oldBlob.data(), oldHdr.recs_off, oldHdr.total_bytes, sl.rec_off);
-                    if (!th) {
-                        jc.discarded++;
-                        jitc_note(JITC_R_DISCARD_RECORD);
-                        continue;
-                    }
-                    if (th->rec_bytes < sizeof(JitTplHdr) || (th->rec_bytes & 7u) != 0u) {
-                        jc.discarded++;
-                        jitc_note(JITC_R_DISCARD_RECORD);
-                        continue;
-                    }
-                    if (!jitc_identity_valid(&th->identity) || !jitc_identity_equal(&th->identity, &curIdentity)) {
-                        jc.discarded++;
-                        jitc_note(JITC_R_DISCARD_IDENTITY);
-                        continue;
-                    }
-                    if (!jitc_matches_key(th, sl.h, sl.off, sl.flags)) {
-                        jc.discarded++;
-                        jitc_note(JITC_R_DISCARD_RECORD_KEY);
-                        continue;
-                    }
-                    if (static_cast<uint64_t>(recStream.size()) + th->rec_bytes > CHRIX_JITCACHE_MAX_BYTES) {
-                        jc.discarded++;
-                        jitc_note(JITC_R_DISCARD_CAP);
-                        continue;
-                    }
-                    Key k{{sl.h[0], sl.h[1], sl.h[2], sl.h[3]}, sl.off, sl.flags};
-                    if (keyToRecOff.find(k) == keyToRecOff.end()) {
-                        uint32_t dstOff = static_cast<uint32_t>(recStream.size());
-                        recStream.insert(recStream.end(), oldBlob.data() + sl.rec_off, oldBlob.data() + sl.rec_off + th->rec_bytes);
-                        keyToRecOff.emplace(k, dstOff);
-                        keysOrdered.push_back(k);
-                        jc.carried++;
-                        jitc_note(JITC_R_CARRY_RECORD);
-                    } else {
-                        jc.discarded++;
-                        jitc_note(JITC_R_DISCARD_DUPLICATE);
-                    }
-                }
-            } else {
-                keyToRecOff.reserve(nEntries * 2u + 64u);
             }
 
             /* Snapshot the raw 4 KiB guest page bytes once into trusted Broker memory and
@@ -798,14 +765,154 @@ static inline bool consume_misses(PreparedCache &jc, BackgroundState &bg, bool f
                 bg.pagesHashed = pagesAvail;
             }
 
-            std::vector<uint8_t> tplScratch(65536u);
-            uint32_t added = 0;
             uint32_t consumed = bg.entriesConsumed;
             uint32_t limit = nEntries;
             if (!final) {
                 uint64_t capLimit = static_cast<uint64_t>(consumed) + static_cast<uint64_t>(maxEntries ? maxEntries : 1u);
                 if (capLimit < static_cast<uint64_t>(limit)) limit = static_cast<uint32_t>(capLimit);
             }
+
+            /* O(1) read-only pre-scan before carrying 192 MiB of old records into heap:
+             * if every pending miss is already validly present in oldMap (or oldMap is
+             * already at the 192 MiB ceiling), avoid 300-550 MiB of pointless Broker heap
+             * allocation and multi-second full-blob re-validation. */
+            bool skipMerge = false;
+            if (oldOk) {
+                const auto *oldSlots = reinterpret_cast<const JitCacheSlot *>(oldMap.view + sizeof(JitCacheHdr));
+                const uint32_t slotMask = oldHdr.n_slots - 1u;
+                auto hasValidSlot = [&](const uint64_t sh[4], uint16_t off, uint16_t flags) -> bool {
+                    uint32_t idx = static_cast<uint32_t>(jitc_slot_hash(sh, off, flags)) & slotMask;
+                    for (uint32_t probe = 0; probe < oldHdr.n_slots; ++probe) {
+                        const JitCacheSlot &sl = oldSlots[idx];
+                        if (sl.rec_off == 0) return false;
+                        if (sl.off == off && sl.flags == flags && std::memcmp(sl.h, sh, 32u) == 0) {
+                            const JitTplHdr *th = jitcache_validate_tpl(oldMap.view, oldHdr.recs_off, oldHdr.total_bytes, sl.rec_off);
+                            return th != nullptr && th->rec_bytes >= sizeof(JitTplHdr) && (th->rec_bytes & 7u) == 0u &&
+                                   jitc_identity_valid(&th->identity) && jitc_identity_equal(&th->identity, &curIdentity) &&
+                                   jitc_matches_key(th, sl.h, sl.off, sl.flags);
+                        }
+                        idx = (idx + 1u) & slotMask;
+                    }
+                    return false;
+                };
+                bool hasNewMiss = false;
+                uint32_t scanned = consumed;
+                for (uint32_t ei = consumed; ei < limit; ++ei) {
+                    JitMissEntry me;
+                    std::memcpy(&me, &mh->entries[ei], sizeof(me));
+                    if (me.page_idx >= pagesAvail) {
+                        if (!final && me.page_idx < CHRIX_JITMISS_MAX_PAGES) break;
+                        scanned = ei + 1u;
+                        continue;
+                    }
+                    if (me.off >= 4096u || (me.flags & ~15u) != 0u) {
+                        scanned = ei + 1u;
+                        continue;
+                    }
+                    const uint64_t *sh = &bg.pageSha[static_cast<size_t>(me.page_idx) * 4u];
+                    if (!hasValidSlot(sh, me.off, me.flags)) {
+                        hasNewMiss = true;
+                        break;
+                    }
+                    scanned = ei + 1u;
+                }
+                if (!hasNewMiss) {
+                    for (uint32_t ei = consumed; ei < scanned; ++ei) {
+                        JitMissEntry me;
+                        std::memcpy(&me, &mh->entries[ei], sizeof(me));
+                        jc.discarded++;
+                        if (me.page_idx >= pagesAvail || me.off >= 4096u) jitc_note(JITC_R_DISCARD_ENTRY);
+                        else if ((me.flags & ~15u) != 0u) jitc_note(JITC_R_DISCARD_FLAGS);
+                        else jitc_note(JITC_R_DISCARD_DUPLICATE);
+                    }
+                    consumed = scanned;
+                    bg.entriesConsumed = consumed;
+                    if (final && jc.commitReason == JITC_R_NONE) {
+                        jc.commitReason = JITC_R_NO_CHANGE;
+                        jitc_note(JITC_R_NO_CHANGE);
+                    }
+                    if (bg.entriesConsumed > startConsumed) {
+                        bg.lastReason = JITC_R_NO_CHANGE;
+                        progressed = true;
+                    }
+                    skipMerge = true;
+                } else if (static_cast<uint64_t>(oldHdr.total_bytes) + 65536u > CHRIX_JITCACHE_MAX_BYTES) {
+                    jitc_note(JITC_R_DISCARD_CAP);
+                    if (!final) bg.disabled = true;
+                    else if (jc.commitReason == JITC_R_NONE) {
+                        jc.commitReason = JITC_R_NO_CHANGE;
+                        jitc_note(JITC_R_NO_CHANGE);
+                    }
+                    skipMerge = true;
+                }
+            }
+
+            if (!skipMerge) {
+            std::unordered_map<Key, uint32_t, KeyHash> keyToRecOff;
+            std::vector<Key> keysOrdered;
+            std::vector<uint8_t> recStream;
+            recStream.reserve(4u * 1024u * 1024u);
+
+            if (oldOk) {
+                const auto *oldSlots = reinterpret_cast<const JitCacheSlot *>(oldMap.view + sizeof(JitCacheHdr));
+                uint64_t maxOldKeys = (std::min<uint64_t>)(oldHdr.n_records, oldHdr.n_slots);
+                keyToRecOff.reserve(static_cast<size_t>((std::min<uint64_t>)(maxOldKeys * 2u + nEntries + 64u, 1u << 20)));
+                for (uint32_t s = 0; s < oldHdr.n_slots; ++s) {
+                    const JitCacheSlot &sl = oldSlots[s];
+                    if (sl.rec_off == 0) continue;
+                    if (sl.off >= 4096u || (sl.flags & ~15u) != 0u) {
+                        jc.discarded++;
+                        jitc_note(JITC_R_DISCARD_SLOT);
+                        continue;
+                    }
+                    /* Structural + checksum validation of the old record, then identity and key binding:
+                     * only records that provably belong to this DLL and this slot key are carried over. */
+                    const JitTplHdr *th = jitcache_validate_tpl(oldMap.view, oldHdr.recs_off, oldHdr.total_bytes, sl.rec_off);
+                    if (!th) {
+                        jc.discarded++;
+                        jitc_note(JITC_R_DISCARD_RECORD);
+                        continue;
+                    }
+                    if (th->rec_bytes < sizeof(JitTplHdr) || (th->rec_bytes & 7u) != 0u) {
+                        jc.discarded++;
+                        jitc_note(JITC_R_DISCARD_RECORD);
+                        continue;
+                    }
+                    if (!jitc_identity_valid(&th->identity) || !jitc_identity_equal(&th->identity, &curIdentity)) {
+                        jc.discarded++;
+                        jitc_note(JITC_R_DISCARD_IDENTITY);
+                        continue;
+                    }
+                    if (!jitc_matches_key(th, sl.h, sl.off, sl.flags)) {
+                        jc.discarded++;
+                        jitc_note(JITC_R_DISCARD_RECORD_KEY);
+                        continue;
+                    }
+                    if (static_cast<uint64_t>(recStream.size()) + th->rec_bytes > CHRIX_JITCACHE_MAX_BYTES) {
+                        jc.discarded++;
+                        jitc_note(JITC_R_DISCARD_CAP);
+                        continue;
+                    }
+                    Key k{{sl.h[0], sl.h[1], sl.h[2], sl.h[3]}, sl.off, sl.flags};
+                    if (keyToRecOff.find(k) == keyToRecOff.end()) {
+                        uint32_t dstOff = static_cast<uint32_t>(recStream.size());
+                        recStream.insert(recStream.end(), oldMap.view + sl.rec_off, oldMap.view + sl.rec_off + th->rec_bytes);
+                        keyToRecOff.emplace(k, dstOff);
+                        keysOrdered.push_back(k);
+                        jc.carried++;
+                        jitc_note(JITC_R_CARRY_RECORD);
+                    } else {
+                        jc.discarded++;
+                        jitc_note(JITC_R_DISCARD_DUPLICATE);
+                    }
+                }
+            } else {
+                keyToRecOff.reserve(nEntries * 2u + 64u);
+            }
+            oldMap.close();
+
+            std::vector<uint8_t> tplScratch(65536u);
+            uint32_t added = 0;
             bool capHit = false;
             for (uint32_t ei = consumed; ei < limit; ++ei) {
                 JitMissEntry me;
@@ -1031,6 +1138,7 @@ static inline bool consume_misses(PreparedCache &jc, BackgroundState &bg, bool f
             else if (attemptedWrite) bg.lastReason = JITC_R_WRITE_FAILED;
             else if (consumed > startConsumed) bg.lastReason = JITC_R_NO_CHANGE;
             if (bg.entriesConsumed > startConsumed || wroteOk) progressed = true;
+            }
         }
         FreeLibrary(hAot);
     }

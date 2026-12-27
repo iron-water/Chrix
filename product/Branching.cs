@@ -1117,7 +1117,7 @@ internal static class Branching
         if(!fork&&HotMachineStore.IsPrivate(Workspace.ExistingDir(parent.Name),label))throw new FileNotFoundException("live checkpoint not found");
         var loaded=HotMachineStore.Load(parent,label);
         var origin=new LiveOrigin(parent.Name,parent.Id,label,loaded.EnvelopeSha,fork,allocateOnConflict);
-        var image=HotMachineStore.OpenRestore(parent,origin);
+        var image=HotMachineStore.OpenRestore(parent,origin,loaded);
         var m=image.Record;
         var meta=Workspace.New(target,m.RootSha,"restricted",null,false,[]) with{
             Architecture=m.Architecture,DefaultRam=m.RamMiB,DefaultCpus=m.Cpus,Lightweight=parent.Lightweight,Live=true,Network=image.Network,
@@ -1125,13 +1125,23 @@ internal static class Branching
         if(image.Network&&!parent.Network)throw new UnauthorizedAccessException("source network authorization was retired");
         string final=Workspace.Dir(target),stage=Workspace.Stage(final),backend;
         LiveTicket ticket;
+        bool ephemeralFork=fork&&HotMachineStore.IsPrivate(Workspace.ExistingDir(parent.Name),label);
         try{
-            using(var src=HotMachineStore.OpenBank(Path.Combine(image.Directory,"overlay.ext4"),m.DiskBytes,m.DiskSha))
-            using(var dst=new FileStream(Path.Combine(stage,"overlay.ext4"),FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None)){
-                backend=DiskCopy.Copy(src,dst);dst.Flush(true);
+            string srcOverlay=Path.Combine(image.Directory,"overlay.ext4"),dstOverlay=Path.Combine(stage,"overlay.ext4");
+            if(ephemeralFork){
+                HotMachineStore.RejectLink(srcOverlay);
+                if(new FileInfo(srcOverlay).Length!=m.DiskBytes)throw new InvalidDataException("ephemeral live overlay length mismatch");
+                File.Move(srcOverlay,dstOverlay);
+                backend=m.Backend;
+            }else{
+                using var src=HotMachineStore.OpenOwnedFile(srcOverlay);
+                if(src.Length!=m.DiskBytes)throw new InvalidDataException("machine bank digest mismatch: overlay.ext4");
+                using var dst=new FileStream(dstOverlay,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None);
+                if(!DiskCopy.MaterializeTemplate(src,dst,m.DiskSha,out backend))throw new InvalidDataException("machine bank digest mismatch: overlay.ext4");
+                dst.Flush(true);
                 if(dst.Length!=m.DiskBytes)throw new IOException("short live overlay clone");
             }
-            Workspace.CheckExt4Superblock(Path.Combine(stage,"overlay.ext4"));
+            Workspace.CheckExt4Superblock(dstOverlay);
             var branch=new BranchRecord(RecordVersion,target,parent.Name,parent.Id,"live",label,"live-"+target,
                 meta.Architecture,m.RootSha,m.DiskBytes,null,backend,DateTime.UtcNow.ToString("O"));
             Workspace.Write(Path.Combine(stage,"environment.json"),meta);

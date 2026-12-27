@@ -42,7 +42,7 @@ internal static class HotMachineStore
     }
     [DllImport("kernel32.dll",EntryPoint="CreateFileW",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)]
     static extern SafeFileHandle OpenFile(string path,uint access,uint share,nint attributes,uint disposition,uint flags,nint template);
-    static FileStream OpenOwnedFile(string path){
+    internal static FileStream OpenOwnedFile(string path){
         const uint read=0x80000000,openExisting=3,openReparsePoint=0x00200000;
         var handle=OpenFile(path,read,(uint)(FileShare.Read|FileShare.Delete),0,openExisting,openReparsePoint,0);
         try{
@@ -59,16 +59,16 @@ internal static class HotMachineStore
         if(input.ReadByte()!=-1)throw new InvalidDataException("machine state changed while reading");
         return bytes;
     }
-    internal static void Write(string dir,string file,byte[] bytes){
+    internal static void Write(string dir,string file,byte[] bytes,bool flush=true){
         using var f=new FileStream(Path.Combine(dir,file),FileMode.CreateNew,FileAccess.Write,FileShare.None);
-        f.Write(bytes);f.Flush(true);
+        f.Write(bytes);if(flush)f.Flush(true);
     }
-    internal static void Seal(string dir,LiveMetadata metadata){
+    internal static void Seal(string dir,LiveMetadata metadata,bool flush=true){
         metadata.Validate();
         var bytes=JsonSerializer.SerializeToUtf8Bytes(metadata,LiveMetadata.Json);
         if(bytes.Length>LiveMetadata.MaxBytes)throw new InvalidDataException("live metadata exceeds its byte limit");
-        Write(dir,"machine.json",bytes);
-        Write(dir,"machine.seal",SecretVault.ProtectDpapi(LiveMetadata.SealDigest(bytes)));
+        Write(dir,"machine.json",bytes,flush);
+        Write(dir,"machine.seal",SecretVault.ProtectDpapi(LiveMetadata.SealDigest(bytes)),flush);
     }
     internal static HotMachineRecord Load(Instance source,string label){
         string env=Workspace.ExistingDir(source.Name),dir=PathFor(env,label);
@@ -100,8 +100,8 @@ internal static class HotMachineStore
             throw new InvalidDataException("live image identity mismatch");
         return m with{EnvelopeSha=Convert.ToHexStringLower(sha)};
     }
-    internal static LiveRestore OpenRestore(Instance source,LiveOrigin origin){
-        var record=Load(source,origin.Label);
+    internal static LiveRestore OpenRestore(Instance source,LiveOrigin origin,HotMachineRecord? preloaded=null){
+        var record=preloaded??Load(source,origin.Label);
         if(origin.Parent!=source.Name||origin.ParentId!=source.Id||record.EnvelopeSha!=origin.EnvelopeSha)
             throw new InvalidDataException("live source checkpoint binding changed");
         string dir=PathFor(Workspace.ExistingDir(source.Name),origin.Label);
@@ -123,7 +123,7 @@ internal static class HotMachineStore
     internal static FileStream OpenBank(string path,long length,string digest){
         var file=OpenOwnedFile(path);
         try{
-            if(file.Length!=length||Convert.ToHexStringLower(SHA256.HashData(file))!=digest)throw new InvalidDataException("machine bank digest mismatch: "+Path.GetFileName(path));
+            if(file.Length!=length||DiskCopy.SparseSha256(file)!=digest)throw new InvalidDataException("machine bank digest mismatch: "+Path.GetFileName(path));
             file.Position=0;return file;
         }catch{file.Dispose();throw;}
     }
@@ -155,25 +155,79 @@ internal sealed record LiveBoot(Instance Guest,LiveResources Resources)
 internal sealed class LiveSession:IDisposable
 {
     [DllImport("chrix-job",ExactSpelling=true)]static extern nint chrix_live_read_view(nint job,SafeMemoryMappedFileHandle section);
+    [DllImport("chrix-job",ExactSpelling=true)]static extern int chrix_live_capture_banks(
+        nint job,ulong heapOrigin,ulong ramBase,ulong ramBytes,ulong kernelBase,ulong kernelBytes,
+        ulong freeMapVa,ulong freeBits,SafeFileHandle ramFile,SafeFileHandle kernelFile,
+        [Out] byte[] outRamSha32,[Out] byte[] outKernelSha32);
     [DllImport("kernel32.dll",SetLastError=true)]static extern bool DeviceIoControl(SafeFileHandle h,uint code,nint p,int n,nint q,int m,out int used,nint async);
+    sealed class PreVerifiedBanks(FileStream ram,FileStream kernel,ulong[] ramBitmap,uint ramBits,ulong kernelBitmap):IDisposable
+    {
+        internal FileStream? Ram=ram,Kernel=kernel;
+        internal readonly ulong[] RamBitmap=ramBitmap;
+        internal readonly uint RamBits=ramBits;
+        internal readonly ulong KernelBitmap=kernelBitmap;
+        public void Dispose(){Ram?.Dispose();Ram=null;Kernel?.Dispose();Kernel=null;}
+    }
     readonly BootPlan plan;
     readonly LiveBoot live;
     readonly FileStream disk;
+    readonly Func<long>? getDiskWriteSeq;
     readonly string kernelSha,shimSha;
+    readonly Task<PreVerifiedBanks>? preVerify;
     readonly object gate=new();
     nint job;
     uint workerPid;
     bool prepared,ready,disposed;
     uint seq;
     Capture? capture;
-    internal LiveSession(BootPlan plan,LiveBoot live,FileStream disk){
+    internal LiveSession(BootPlan plan,LiveBoot live,FileStream disk,Func<long>? getDiskWriteSeq=null){
         if(plan.Arch!=live.Guest.Architecture)throw new InvalidDataException("live launch architecture mismatch");
-        this.plan=plan;this.live=live;this.disk=disk;
+        this.plan=plan;this.live=live;this.disk=disk;this.getDiskWriteSeq=getDiskWriteSeq;
         // Match the native runtime owner: x64/ for amd64, worker/ for arm64, or an explicit slot kernel.
         string runtime=Path.GetFullPath(plan.Runtime);
         string kernel=plan.KernelPath??Path.Combine(plan.Arch=="amd64"
             ?Path.Combine(Path.GetDirectoryName(runtime)!,"x64"):runtime,"chrix-kernel.dll");
         kernelSha=Program.Hash(kernel);shimSha=Program.Hash(Path.Combine(runtime,"chrix-device-shim.dll"));
+        if(live.Resources.Restore is {} restored){
+            preVerify=Task.Run(()=>PreVerifyBanks(restored));
+        }
+    }
+    PreVerifiedBanks PreVerifyBanks(LiveRestore restored){
+        var m=restored.Record;
+        if(m.Architecture!=plan.Arch)throw new InvalidDataException("live image architecture mismatch");
+        if(m.KernelSha!=kernelSha||m.ShimSha!=shimSha||m.InitrdSha!=plan.Digest||m.RootSha!=live.Guest.RootSha||m.RamMiB!=plan.Ram||m.Cpus!=plan.Cpus||disk.Length!=m.DiskBytes)
+            throw new IOException("different live runtime, disk or topology");
+        var dir=restored.Directory;
+        var diskTask=Task.Run(()=>{
+            disk.Position=0;
+            try{
+                if(DiskCopy.SparseSha256(disk)!=m.DiskSha)throw new IOException("live child disk changed");
+            }finally{disk.Position=0;}
+        });
+        var ramTask=Task.Run(()=>{
+            var f=HotMachineStore.OpenBank(Path.Combine(dir,"ram.bin"),m.RamBytes,m.RamSha);
+            try{var bm=DiskCopy.QueryNonZero1MiBBitmap(f,m.RamBytes);return (f,bm.Words,bm.Bits);}
+            catch{f.Dispose();throw;}
+        });
+        var kernTask=Task.Run(()=>{
+            var f=HotMachineStore.OpenBank(Path.Combine(dir,"kernel.bin"),LiveWire.KernelBytes,m.NativeSha);
+            try{var bm=DiskCopy.QueryNonZero1MiBBitmap(f,LiveWire.KernelBytes);return (f,bm.Words.Length>0?bm.Words[0]:~0UL);}
+            catch{f.Dispose();throw;}
+        });
+        FileStream? ramFile=null,kernFile=null;
+        try{
+            Task.WhenAll(diskTask,ramTask,kernTask).GetAwaiter().GetResult();
+            var r=ramTask.Result;var k=kernTask.Result;
+            ramFile=r.f;kernFile=k.f;
+            var res=new PreVerifiedBanks(ramFile,kernFile,r.Words,r.Bits,k.Item2);
+            ramFile=null;kernFile=null;
+            return res;
+        }catch{
+            ramFile?.Dispose();kernFile?.Dispose();
+            if(ramTask.IsCompletedSuccessfully)ramTask.Result.f.Dispose();
+            if(kernTask.IsCompletedSuccessfully)kernTask.Result.f.Dispose();
+            throw;
+        }
     }
     internal void Attach(nint worker,uint pid){if(worker==0||pid==0)throw new IOException("missing live worker");job=worker;workerPid=pid;}
     static Outcome Json(object x)=>new(0,Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(x)));
@@ -212,7 +266,8 @@ internal sealed class LiveSession:IDisposable
                 string env=Workspace.ExistingDir(live.Guest.Name);
                 Directory.CreateDirectory(HotMachineStore.Dir(env));HotMachineStore.RejectLink(HotMachineStore.Dir(env));
                 budget.Token.ThrowIfCancellationRequested();
-                capture=work=new Capture(checked(++seq),HotMachineStore.PathFor(env,label),label,budget.Token);
+                bool ephemeral=HotMachineStore.IsPrivate(env,label);
+                capture=work=new Capture(checked(++seq),HotMachineStore.PathFor(env,label),label,ephemeral,budget.Token);
             }
             try{
                 await work.Done.Task.WaitAsync(budget.Token);
@@ -237,34 +292,45 @@ internal sealed class LiveSession:IDisposable
             finally { Volatile.Write(ref checkpointInProgress,0); }
         }
     }
-    nint OpenView(string path,long length,string digest){
-        using var f=HotMachineStore.OpenBank(path,length,digest);
-        using var section=MemoryMappedFile.CreateFromFile(f,null,0,MemoryMappedFileAccess.CopyOnWrite,HandleInheritability.None,true);
+    nint DuplicateReadSection(FileStream verified){
+        // PAGE_READONLY section avoids charging Commit to the Broker while still allowing
+        // MapViewOfFile3(..., PAGE_WRITECOPY) in the Worker on SECTION_MAP_READ.
+        using var section=MemoryMappedFile.CreateFromFile(verified,null,0,MemoryMappedFileAccess.Read,HandleInheritability.None,true);
         nint handle=chrix_live_read_view(job,section.SafeMemoryMappedFileHandle);
         return handle!=0?handle:throw new IOException("cannot transfer live section");
     }
-    byte[] Prepare(){
+    byte[] Prepare(bool extended){
         if(prepared||job==0)throw new IOException("duplicate live preparation");
         prepared=true;
         if(live.Resources.Restore is not {} restored)return new byte[16];
-        var m=restored.Record;
-        if(m.Architecture!=plan.Arch)throw new InvalidDataException("live image architecture mismatch");
-        if(m.KernelSha!=kernelSha||m.ShimSha!=shimSha||m.InitrdSha!=plan.Digest||m.RootSha!=live.Guest.RootSha||m.RamMiB!=plan.Ram||m.Cpus!=plan.Cpus||disk.Length!=m.DiskBytes)
-            throw new IOException("different live runtime, disk or topology");
-        disk.Position=0;
-        if(Convert.ToHexStringLower(SHA256.HashData(disk))!=m.DiskSha)throw new IOException("live child disk changed");
-        disk.Position=0;
-        var dir=restored.Directory;
-        byte[] state=restored.StateBytes,reply=new byte[16+state.Length];
-        BinaryPrimitives.WriteInt64LittleEndian(reply,OpenView(Path.Combine(dir,"ram.bin"),m.RamBytes,m.RamSha));
-        BinaryPrimitives.WriteInt64LittleEndian(reply.AsSpan(8),OpenView(Path.Combine(dir,"kernel.bin"),LiveWire.KernelBytes,m.NativeSha));
-        state.CopyTo(reply,16);return reply;
+        using var verified=preVerify!=null?preVerify.GetAwaiter().GetResult():PreVerifyBanks(restored);
+        nint ramHandle=DuplicateReadSection(verified.Ram!);
+        nint kernelHandle=DuplicateReadSection(verified.Kernel!);
+        byte[] state=restored.StateBytes;
+        if(!extended){
+            byte[] legacy=new byte[16+state.Length];
+            BinaryPrimitives.WriteInt64LittleEndian(legacy,ramHandle);
+            BinaryPrimitives.WriteInt64LittleEndian(legacy.AsSpan(8),kernelHandle);
+            state.CopyTo(legacy,16);
+            return legacy;
+        }
+        int ramWords=verified.RamBitmap.Length;
+        byte[] reply=new byte[16+4+state.Length+4+ramWords*8+8];
+        int p=0;
+        BinaryPrimitives.WriteInt64LittleEndian(reply.AsSpan(p),ramHandle);p+=8;
+        BinaryPrimitives.WriteInt64LittleEndian(reply.AsSpan(p),kernelHandle);p+=8;
+        BinaryPrimitives.WriteInt32LittleEndian(reply.AsSpan(p),state.Length);p+=4;
+        state.CopyTo(reply,p);p+=state.Length;
+        BinaryPrimitives.WriteUInt32LittleEndian(reply.AsSpan(p),verified.RamBits);p+=4;
+        for(int i=0;i<ramWords;i++){BinaryPrimitives.WriteUInt64LittleEndian(reply.AsSpan(p),verified.RamBitmap[i]);p+=8;}
+        BinaryPrimitives.WriteUInt64LittleEndian(reply.AsSpan(p),verified.KernelBitmap);
+        return reply;
     }
     internal byte[] Service(ushort op,byte[] frame){
         lock(gate){
             if(disposed)throw new IOException("live worker closed");
-            if(op==LiveWire.Prepare&&frame.Length==0){
-                try{return Prepare();}
+            if(op==LiveWire.Prepare&&(frame.Length==0||(frame.Length==1&&frame[0]==1))){
+                try{return Prepare(frame.Length==1&&frame[0]==1);}
                 catch(Exception e){Console.Error.WriteLine("[live] prepare failed: "+e.Message);throw new IOException("live preparation failed",e);}
             }
             if(op==LiveWire.Ready&&prepared&&!ready&&frame.Length==1&&frame[0]==(live.Origin==null?0:1)){ready=true;return [];}
@@ -283,8 +349,16 @@ internal sealed class LiveSession:IDisposable
                 if(c.Done.Task.IsCompleted){if(finish)return [];throw new IOException("closed live transaction");}
                 switch(op){
                     case LiveWire.Begin:c.Begin(frame[4..],plan);break;
-                    case LiveWire.Chunk:c.Append(frame);break;
-                    case LiveWire.FreezeDisk when frame.Length==4:c.Freeze(disk,live.Resources);break;
+                    case LiveWire.Chunk:
+                        if(frame.Length==24&&BinaryPrimitives.ReadUInt32LittleEndian(frame.AsSpan(4))==uint.MaxValue){
+                            if(job==0)return [];
+                            ulong freeMapVa=BinaryPrimitives.ReadUInt64LittleEndian(frame.AsSpan(8));
+                            ulong freeBits=BinaryPrimitives.ReadUInt64LittleEndian(frame.AsSpan(16));
+                            c.CaptureDirect(job,freeMapVa,freeBits,disk,getDiskWriteSeq);
+                            return [1];
+                        }
+                        c.Append(frame);break;
+                    case LiveWire.FreezeDisk when frame.Length==4:c.Freeze(disk,live.Resources,getDiskWriteSeq);break;
                     case LiveWire.Finish when finish:
                         if(frame[4]!=1)throw new IOException("worker could not seal the machine");
                         c.Done.TrySetResult();break;
@@ -303,8 +377,12 @@ internal sealed class LiveSession:IDisposable
         // The checkpoint caller owns the stage through sealing/publication and
         // always disposes it in its finally block. Never remove a bank it is hashing.
         lock(gate){disposed=true;ready=false;capture?.Done.TrySetException(new IOException("worker exited"));capture=null;}
+        if(preVerify!=null){
+            try{if(!prepared)preVerify.GetAwaiter().GetResult().Dispose();}
+            catch{}
+        }
     }
-    sealed class Capture(uint id,string final,string label,CancellationToken cancel):IDisposable
+    sealed class Capture(uint id,string final,string label,bool ephemeral,CancellationToken cancel):IDisposable
     {
         internal readonly uint Id=id;
         internal readonly TaskCompletionSource Done=new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -314,8 +392,9 @@ internal sealed class LiveSession:IDisposable
         readonly long[] lengths=[0,LiveWire.KernelBytes];
         readonly FileStream?[] files=new FileStream?[2];
         int bank;
-        long offset,diskBytes;
-        string? backend;
+        long offset,diskBytes,speculativeDiskSeq=-1;
+        bool speculativeDiskDone;
+        string? backend,diskSha,ramSha,kernelSha;
         byte[]? state;
         HotSnapshotData? decoded;
         (JsonElement[] Shares, LivePortCheckpoint[] Ports, LiveGrants.PermissionRef[] Grants)? resources;
@@ -324,12 +403,52 @@ internal sealed class LiveSession:IDisposable
             if(state!=null||!HotSnapshot.TryParse(bytes,out var data,out _)||!HotMachineStore.MatchesBoundary(data,plan.Arch,plan.Cpus,plan.Ram))
                 throw new IOException("incompatible paused machine");
             state=bytes;decoded=data;lengths[0]=checked((long)data.Ram.RamBytes);
-            HotMachineStore.Write(stage,"state.bin",bytes);
+            HotMachineStore.Write(stage,"state.bin",bytes,flush:!ephemeral);
             for(int i=0;i<2;i++){
-                var f=files[i]=new FileStream(Path.Combine(stage,i==0?"ram.bin":"kernel.bin"),FileMode.CreateNew,FileAccess.Write,FileShare.None);
+                var f=files[i]=new FileStream(Path.Combine(stage,i==0?"ram.bin":"kernel.bin"),FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None);
                 DeviceIoControl(f.SafeFileHandle,0x900C4,0,0,0,0,out _,0);
                 f.SetLength(lengths[i]);
             }
+        }
+        internal void CaptureDirect(nint job,ulong freeMapVa,ulong freeBits,FileStream disk,Func<long>? getDiskWriteSeq){
+            if(bank!=0||offset!=0||decoded==null||files[0] is not {} ramF||files[1] is not {} kernF)
+                throw new IOException("invalid direct bank capture state");
+            byte[] ramHash=new byte[32],kernHash=new byte[32];
+            ulong ramBase=decoded.Ram.HeapOrigin+decoded.Ram.RamFirst;
+            // All vCPUs are parked and DMA is drained before Begin: overlap overlay copy+hash
+            // with direct RAM/kernel capture, then verify zero intervening writes in FreezeDisk.
+            Task<(string Backend,string Sha,long Bytes,long Seq)>? diskTask=null;
+            if(getDiskWriteSeq!=null){
+                long seq0=getDiskWriteSeq();
+                diskTask=Task.Run(()=>{
+                    if(!ephemeral)disk.Flush(true);
+                    long len=disk.Length,pos=disk.Position;
+                    try{
+                        using var output=new FileStream(Path.Combine(stage,"overlay.ext4"),FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None);
+                        string bk=DiskCopy.CopyAndHash(disk,output,out string sha,flush:!ephemeral);
+                        if(output.Length!=len)throw new IOException("short overlay clone");
+                        return (bk,sha,len,seq0);
+                    }finally{disk.Position=pos;}
+                });
+            }
+            int capRc=chrix_live_capture_banks(job,decoded.Ram.HeapOrigin,ramBase,decoded.Ram.RamBytes,0x301000000000UL,LiveWire.KernelBytes,
+                freeMapVa,freeBits,ramF.SafeFileHandle,kernF.SafeFileHandle,ramHash,kernHash);
+            if(diskTask!=null){
+                try{
+                    var dr=diskTask.GetAwaiter().GetResult();
+                    if(capRc==1){
+                        backend=dr.Backend;diskSha=dr.Sha;diskBytes=dr.Bytes;
+                        speculativeDiskSeq=dr.Seq;speculativeDiskDone=true;
+                    }
+                }catch{if(capRc==1)throw;}
+            }
+            if(capRc!=1)throw new IOException("direct live bank capture failed");
+            if(!ephemeral){ramF.Flush(true);kernF.Flush(true);}
+            ramF.Dispose();files[0]=null;
+            kernF.Dispose();files[1]=null;
+            bank=2;offset=0;
+            ramSha=Convert.ToHexStringLower(ramHash);
+            kernelSha=Convert.ToHexStringLower(kernHash);
         }
         internal void Append(byte[] frame){
             if(frame.Length<16||bank>=2||files[bank] is not {} f||BinaryPrimitives.ReadUInt32LittleEndian(frame.AsSpan(4))!=bank||BinaryPrimitives.ReadInt64LittleEndian(frame.AsSpan(8))!=offset)
@@ -337,32 +456,40 @@ internal sealed class LiveSession:IDisposable
             int n=(int)Math.Min(LiveWire.Block,lengths[bank]-offset);
             if(frame.Length!=16){if(frame.Length!=16+n)throw new IOException("machine chunk size");f.Position=offset;f.Write(frame,16,n);}
             offset+=n;
-            if(offset==lengths[bank]){f.Flush(true);f.Dispose();files[bank]=null;bank++;offset=0;}
+            if(offset==lengths[bank]){if(!ephemeral)f.Flush(true);f.Dispose();files[bank]=null;bank++;offset=0;}
         }
-        internal void Freeze(FileStream disk,LiveResources host){
+        internal void Freeze(FileStream disk,LiveResources host,Func<long>? getDiskWriteSeq){
             cancel.ThrowIfCancellationRequested();
-            if(bank!=2||backend!=null||decoded==null)throw new IOException("incomplete machine banks");
+            if(bank!=2||resources!=null||decoded==null)throw new IOException("incomplete machine banks");
             host.Gate.Wait();
             try{
                 // Worker is parked with DMA drained; serialize host mutations with actual capture.
                 resources=host.Capture(decoded);
-                disk.Flush(true);diskBytes=disk.Length;long pos=disk.Position;
+                if(speculativeDiskDone&&getDiskWriteSeq!=null&&getDiskWriteSeq()==speculativeDiskSeq&&disk.Length==diskBytes)
+                    return;
+                string overlayPath=Path.Combine(stage,"overlay.ext4");
+                if(speculativeDiskDone&&File.Exists(overlayPath))File.Delete(overlayPath);
+                if(!ephemeral)disk.Flush(true);
+                diskBytes=disk.Length;long pos=disk.Position;
                 try{
-                    using var output=new FileStream(Path.Combine(stage,"overlay.ext4"),FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None);
-                    backend=DiskCopy.Copy(disk,output);output.Flush(true);
+                    using var output=new FileStream(overlayPath,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None);
+                    backend=DiskCopy.CopyAndHash(disk,output,out diskSha,flush:!ephemeral);
                     if(output.Length!=diskBytes)throw new IOException("short overlay clone");
                 }finally{disk.Position=pos;}
             }finally{host.Gate.Release();}
         }
         internal Outcome Publish(Instance guest,BootPlan plan,string kernelSha,string shimSha){
             if(backend==null||state==null||resources is not {} frozen||published)throw new IOException("incomplete live image");
-            LiveMetadata.Bank Bank(string file,long size)=>new(size,Program.Hash(Path.Combine(stage,file)));
+            string dSha=diskSha??Program.Hash(Path.Combine(stage,"overlay.ext4"));
+            string rSha=ramSha??Program.Hash(Path.Combine(stage,"ram.bin"));
+            string kSha=this.kernelSha??Program.Hash(Path.Combine(stage,"kernel.bin"));
+            string sSha=Convert.ToHexStringLower(SHA256.HashData(state));
             var m=new LiveMetadata(LiveMetadata.Current,guest.Name,guest.Id,label,guest.Architecture,plan.Cpus,plan.Ram,DateTime.UtcNow.ToString("O"),
                 new(guest.RootSha,plan.Digest,kernelSha,shimSha,HotSnapshot.FormatVersion),
-                new(Bank("overlay.ext4",diskBytes),Bank("ram.bin",lengths[0]),Bank("kernel.bin",lengths[1]),Bank("state.bin",state.Length)),
+                new(new(diskBytes,dSha),new(lengths[0],rSha),new(lengths[1],kSha),new(state.Length,sSha)),
                 backend,frozen.Shares,frozen.Ports,frozen.Grants);
             cancel.ThrowIfCancellationRequested();
-            HotMachineStore.Seal(stage,m);
+            HotMachineStore.Seal(stage,m,flush:!ephemeral);
             cancel.ThrowIfCancellationRequested();
             Directory.Move(stage,final);published=true;
             return Json(new{environment=guest.Name,instanceId=guest.Id,label,checkpoint=label,snapshot=final,root=HotMachineStore.GuestRoot,processState=true,guestStopped=false,backend,sha256=m.Banks.State.Sha256,ramBytes=(long)m.RamMiB<<20,cpus=m.Cpus,stateBytes=state.Length,checkpointMs=timer.ElapsedMilliseconds});

@@ -32,6 +32,10 @@ _Static_assert(sizeof(live_header)==80&&sizeof(live_header_arm64)<=LIVE_IMAGE,"l
 static live_header *live;
 static HANDLE live_ram_file;
 static int live_restoring;
+static uint64_t g_live_ram_bitmap[128]; /* up to 8192 MiB in 1 MiB chunks */
+static uint32_t g_live_ram_bitmap_bits;
+static uint64_t g_live_kernel_bitmap;
+static int g_live_kernel_bitmap_set;
 static HMODULE live_image, warm_kernel_image;
 static entry_fn live_restart;
 static uintptr_t live_hooks[3];
@@ -48,16 +52,110 @@ static void *live_map(void *base,size_t bytes,HANDLE file,int reserve){
     if(!p&&hold)VirtualFree(hold,0,MEM_RELEASE);
     return p;
 }
+static void live_cleanup_sparse(void *base,size_t bytes){
+    uintptr_t cur=(uintptr_t)base,end=cur+bytes;
+    while(cur<end){
+        MEMORY_BASIC_INFORMATION m;
+        if(!VirtualQuery((void *)cur,&m,sizeof(m))||!m.RegionSize)break;
+        uintptr_t next=(uintptr_t)m.BaseAddress+m.RegionSize;
+        if(m.State!=MEM_FREE){
+            if(m.Type==MEM_MAPPED)UnmapViewOfFile(m.AllocationBase);
+            else VirtualFree(m.AllocationBase,0,MEM_RELEASE);
+        }
+        if(next<=cur)break;
+        cur=next;
+    }
+}
+static int live_bitmap_test(const uint64_t *bm,uint32_t idx){
+    return (bm[idx>>6]&(1ULL<<(idx&63u)))!=0ULL;
+}
+/* Split a placeholder at 1 MiB sparse-run boundaries: map PAGE_WRITECOPY only for
+ * allocated extents and leave zero holes as uncommitted MEM_RESERVE serviced lazily
+ * by chrix_commit_ram, avoiding hundreds of MiB of upfront PrivateBytes commit charge. */
+static void *live_map_sparse(void *base,size_t bytes,HANDLE file,const uint64_t *bitmap,uint32_t bitmap_bits,int *out_has_holes){
+    if(out_has_holes)*out_has_holes=0;
+    if(!file||!bytes){if(file)CloseHandle(file);return NULL;}
+    uint32_t chunks=(uint32_t)((bytes+LIVE_CHUNK-1u)/LIVE_CHUNK);
+    if(!bitmap||bitmap_bits<chunks)return live_map(base,bytes,file,0);
+    void *hold=VirtualAlloc2(GetCurrentProcess(),base,bytes,MEM_RESERVE|MEM_RESERVE_PLACEHOLDER,PAGE_NOACCESS,NULL,0);
+    if(hold!=base){
+        live_error("reserve sparse placeholder",GetLastError());
+        CloseHandle(file);
+        if(hold)VirtualFree(hold,0,MEM_RELEASE);
+        return NULL;
+    }
+    int has_holes=0;
+    for(uint32_t c=0;c<chunks;){
+        int alloc=live_bitmap_test(bitmap,c);
+        uint32_t c_end=c+1u;
+        while(c_end<chunks&&live_bitmap_test(bitmap,c_end)==alloc)c_end++;
+        size_t off=(size_t)c*LIVE_CHUNK;
+        size_t run_end=(size_t)c_end*LIVE_CHUNK;
+        if(run_end>bytes)run_end=bytes;
+        size_t run_len=run_end-off;
+        void *addr=(BYTE *)base+off;
+        if(run_end<bytes){
+            if(!VirtualFree(addr,run_len,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)){
+                live_error("split sparse placeholder",GetLastError());
+                CloseHandle(file);
+                live_cleanup_sparse(base,bytes);
+                return NULL;
+            }
+        }
+        void *mapped;
+        if(alloc){
+            mapped=MapViewOfFile3(file,GetCurrentProcess(),addr,(ULONG64)off,run_len,MEM_REPLACE_PLACEHOLDER,PAGE_WRITECOPY,NULL,0);
+        }else{
+            mapped=VirtualAlloc2(GetCurrentProcess(),addr,run_len,MEM_RESERVE|MEM_REPLACE_PLACEHOLDER,PAGE_NOACCESS,NULL,0);
+            has_holes=1;
+        }
+        if(mapped!=addr){
+            live_error(alloc?"replace sparse view":"replace sparse hole",GetLastError());
+            CloseHandle(file);
+            live_cleanup_sparse(base,bytes);
+            return NULL;
+        }
+        c=c_end;
+    }
+    CloseHandle(file);
+    if(out_has_holes)*out_has_holes=has_holes;
+    return base;
+}
+__declspec(dllexport) int g3_live_prepare_bitmaps(const uint64_t *ram_bits,uint32_t ram_bit_count,uint64_t kernel_bits){
+    if(live||ram_bit_count>8192u)return 0;
+    memset(g_live_ram_bitmap,0,sizeof(g_live_ram_bitmap));
+    uint32_t words=(ram_bit_count+63u)>>6;
+    if(words&&!ram_bits)return 0;
+    if(words)memcpy(g_live_ram_bitmap,ram_bits,(size_t)words*sizeof(uint64_t));
+    g_live_ram_bitmap_bits=ram_bit_count;
+    g_live_kernel_bitmap=kernel_bits;
+    g_live_kernel_bitmap_set=(kernel_bits&1ULL)!=0ULL;
+    return 1;
+}
 __declspec(dllexport) int g3_live_prepare(HANDLE ram,HANDLE kernel){
     if(live||(!ram)!=(!kernel))return 0;
     live_restoring=ram!=NULL;live_ram_file=ram;
-    live=live_map(LIVE_BASE,LIVE_BYTES,kernel,1);
+    if(live_restoring&&g_live_kernel_bitmap_set)
+        live=live_map_sparse(LIVE_BASE,LIVE_BYTES,kernel,&g_live_kernel_bitmap,64u,NULL);
+    else
+        live=live_map(LIVE_BASE,LIVE_BYTES,kernel,1);
     if(!live)return 0;
     if(!live_restoring&&!VirtualAlloc(live,LIVE_IMAGE,MEM_COMMIT,PAGE_READWRITE))return live_error("commit machine header",GetLastError());
     return 1;
 }
 static void *live_alloc_ram(size_t bytes){
+    if(live_restoring&&g_live_ram_bitmap_bits>0){
+        int has_holes=0;
+        void *p=live_map_sparse(LIVE_RAM,bytes,live_ram_file,g_live_ram_bitmap,g_live_ram_bitmap_bits,&has_holes);
+        live_ram_file=NULL;
+        if(p&&has_holes){
+            if(!AddVectoredExceptionHandler(1,chrix_commit_ram))return NULL;
+            g_reserved_size=bytes;InterlockedExchangePointer(&g_reserved_ram,p);
+        }
+        return p;
+    }
     void *p=live_map(LIVE_RAM,bytes,live_ram_file,bytes>(1536ULL<<20));
+    live_ram_file=NULL;
     if(p&&!live_restoring&&bytes>(1536ULL<<20)){
         if(!AddVectoredExceptionHandler(1,chrix_commit_ram))return NULL;
         g_reserved_size=bytes;InterlockedExchangePointer(&g_reserved_ram,p);
@@ -75,10 +173,22 @@ static int live_transfer_image_data(HMODULE image,size_t bytes,int restore){
         if(!n)return 0;
         if(m.State==MEM_COMMIT&&(m.Protect==PAGE_READWRITE||m.Protect==PAGE_WRITECOPY)){
             BYTE *p=(BYTE *)live+LIVE_IMAGE+(va-base);
-            if(restore)memcpy((void *)va,p,n);
-            else{
-                if(!live_restoring&&!VirtualAlloc(p,n,MEM_COMMIT,PAGE_READWRITE))return 0;
-                memcpy(p,(const void *)va,n);
+            for(size_t off=0;off<n;){
+                MEMORY_BASIC_INFORMATION km;
+                if(!VirtualQuery(p+off,&km,sizeof(km))||
+                   (uintptr_t)km.AllocationBase<(uintptr_t)live||
+                   (uintptr_t)km.AllocationBase>=(uintptr_t)live+LIVE_BYTES||!km.RegionSize)return 0;
+                size_t avail=(uintptr_t)km.BaseAddress+km.RegionSize-(uintptr_t)(p+off);
+                size_t sub=n-off;if(sub>avail)sub=avail;
+                if(!sub)return 0;
+                if(restore){
+                    if(km.State==MEM_COMMIT&&km.Protect!=PAGE_NOACCESS)memcpy((BYTE *)va+off,p+off,sub);
+                    else memset((BYTE *)va+off,0,sub);
+                }else{
+                    if(km.State!=MEM_COMMIT&&!VirtualAlloc(p+off,sub,MEM_COMMIT,PAGE_READWRITE))return 0;
+                    memcpy(p+off,(const BYTE *)va+off,sub);
+                }
+                off+=sub;
             }
         }
         va+=n;
@@ -283,6 +393,12 @@ __declspec(dllexport) int g3_live_seal(void){
     if(!live||g3_hot_parked_mask()!=(1u<<smp_cpus)-1u||!live_image_data(0))return 0;
     return LIVE_BYTES;
 }
+__declspec(dllexport) int g3_live_free_map_meta(uint64_t *out2){
+    if(!live||!out2||g3_hot_parked_mask()!=(1u<<smp_cpus)-1u)return 0;
+    out2[0]=(uint64_t)(uintptr_t)g_live_free_map;
+    out2[1]=g_live_free_bits;
+    return 1;
+}
 /* Uncommitted pages are holes. The snapshot reader never faults them in. */
 __declspec(dllexport) int g3_live_chunk(unsigned bank,uint64_t off,BYTE *dst,unsigned n){
     if(!live||!dst||bank>1||!n||n>LIVE_CHUNK||off%LIVE_CHUNK||g3_hot_parked_mask()!=(1u<<smp_cpus)-1u)return -1;
@@ -292,7 +408,7 @@ __declspec(dllexport) int g3_live_chunk(unsigned bank,uint64_t off,BYTE *dst,uns
     memset(dst,0,n);
     for(size_t i=0;i<n;){
         MEMORY_BASIC_INFORMATION m;uintptr_t p=base+off+i;
-        if(!VirtualQuery((void *)p,&m,sizeof(m))||m.AllocationBase!=(void *)base)return -1;
+        if(!VirtualQuery((void *)p,&m,sizeof(m))||(uintptr_t)m.AllocationBase<base||(uintptr_t)m.AllocationBase>=base+size)return -1;
         size_t available=(uintptr_t)m.BaseAddress+m.RegionSize-p;
         if(!available)return -1;
         size_t len=n-i;if(len>available)len=available;
