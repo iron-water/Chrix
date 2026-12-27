@@ -26,6 +26,7 @@ static __declspec(thread) const volatile uint32_t *k_irq_word;
 static __declspec(thread) uint8_t *kregs;
 static __declspec(thread) void *parked;
 static __declspec(thread) int fast_loop_active;
+static __declspec(thread) int (*g2_fast_inline_cb)(struct kw_public *, uint8_t *, uint64_t, uint64_t);
 static __declspec(thread) uint64_t fast_serial,fast_isa;
 static __declspec(thread) struct chrix_vcpu_tls vcpu_tls;
 static uintptr_t zero_pa;static __declspec(thread) int completed;static const volatile int64_t *next_timer_ns;
@@ -57,7 +58,10 @@ static void g2_materialize_box(struct kw_public *cpu,uint8_t *regs,uint64_t seri
 }
 static void g2_yield(struct kw_public *cpu,uint8_t *regs,uint64_t serial,uint64_t isa){
     if(tid!=GetCurrentThreadId()||parked||GetCurrentFiber()==caller)fatal("invalid CPU handoff");
-    if(fast_loop_active){fast_serial=serial;fast_isa=isa;g2_copy_hints(cpu);}
+    if(fast_loop_active){
+        fast_serial=serial;fast_isa=isa;g2_copy_hints(cpu);
+        if(g2_fast_inline_cb&&g2_fast_inline_cb(cpu,regs,serial,isa))return;
+    }
     else{g2_materialize_box(cpu,regs,serial,isa);}
     kcpu=cpu;k_irq_word=cpu->irq;kregs=regs;parked=GetCurrentFiber();
     SwitchToFiber(caller);

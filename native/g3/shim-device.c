@@ -1192,6 +1192,248 @@ static int g3_run_to_boundary(g3_aot_ctx *c, g3_aot_state *st, uint32_t flags,
     }
 }
 
+typedef struct {
+    g3_aot_ctx *c;
+    g3_aot_state *st;
+    uint32_t loopFlags;
+    uint64_t fast_steps, fast_handoffs, fast_syscalls;
+    uint64_t cur_left, cur_count, min_bud;
+    void *saved_task;
+    uint8_t *saved_kregs;
+    uint64_t *saved_ymmh;
+    uint64_t *saved_xcr0_ptr;
+    uint64_t saved_xcr0;
+    uint64_t saved_base;
+    uint32_t saved_trap_abi;
+    uint32_t cur_kregs_mxcsr;
+    uint64_t saved_serial;
+    uint64_t saved_pgd;
+    LONG64 saved_dma_epoch;
+    int64_t last_timer_ns;
+    uint64_t cached_deadline_qpc;
+    uint64_t expected_rip;
+    uint64_t expected_rsp;
+    uint64_t out_interrupted;
+    int exit_kind; /* 0 = Case B (kernel rc=256), 1 = Case A (AOT rc) */
+    int aot_rc;
+} g3_fast_ctx;
+
+static __declspec(thread) g3_fast_ctx *g_fast_ctx;
+
+static __forceinline void g3_fast_pack_regs_to_kregs(g3_fast_ctx *fc, uint8_t *kr, int is_fast_sys) {
+    g3_aot_state *st = fc->st;
+    uint64_t expected_rip = st->rip;
+    uint64_t expected_rsp = st->r[4];
+    fc->expected_rip = expected_rip;
+    fc->expected_rsp = expected_rsp;
+    if (is_fast_sys) {
+        *(uint64_t *)(kr +   0) = st->r[7];   /* arg0 = RDI */
+        *(uint64_t *)(kr +   8) = st->r[6];   /* arg1 = RSI */
+        *(uint64_t *)(kr +  16) = st->r[2];   /* arg2 = RDX */
+        *(uint64_t *)(kr +  24) = st->r[10];  /* arg3 = R10 */
+        *(uint64_t *)(kr +  32) = st->r[8];   /* arg4 = R8  */
+        *(uint64_t *)(kr +  40) = st->r[9];   /* arg5 = R9  */
+        *(uint64_t *)(kr +  64) = st->r[0];   /* orig_rax = nr */
+    } else {
+        *(uint64_t *)(kr +   0) = st->r[0];   /* RAX preserved on fault */
+    }
+    *(uint64_t *)(kr +  80) = st->r[1];
+    *(uint64_t *)(kr +  88) = st->r[2];
+    *(uint64_t *)(kr +  96) = st->r[3];
+    *(uint64_t *)(kr + 112) = st->r[5];
+    *(uint64_t *)(kr + 120) = st->r[6];
+    *(uint64_t *)(kr + 128) = st->r[7];
+    *(uint64_t *)(kr + 136) = st->r[8];
+    *(uint64_t *)(kr + 144) = st->r[9];
+    *(uint64_t *)(kr + 152) = st->r[10];
+    *(uint64_t *)(kr + 160) = st->r[11];
+    *(uint64_t *)(kr + 168) = st->r[12];
+    *(uint64_t *)(kr + 176) = st->r[13];
+    *(uint64_t *)(kr + 184) = st->r[14];
+    *(uint64_t *)(kr + 192) = st->r[15];
+    *(uint64_t *)(kr + 248) = expected_rsp;
+    *(uint64_t *)(kr + 256) = expected_rip;
+    *(uint32_t *)(kr + 264) = st->rflags;
+    if (st->mxcsr != fc->cur_kregs_mxcsr) {
+        *(uint32_t *)(kr + 268) = st->mxcsr;
+        fc->cur_kregs_mxcsr = st->mxcsr;
+    }
+    uint32_t vdirty = st->xmm_dirty;
+    if (vdirty != 0u) {
+        if (vdirty & 1u) memcpy(kr + 288, st->xmm, 256);
+        if ((vdirty & 2u) && st->v3_active && fc->saved_ymmh) memcpy(fc->saved_ymmh, st->ymmh, 256);
+        st->xmm_dirty = 0u;
+    }
+}
+
+/* Zero-Fiber-switch in-place native user execution from g2_yield() (P0-A):
+ * Executes pure freestanding C chrix-aot.dll directly on the kernel Fiber without
+ * SwitchToFiber(caller) + FIBER_FLAG_FLOAT_SWITCH round-trips. Zero managed C# calls;
+ * any non-fast exit, MMIO, signal, IRQ, pause, or budget expiry switches back to caller
+ * so P/Invoke always returns on the original managed thread stack. */
+static int g3_fast_inline_step(struct kw_public *cpu, uint8_t *new_kr, uint64_t ser, uint64_t isa_val) {
+    g3_fast_ctx *fc = g_fast_ctx;
+    if (!fc) return 0;
+
+    kcpu = cpu;
+    k_irq_word = cpu->irq;
+    kregs = new_kr;
+
+    uint64_t new_rip = *(const uint64_t *)(new_kr + 256);
+    uint64_t new_rsp = *(const uint64_t *)(new_kr + 248);
+    int same_task =
+        vcpu_tls.current_task == fc->saved_task &&
+        new_kr == fc->saved_kregs &&
+        vcpu_tls.ymmh_ptr == fc->saved_ymmh &&
+        vcpu_tls.xcr0_ptr == fc->saved_xcr0_ptr;
+
+    int can_cont =
+        cpu->base == fc->saved_base &&
+        *(const uint32_t *)(new_kr + 276) == fc->saved_trap_abi &&
+        (vcpu_tls.xcr0_ptr == NULL || *vcpu_tls.xcr0_ptr == fc->saved_xcr0) &&
+        (cpu->irq == NULL || *cpu->irq == 0u) &&
+        !chrix_is_halted() &&
+        !chrix_pause_requested() &&
+        g_dma_write_epoch == fc->saved_dma_epoch &&
+        cpu->budget > fc->min_bud &&
+        (!same_task || (new_rip == fc->expected_rip && new_rsp == fc->expected_rsp));
+
+    if (can_cont) {
+        const volatile int64_t *tptr = vcpu_tls.timer_expiry_ptr
+            ? (const volatile int64_t *)vcpu_tls.timer_expiry_ptr : next_timer_ns;
+        int64_t t = tptr ? *tptr : -1;
+        if (t >= 0) {
+            int timer_changed = (t != fc->last_timer_ns);
+            if (timer_changed) {
+                fc->last_timer_ns = t;
+                fc->cached_deadline_qpc = ((uint64_t)t / 1000000000ULL) * (uint64_t)frequency.QuadPart
+                    + ((uint64_t)t % 1000000000ULL) * (uint64_t)frequency.QuadPart / 1000000000ULL;
+            }
+            if (!same_task || timer_changed || (fc->fast_handoffs & 31u) == 0u) {
+                LARGE_INTEGER now_qpc;
+                QueryPerformanceCounter(&now_qpc);
+                if ((uint64_t)now_qpc.QuadPart >= fc->cached_deadline_qpc) can_cont = 0;
+            }
+        } else {
+            fc->last_timer_ns = -1;
+            fc->cached_deadline_qpc = UINT64_MAX;
+        }
+    }
+
+    if (!can_cont) {
+        g2_materialize_box(cpu, new_kr, ser, isa_val);
+        fc->exit_kind = 0;
+        return 0;
+    }
+
+    g3_aot_state *st = fc->st;
+    if (!same_task || cpu->pgd != fc->saved_pgd || ser != fc->saved_serial) {
+        g3_copy_tlb_log(cpu);
+        fc->saved_pgd = cpu->pgd;
+        fc->saved_serial = ser;
+        st->pgd = fc->saved_pgd;
+        st->serial = fc->saved_serial;
+    }
+    if (!same_task) {
+        fc->saved_task = vcpu_tls.current_task;
+        fc->saved_kregs = new_kr;
+        fc->saved_ymmh = vcpu_tls.ymmh_ptr;
+        fc->saved_xcr0_ptr = vcpu_tls.xcr0_ptr;
+        memcpy(st->xmm, new_kr + 288, 256);
+        if (st->v3_active && fc->saved_ymmh) memcpy(st->ymmh, fc->saved_ymmh, 256);
+    }
+
+    fc->cur_left  = cpu->budget;
+    fc->cur_count = cpu->icount;
+    st->r[0]  = *(const uint64_t *)(new_kr +   0);
+    st->r[1]  = *(const uint64_t *)(new_kr +  80);
+    st->r[2]  = *(const uint64_t *)(new_kr +  88);
+    st->r[3]  = *(const uint64_t *)(new_kr +  96);
+    st->r[4]  = new_rsp;
+    st->r[5]  = *(const uint64_t *)(new_kr + 112);
+    st->r[6]  = *(const uint64_t *)(new_kr + 120);
+    st->r[7]  = *(const uint64_t *)(new_kr + 128);
+    st->r[8]  = *(const uint64_t *)(new_kr + 136);
+    st->r[9]  = *(const uint64_t *)(new_kr + 144);
+    st->r[10] = *(const uint64_t *)(new_kr + 152);
+    st->r[11] = *(const uint64_t *)(new_kr + 160);
+    st->r[12] = *(const uint64_t *)(new_kr + 168);
+    st->r[13] = *(const uint64_t *)(new_kr + 176);
+    st->r[14] = *(const uint64_t *)(new_kr + 184);
+    st->r[15] = *(const uint64_t *)(new_kr + 192);
+    st->rip   = new_rip;
+    st->fs    = *(const uint64_t *)(new_kr + 280);
+    st->gs    = *(const uint64_t *)(new_kr + 216);
+    st->rflags = *(const uint32_t *)(new_kr + 264);
+    fc->cur_kregs_mxcsr = *(const uint32_t *)(new_kr + 268);
+    st->mxcsr = fc->cur_kregs_mxcsr;
+    st->budget = fc->cur_left;
+    st->poll_at = g3_next_poll(fc->cur_left, fc->min_bud, fc->cached_deadline_qpc, fc->loopFlags);
+    st->steps_done = 0;
+    st->new_code_frame = 1u;
+    st->xmm_dirty = 0u;
+
+    for (;;) {
+        fc->out_interrupted = 0;
+        int rc = g3_run_to_boundary(fc->c, st, fc->loopFlags, fc->cached_deadline_qpc, &fc->out_interrupted);
+        int is_fast_sys = (rc == 5 /* AOT_EXIT_SYSCALL */) && g3_fast_syscall_ok(fc->c, st);
+        int is_fast_flt = (rc == 3 /* AOT_EXIT_FAULT */) && (st->fault_access < 2u);
+        if (!is_fast_sys && !is_fast_flt) {
+            if (rc == 1 /* AOT_EXIT_BUDGET */ && !(fc->loopFlags & 16u)) {
+                uint64_t done_b = st->steps_done;
+                if (done_b <= fc->cur_left) {
+                    uint64_t rem_b = fc->cur_left - done_b;
+                    int intr = (cpu->irq != NULL && *cpu->irq != 0u) || chrix_pause_requested();
+                    if (!intr && fc->cached_deadline_qpc != UINT64_MAX) {
+                        LARGE_INTEGER now_qpc;
+                        QueryPerformanceCounter(&now_qpc);
+                        if ((uint64_t)now_qpc.QuadPart >= fc->cached_deadline_qpc) intr = 1;
+                    }
+                    if (!intr && rem_b > fc->min_bud) {
+                        fc->cur_left = rem_b;
+                        fc->cur_count += done_b;
+                        fc->fast_steps += done_b;
+                        st->steps_done = 0;
+                        st->budget = fc->cur_left;
+                        st->poll_at = g3_next_poll(fc->cur_left, fc->min_bud, fc->cached_deadline_qpc, fc->loopFlags);
+                        st->new_code_frame = 1u;
+                        continue;
+                    }
+                    if (intr) fc->out_interrupted = 1ULL;
+                }
+            }
+            g2_materialize_box(cpu, new_kr, ser, isa_val);
+            fc->exit_kind = 1;
+            fc->aot_rc = rc;
+            return 0;
+        }
+
+        uint64_t done = st->steps_done;
+        if (done > fc->cur_left) {
+            g2_materialize_box(cpu, new_kr, ser, isa_val);
+            fc->exit_kind = 1;
+            fc->aot_rc = rc;
+            return 0;
+        }
+        fc->cur_left -= done;
+        fc->cur_count += done;
+        fc->fast_steps += done;
+        st->steps_done = 0;
+
+        g3_fast_pack_regs_to_kregs(fc, new_kr, is_fast_sys);
+        if (is_fast_sys) {
+            cpu->ev = (struct kw_event_wire){ 1u /* Kind.Syscall */, 0u, 0ULL, 0ULL };
+            fc->fast_syscalls++;
+        } else {
+            cpu->ev = (struct kw_event_wire){ 2u /* Kind.Fault */, st->fault_access, st->fault_va, 0ULL };
+        }
+        cpu->budget = fc->cur_left;
+        cpu->icount = fc->cur_count;
+        fc->fast_handoffs++;
+        return 1; /* Return straight into Linux kernel with ZERO SwitchToFiber! */
+    }
+}
+
 __declspec(dllexport) int g3_aot_run_loop(void *ctx, void *state, uint64_t initCount, uint32_t loopFlags, uint64_t *out6) {
     g3_aot_ctx *c = (g3_aot_ctx *)ctx;
     g3_aot_state *st = (g3_aot_state *)state;
@@ -1213,255 +1455,95 @@ __declspec(dllexport) int g3_aot_run_loop(void *ctx, void *state, uint64_t initC
         return g3_run_to_boundary(c, st, loopFlags, box.deadline_qpc, &out6[4]);
     }
 
-    uint64_t fast_steps = 0, fast_handoffs = 0, fast_syscalls = 0;
-    uint64_t cur_left  = st->budget;
-    uint64_t cur_count = initCount;
-    uint64_t min_bud = (c->pages == 0u) ? 128ULL : 512ULL;
-    void *saved_task = vcpu_tls.current_task;
-    uint8_t *saved_kregs = kregs;
-    uint64_t *saved_ymmh = vcpu_tls.ymmh_ptr;
-    uint64_t *saved_xcr0_ptr = vcpu_tls.xcr0_ptr;
-    uint64_t saved_xcr0 = saved_xcr0_ptr ? *saved_xcr0_ptr : 7ULL;
-    uint64_t saved_base = box.base;
-    uint32_t saved_trap_abi = st->trap_abi;
-    uint32_t cur_kregs_mxcsr = *(const uint32_t *)(kregs + 268);
-    uint64_t saved_serial = st->serial;
-    uint64_t saved_pgd = st->pgd;
-    LONG64 saved_dma_epoch = g_dma_write_epoch;
-    int64_t last_timer_ns = -2;
-    uint64_t cached_deadline_qpc = box.deadline_qpc;
+    uint64_t entry_budget = st->budget;
+    int rc = g3_run_to_boundary(c, st, loopFlags, box.deadline_qpc, &out6[4]);
+    int is_fast_sys = (rc == 5 /* AOT_EXIT_SYSCALL */) && g3_fast_syscall_ok(c, st);
+    int is_fast_flt = (rc == 3 /* AOT_EXIT_FAULT */) && (st->fault_access < 2u);
+    if (!is_fast_sys && !is_fast_flt) return rc;
 
-    for (;;) {
-        int rc = g3_run_to_boundary(c, st, loopFlags, cached_deadline_qpc, &out6[4]);
-        int is_fast_sys = (rc == 5 /* AOT_EXIT_SYSCALL */) && g3_fast_syscall_ok(c, st);
-        int is_fast_flt = (rc == 3 /* AOT_EXIT_FAULT */) && (st->fault_access < 2u);
-        if (!is_fast_sys && !is_fast_flt) {
-            if (fast_handoffs != 0) {
-                if (rc == 1 /* AOT_EXIT_BUDGET */ && !(loopFlags & 16u)) {
-                    uint64_t done_b = st->steps_done;
-                    if (done_b <= cur_left) {
-                        uint64_t rem_b = cur_left - done_b;
-                        int intr = (kcpu->irq != NULL && *kcpu->irq != 0u);
-                        if (!intr && cached_deadline_qpc != UINT64_MAX) {
-                            LARGE_INTEGER now_qpc;
-                            QueryPerformanceCounter(&now_qpc);
-                            if ((uint64_t)now_qpc.QuadPart >= cached_deadline_qpc) intr = 1;
-                        }
-                        if (!intr && rem_b > min_bud) {
-                            cur_left = rem_b;
-                            cur_count += done_b;
-                            fast_steps += done_b;
-                            st->steps_done = 0;
-                            st->budget = cur_left;
-                            st->poll_at = g3_next_poll(cur_left, min_bud, cached_deadline_qpc, loopFlags);
-                            st->new_code_frame = 1u;
-                            continue;
-                        }
-                        if (intr) {
-                            out6[4] = 1ULL;
-                        }
-                    }
-                }
-                g2_materialize_box(kcpu, kregs, fast_serial, fast_isa);
-                out6[0] = fast_steps;
-                out6[1] = fast_handoffs;
-                out6[2] = cur_left;
-                out6[3] = cur_count;
-                out6[5] = fast_syscalls;
-            }
-            return rc;
-        }
+    uint64_t done = st->steps_done;
+    if (done > entry_budget) return rc;
+    uint64_t cur_left = entry_budget - done;
 
-        uint64_t done = st->steps_done;
-        if (done > cur_left) {
-            if (fast_handoffs != 0) {
-                g2_materialize_box(kcpu, kregs, fast_serial, fast_isa);
-                out6[0] = fast_steps; out6[1] = fast_handoffs;
-                out6[2] = cur_left; out6[3] = cur_count; out6[5] = fast_syscalls;
-            }
-            return rc;
-        }
-        cur_left  -= done;
-        cur_count += done;
-        fast_steps += done;
-        st->steps_done = 0;
+    g3_fast_ctx fc;
+    fc.c = c;
+    fc.st = st;
+    fc.loopFlags = loopFlags;
+    fc.fast_steps = done;
+    fc.fast_handoffs = 1ULL;
+    fc.fast_syscalls = is_fast_sys ? 1ULL : 0ULL;
+    fc.cur_left = cur_left;
+    fc.cur_count = initCount + done;
+    fc.min_bud = (c->pages == 0u) ? 128ULL : 512ULL;
+    fc.saved_task = vcpu_tls.current_task;
+    fc.saved_kregs = kregs;
+    fc.saved_ymmh = vcpu_tls.ymmh_ptr;
+    fc.saved_xcr0_ptr = vcpu_tls.xcr0_ptr;
+    fc.saved_xcr0 = fc.saved_xcr0_ptr ? *fc.saved_xcr0_ptr : 7ULL;
+    fc.saved_base = box.base;
+    fc.saved_trap_abi = st->trap_abi;
+    fc.cur_kregs_mxcsr = *(const uint32_t *)(kregs + 268);
+    fc.saved_serial = st->serial;
+    fc.saved_pgd = st->pgd;
+    fc.saved_dma_epoch = g_dma_write_epoch;
+    fc.last_timer_ns = -2;
+    fc.cached_deadline_qpc = box.deadline_qpc;
+    fc.out_interrupted = 0;
+    fc.exit_kind = 0;
+    fc.aot_rc = 0;
 
-        /* Write GPRs + rip/rflags into kregs; flush XMM/YMMH ONLY if dirty! */
-        uint8_t *kr = kregs;
-        uint64_t expected_rip = st->rip;
-        uint64_t expected_rsp = st->r[4];
-        if (is_fast_sys) {
-            *(uint64_t *)(kr +   0) = st->r[7];   /* arg0 = RDI */
-            *(uint64_t *)(kr +   8) = st->r[6];   /* arg1 = RSI */
-            *(uint64_t *)(kr +  16) = st->r[2];   /* arg2 = RDX */
-            *(uint64_t *)(kr +  24) = st->r[10];  /* arg3 = R10 */
-            *(uint64_t *)(kr +  32) = st->r[8];   /* arg4 = R8  */
-            *(uint64_t *)(kr +  40) = st->r[9];   /* arg5 = R9  */
-            *(uint64_t *)(kr +  64) = st->r[0];   /* orig_rax = nr */
-        } else {
-            *(uint64_t *)(kr +   0) = st->r[0];   /* RAX preserved on fault */
-        }
-        *(uint64_t *)(kr +  80) = st->r[1];
-        *(uint64_t *)(kr +  88) = st->r[2];
-        *(uint64_t *)(kr +  96) = st->r[3];
-        *(uint64_t *)(kr + 112) = st->r[5];
-        *(uint64_t *)(kr + 120) = st->r[6];
-        *(uint64_t *)(kr + 128) = st->r[7];
-        *(uint64_t *)(kr + 136) = st->r[8];
-        *(uint64_t *)(kr + 144) = st->r[9];
-        *(uint64_t *)(kr + 152) = st->r[10];
-        *(uint64_t *)(kr + 160) = st->r[11];
-        *(uint64_t *)(kr + 168) = st->r[12];
-        *(uint64_t *)(kr + 176) = st->r[13];
-        *(uint64_t *)(kr + 184) = st->r[14];
-        *(uint64_t *)(kr + 192) = st->r[15];
-        *(uint64_t *)(kr + 248) = expected_rsp;
-        *(uint64_t *)(kr + 256) = expected_rip;
-        *(uint32_t *)(kr + 264) = st->rflags;
-        if (st->mxcsr != cur_kregs_mxcsr) {
-            *(uint32_t *)(kr + 268) = st->mxcsr;
-            cur_kregs_mxcsr = st->mxcsr;
-        }
-        uint32_t vdirty = st->xmm_dirty;
-        if (vdirty != 0u) {
-            if (vdirty & 1u) memcpy(kr + 288, st->xmm, 256);
-            if ((vdirty & 2u) && st->v3_active && saved_ymmh) memcpy(saved_ymmh, st->ymmh, 256);
-            st->xmm_dirty = 0u;
-        }
-
-        if (is_fast_sys) {
-            kcpu->ev = (struct kw_event_wire){ 1u /* Kind.Syscall */, 0u, 0ULL, 0ULL };
-        } else {
-            kcpu->ev = (struct kw_event_wire){ 2u /* Kind.Fault */, st->fault_access, st->fault_va, 0ULL };
-        }
-        kcpu->budget = cur_left;
-        kcpu->icount = cur_count;
-        void *f = parked;
-        parked = NULL;
-        fast_loop_active = 1;
-        SwitchToFiber(f);
-        fast_loop_active = 0;
-
-        fast_handoffs++;
-        if (is_fast_sys) fast_syscalls++;
-
-        if (tid != GetCurrentThreadId() || GetCurrentFiber() != caller) {
-            out6[0] = fast_steps; out6[1] = fast_handoffs; out6[4] = 255ULL; out6[5] = fast_syscalls;
-            return 9;
-        }
-        if (!parked) {
-            uint64_t krc;
-            if (io_fiber != NULL) {
-                krc = 257ULL;
-            } else {
-                completed = 1;
-                if (vcpu_tls.cpu_id == 0) {
-                    fprintf(stderr, "[chrix] returned to original stack; reason=%d switches=%llu\n", reason, switches);
-                    fflush(stderr);
-                    chrix_ws_dump();
-                    chrix_jc_dump();
-                }
-                krc = (uint64_t)(ConvertFiberToThread() ? reason : 255);
-            }
-            out6[0] = fast_steps; out6[1] = fast_handoffs; out6[4] = krc; out6[5] = fast_syscalls;
-            return 9;
-        }
-
-        uint8_t *new_kr = kregs;
-        uint64_t new_rip = *(const uint64_t *)(new_kr + 256);
-        uint64_t new_rsp = *(const uint64_t *)(new_kr + 248);
-        int same_task =
-            vcpu_tls.current_task == saved_task &&
-            new_kr == saved_kregs &&
-            vcpu_tls.ymmh_ptr == saved_ymmh &&
-            vcpu_tls.xcr0_ptr == saved_xcr0_ptr;
-
-        /* Signal delivered to the same task (RIP or RSP redirected): bail to C# for signal-frame handling */
-        int can_cont =
-            kcpu->base == saved_base &&
-            *(const uint32_t *)(new_kr + 276) == saved_trap_abi &&
-            (vcpu_tls.xcr0_ptr == NULL || *vcpu_tls.xcr0_ptr == saved_xcr0) &&
-            (kcpu->irq == NULL || *kcpu->irq == 0u) &&
-            !chrix_is_halted() &&
-            !chrix_pause_requested() &&
-            g_dma_write_epoch == saved_dma_epoch &&
-            kcpu->budget > min_bud &&
-            (!same_task || (new_rip == expected_rip && new_rsp == expected_rsp));
-
-        if (can_cont) {
-            const volatile int64_t *tptr = vcpu_tls.timer_expiry_ptr
-                ? (const volatile int64_t *)vcpu_tls.timer_expiry_ptr : next_timer_ns;
-            int64_t t = tptr ? *tptr : -1;
-            if (t >= 0) {
-                int timer_changed = (t != last_timer_ns);
-                if (timer_changed) {
-                    last_timer_ns = t;
-                    cached_deadline_qpc = ((uint64_t)t / 1000000000ULL) * (uint64_t)frequency.QuadPart
-                        + ((uint64_t)t % 1000000000ULL) * (uint64_t)frequency.QuadPart / 1000000000ULL;
-                }
-                if (!same_task || timer_changed || (fast_handoffs & 31u) == 0u) {
-                    LARGE_INTEGER now_qpc;
-                    QueryPerformanceCounter(&now_qpc);
-                    if ((uint64_t)now_qpc.QuadPart >= cached_deadline_qpc) can_cont = 0;
-                }
-            } else {
-                last_timer_ns = -1;
-                cached_deadline_qpc = UINT64_MAX;
-            }
-        }
-
-        if (!can_cont) {
-            g2_materialize_box(kcpu, new_kr, fast_serial, fast_isa);
-            out6[0] = fast_steps; out6[1] = fast_handoffs; out6[4] = 256ULL; out6[5] = fast_syscalls;
-            return 9;
-        }
-
-        if (!same_task || kcpu->pgd != saved_pgd || fast_serial != saved_serial) {
-            g3_copy_tlb_log(kcpu);
-            saved_pgd = kcpu->pgd;
-            saved_serial = fast_serial;
-            st->pgd = saved_pgd;
-            st->serial = saved_serial;
-        }
-        if (!same_task) {
-            saved_task = vcpu_tls.current_task;
-            saved_kregs = new_kr;
-            saved_ymmh = vcpu_tls.ymmh_ptr;
-            saved_xcr0_ptr = vcpu_tls.xcr0_ptr;
-            memcpy(st->xmm, new_kr + 288, 256);
-            if (st->v3_active && saved_ymmh) memcpy(st->ymmh, saved_ymmh, 256);
-        }
-
-        cur_left  = kcpu->budget;
-        cur_count = kcpu->icount;
-        st->r[0]  = *(const uint64_t *)(new_kr +   0);
-        st->r[1]  = *(const uint64_t *)(new_kr +  80);
-        st->r[2]  = *(const uint64_t *)(new_kr +  88);
-        st->r[3]  = *(const uint64_t *)(new_kr +  96);
-        st->r[4]  = new_rsp;
-        st->r[5]  = *(const uint64_t *)(new_kr + 112);
-        st->r[6]  = *(const uint64_t *)(new_kr + 120);
-        st->r[7]  = *(const uint64_t *)(new_kr + 128);
-        st->r[8]  = *(const uint64_t *)(new_kr + 136);
-        st->r[9]  = *(const uint64_t *)(new_kr + 144);
-        st->r[10] = *(const uint64_t *)(new_kr + 152);
-        st->r[11] = *(const uint64_t *)(new_kr + 160);
-        st->r[12] = *(const uint64_t *)(new_kr + 168);
-        st->r[13] = *(const uint64_t *)(new_kr + 176);
-        st->r[14] = *(const uint64_t *)(new_kr + 184);
-        st->r[15] = *(const uint64_t *)(new_kr + 192);
-        st->rip   = new_rip;
-        st->fs    = *(const uint64_t *)(new_kr + 280);
-        st->gs    = *(const uint64_t *)(new_kr + 216);
-        st->rflags = *(const uint32_t *)(new_kr + 264);
-        cur_kregs_mxcsr = *(const uint32_t *)(new_kr + 268);
-        st->mxcsr = cur_kregs_mxcsr;
-        st->budget = cur_left;
-        st->poll_at = g3_next_poll(cur_left, min_bud, cached_deadline_qpc, loopFlags);
-        st->steps_done = 0;
-        st->new_code_frame = 1u;
-        st->xmm_dirty = 0u;
+    st->steps_done = 0;
+    g3_fast_pack_regs_to_kregs(&fc, kregs, is_fast_sys);
+    if (is_fast_sys) {
+        kcpu->ev = (struct kw_event_wire){ 1u /* Kind.Syscall */, 0u, 0ULL, 0ULL };
+    } else {
+        kcpu->ev = (struct kw_event_wire){ 2u /* Kind.Fault */, st->fault_access, st->fault_va, 0ULL };
     }
+    kcpu->budget = fc.cur_left;
+    kcpu->icount = fc.cur_count;
+
+    void *f = parked;
+    parked = NULL;
+    g_fast_ctx = &fc;
+    g2_fast_inline_cb = g3_fast_inline_step;
+    fast_loop_active = 1;
+    SwitchToFiber(f);
+    fast_loop_active = 0;
+    g2_fast_inline_cb = NULL;
+    g_fast_ctx = NULL;
+
+    if (tid != GetCurrentThreadId() || GetCurrentFiber() != caller) {
+        out6[0] = fc.fast_steps; out6[1] = fc.fast_handoffs; out6[4] = 255ULL; out6[5] = fc.fast_syscalls;
+        return 9;
+    }
+    if (!parked) {
+        uint64_t krc;
+        if (io_fiber != NULL) {
+            krc = 257ULL;
+        } else {
+            completed = 1;
+            if (vcpu_tls.cpu_id == 0) {
+                fprintf(stderr, "[chrix] returned to original stack; reason=%d switches=%llu\n", reason, switches);
+                fflush(stderr);
+                chrix_ws_dump();
+                chrix_jc_dump();
+            }
+            krc = (uint64_t)(ConvertFiberToThread() ? reason : 255);
+        }
+        out6[0] = fc.fast_steps; out6[1] = fc.fast_handoffs; out6[4] = krc; out6[5] = fc.fast_syscalls;
+        return 9;
+    }
+    if (fc.exit_kind == 1) {
+        out6[0] = fc.fast_steps;
+        out6[1] = fc.fast_handoffs;
+        out6[2] = fc.cur_left;
+        out6[3] = fc.cur_count;
+        out6[4] = fc.out_interrupted;
+        out6[5] = fc.fast_syscalls;
+        return fc.aot_rc;
+    }
+    out6[0] = fc.fast_steps; out6[1] = fc.fast_handoffs; out6[4] = 256ULL; out6[5] = fc.fast_syscalls;
+    return 9;
 }
 __declspec(dllexport) void g3_aot_mark(void *ctx, uint32_t vcpu, uint64_t frame) {
     g3_aot_ctx *c = (g3_aot_ctx *)ctx;
