@@ -2,6 +2,7 @@
 #define NOMINMAX
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
+#include <aclapi.h>
 #include <bcrypt.h>
 #include <objbase.h>
 #include <cstdio>
@@ -44,6 +45,10 @@ namespace {
 // This is the physical arena bound, independent of guest ISA; defaults are unchanged.
 constexpr uint32_t CHRIX_RAM_MIN_MIB = 48;
 constexpr uint32_t CHRIX_RAM_MAX_MIB = 8192;
+constexpr uint32_t DemandPagingThresholdMiB = 1536;
+// Keep in sync with SharedCacheService.WarmPipeName in product/ResidentWarmPool.cs.
+constexpr wchar_t ResidentPipe[] = L"chrix-warm-pool-v1";
+static_assert(sizeof(ChrixLaunchOpts) == 64, "ChrixLaunchOpts ABI size");
 
 struct HandleCloser {
     HANDLE v = nullptr;
@@ -253,8 +258,13 @@ static bool acquire_admission(uint32_t ramMiB, std::vector<std::unique_ptr<Handl
     }
     const uint64_t unit = 128ULL << 20;
     const uint64_t overhead = 768ULL << 20;
-    const uint64_t requested = (static_cast<uint64_t>(ramMiB) << 20) + overhead;
-    if (m.ullAvailPageFile < requested || m.ullAvailPhys < (static_cast<uint64_t>(ramMiB) << 20)) {
+    const uint64_t bytes = static_cast<uint64_t>(ramMiB) << 20;
+    const uint64_t requested = bytes + overhead;
+    // Match Admission.Take for the demand-paged arena. Large pages require an
+    // additional full-residency check, but failure there preserves this launch.
+    const uint64_t resident = ramMiB > DemandPagingThresholdMiB
+        ? (std::max<uint64_t>)(static_cast<uint64_t>(DemandPagingThresholdMiB) << 20, bytes * 3 / 4) : bytes;
+    if (m.ullAvailPageFile < requested || m.ullAvailPhys < resident) {
         fprintf(stderr, "[admission] insufficient available guest memory/commit\n");
         return false;
     }
@@ -296,8 +306,9 @@ struct FastBootArgs {
     uint32_t machine = 183;
     uint32_t cpus = 1;
     uint32_t timeoutSec = 1800;
-    bool adminOptIn = false;
     bool brokerElevated = false;
+    bool userMode = false;
+    bool accelerated() const { return brokerElevated && !userMode; }
 };
 
 static bool is_process_elevated() {
@@ -350,6 +361,47 @@ static bool pipe_is_reachable(const std::wstring &pipePath) {
     return err == ERROR_PIPE_BUSY || err == ERROR_SEM_TIMEOUT;
 }
 
+// Authenticate the connected instance before writing even the frame length. Keep
+// its process handle open for this exchange, including the response with handles.
+static bool trusted_pool_server(HANDLE pipe, bool resident, HandleCloser &server) {
+    ULONG pid = 0;
+    if (!GetNamedPipeServerProcessId(pipe, &pid) || !pid) return false;
+    server.v = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+    HandleCloser brokerToken, serverToken;
+    if (!server.v || !OpenProcessToken(server.v, TOKEN_QUERY, &serverToken.v) ||
+        !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &brokerToken.v)) return false;
+
+    alignas(TOKEN_USER) BYTE brokerUser[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+    alignas(TOKEN_USER) BYTE serverUser[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+    DWORD got = 0;
+    if (!GetTokenInformation(brokerToken.v, TokenUser, brokerUser, sizeof(brokerUser), &got) ||
+        !GetTokenInformation(serverToken.v, TokenUser, serverUser, sizeof(serverUser), &got)) return false;
+    PSID user = reinterpret_cast<TOKEN_USER *>(brokerUser)->User.Sid;
+    if (!EqualSid(user, reinterpret_cast<TOKEN_USER *>(serverUser)->User.Sid)) return false;
+    if (resident) {
+        // DaemonServer.Listen explicitly sets the pipe owner to the user SID.
+        PSID owner = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        DWORD err = GetSecurityInfo(pipe, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr, nullptr, &sd);
+        bool sameOwner = err == ERROR_SUCCESS && owner && EqualSid(owner, user);
+        if (sd) LocalFree(sd);
+        if (!sameOwner) return false;
+    }
+
+    TOKEN_ELEVATION brokerElevation{}, serverElevation{};
+    if (!GetTokenInformation(brokerToken.v, TokenElevation, &brokerElevation, sizeof(brokerElevation), &got) ||
+        !GetTokenInformation(serverToken.v, TokenElevation, &serverElevation, sizeof(serverElevation), &got)) return false;
+    // Mirror LocalPipePeer.Verify. A caller and its pool must run at the same
+    // elevation, even when CHRIX_CACHE_PIPE explicitly names another instance.
+    if (brokerElevation.TokenIsElevated != serverElevation.TokenIsElevated) return false;
+    alignas(TOKEN_MANDATORY_LABEL) BYTE label[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE]{};
+    if (!GetTokenInformation(serverToken.v, TokenIntegrityLevel, label, sizeof(label), &got)) return false;
+    PSID sid = reinterpret_cast<TOKEN_MANDATORY_LABEL *>(label)->Label.Sid;
+    if (!IsValidSid(sid) || *GetSidSubAuthorityCount(sid) != 1) return false;
+    const DWORD minimum = brokerElevation.TokenIsElevated ? SECURITY_MANDATORY_HIGH_RID : SECURITY_MANDATORY_MEDIUM_RID;
+    return *GetSidSubAuthority(sid, 0) >= minimum && WaitForSingleObject(server.v, 0) == WAIT_TIMEOUT;
+}
+
 static bool cache_pipe_request(const std::wstring &pipePath, const std::string &reqJson, std::string &respJson, DWORD waitMs = 1500) {
     respJson.clear();
     if (reqJson.empty() || reqJson.size() > 65536) return false;
@@ -362,7 +414,9 @@ static bool cache_pipe_request(const std::wstring &pipePath, const std::string &
         if (!WaitNamedPipeW(pipePath.c_str(), waitMs)) return false;
     }
     if (h == INVALID_HANDLE_VALUE) return false;
-    HandleCloser pipe(h);
+    HandleCloser pipe(h), server;
+    static const std::wstring residentPath = std::wstring(L"\\\\.\\pipe\\") + ResidentPipe;
+    if (!trusted_pool_server(pipe.v, _wcsicmp(pipePath.c_str(), residentPath.c_str()) == 0, server)) return false;
     uint32_t reqLen = static_cast<uint32_t>(reqJson.size());
     if (!write_all(pipe.v, &reqLen, 4) || !write_all(pipe.v, reqJson.data(), reqLen)) return false;
     uint32_t respLen = 0;
@@ -425,7 +479,7 @@ static bool parse_fast_boot(int argc, wchar_t **argv, FastBootArgs &out) {
         if (wcscmp(argv[i], L"--offline") == 0) {
             offline = true;
         } else if (wcscmp(argv[i], L"--admin-opt-in") == 0) {
-            out.adminOptIn = true;
+            continue; // Compatibility spelling. The actual token determines broker elevation.
         } else if (wcscmp(argv[i], L"--arch") == 0) {
             if (++i >= argc) return false;
             if (wcscmp(argv[i], L"amd64") == 0) out.machine = 62;
@@ -442,8 +496,57 @@ static bool parse_fast_boot(int argc, wchar_t **argv, FastBootArgs &out) {
     if (!offline) return false;
 
     out.brokerElevated = is_process_elevated();
-    if (out.brokerElevated && !out.adminOptIn) return false;
+    out.userMode = env_equals(L"CHRIX_USER_MODE", L"1");
     return true;
+}
+
+// Use only rights already present in the broker token. Restore disabled rights
+// before starting another process (including a cold retry after a pool miss).
+static HANDLE try_large_page_section(uint32_t ramMiB, bool inherit) {
+    const uint64_t page = GetLargePageMinimum();
+    if (page < 4096 || (page & (page - 1)) != 0) return nullptr;
+    const uint64_t bytes = static_cast<uint64_t>(ramMiB) << 20;
+    const uint64_t size = (bytes + page - 1) & ~(page - 1);
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof(m);
+    if (size < bytes || !GlobalMemoryStatusEx(&m) || m.ullAvailPhys < size + (768ULL << 20) ||
+        m.ullAvailPageFile < size + (768ULL << 20)) return nullptr;
+
+    HandleCloser token;
+    TOKEN_PRIVILEGES request{}, previous{};
+    request.PrivilegeCount = 1;
+    request.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    DWORD returned = 0;
+    if (!LookupPrivilegeValueW(nullptr, L"SeLockMemoryPrivilege", &request.Privileges[0].Luid) ||
+        !OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token.v) ||
+        !AdjustTokenPrivileges(token.v, FALSE, &request, sizeof(previous), &previous, &returned) ||
+        GetLastError() != ERROR_SUCCESS) return nullptr;
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, inherit ? TRUE : FALSE};
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE | SEC_COMMIT | SEC_LARGE_PAGES,
+                                        static_cast<DWORD>(size >> 32), static_cast<DWORD>(size), nullptr);
+    if (previous.PrivilegeCount) AdjustTokenPrivileges(token.v, FALSE, &previous, 0, nullptr, nullptr);
+    return section;
+}
+
+static ChrixLaunchOpts worker_options(const FastBootArgs &args, HandleCloser &ram, bool cold) {
+    ChrixLaunchOpts opts{};
+    opts.size = sizeof(opts);
+    opts.flags = (args.brokerElevated ? 1u : 0u) | (args.cpus << 8);
+    opts.priorityClass = NORMAL_PRIORITY_CLASS;
+    if (args.userMode) return opts;
+    opts.flags |= 8u; // Soft working-set hint if a hard minimum cannot be applied.
+    if (args.accelerated()) {
+        opts.flags |= 0x20u | 0x40u; // Hard working set and automatic P-core selection at activation.
+        opts.priorityClass = HIGH_PRIORITY_CLASS;
+        opts.cpuRateCapPct = 90;
+        opts.ioPriority = 3;
+        opts.memPriority = MEMORY_PRIORITY_NORMAL;
+    }
+    if (!env_equals(L"CHRIX_NO_LARGE_PAGES", L"1")) {
+        ram.v = try_large_page_section(args.ramMiB, cold);
+        opts.ramSection = ram.v;
+    }
+    return opts;
 }
 
 struct GuestIoResult {
@@ -713,8 +816,9 @@ static bool try_warm_pool_boot(
     memcpy(epochBytes, &epochGuid, 16);
     if (dbg) QueryPerformanceCounter(&t2);
 
-    const bool allowElevated = args.brokerElevated && args.adminOptIn;
-    const uint32_t launchFlags = (allowElevated ? 1u : 0u) | 8u | (args.cpus << 8);
+    HandleCloser ram;
+    const auto opts = worker_options(args, ram, false);
+    const bool largePages = ram.v != nullptr;
     auto buildClaimReq = [&](bool inlineVerify) -> std::string {
         std::string req = "{\"op\":\"claim-warm\",\"brokerPid\":" + std::to_string(GetCurrentProcessId()) +
             ",\"runtime\":\"" + json_escape(wide_to_utf8(workerDir)) +
@@ -733,8 +837,13 @@ static bool try_warm_pool_boot(
         if (inlineVerify) {
             req += ",\"initrdPath\":\"" + json_escape(wide_to_utf8(args.initrdFull)) + "\"";
         }
-        req += ",\"ramSection\":0,\"affinityMask\":0,\"priorityClass\":0,\"cpuRateCapPct\":0,\"ioPriority\":0,\"memPriority\":0,\"flags\":" +
-            std::to_string(launchFlags) + ",\"netWake\":0}";
+        req += ",\"ramSection\":" + std::to_string(reinterpret_cast<uintptr_t>(opts.ramSection)) +
+            ",\"affinityMask\":" + std::to_string(opts.affinityMask) +
+            ",\"priorityClass\":" + std::to_string(opts.priorityClass) +
+            ",\"cpuRateCapPct\":" + std::to_string(opts.cpuRateCapPct) +
+            ",\"ioPriority\":" + std::to_string(opts.ioPriority) +
+            ",\"memPriority\":" + std::to_string(opts.memPriority) +
+            ",\"flags\":" + std::to_string(opts.flags) + ",\"netWake\":0}";
         return req;
     };
 
@@ -782,6 +891,7 @@ static bool try_warm_pool_boot(
     hReqW.close();
     hRspR.close();
     hSec.close();
+    ram.close();
 
     GuestIoResult io = run_guest_io_and_wait(
         hCinW, hCoutR, hReqR, hRspW, epochBytes, args.cpus, args.timeoutSec, hWorkerWait.v, nullptr);
@@ -815,12 +925,14 @@ static bool try_warm_pool_boot(
     fprintf(
         stderr,
         "[broker] appContainer=true capabilities=0 workerElevated=%s jobLimit=1 tier=%s "
-        "largePages=False affinity=0x%llx priority=0x%llx cpuCapPct=0 netFast=False fwRules=0 sharedAot=False "
+        "largePages=%s affinity=0x%llx priority=0x%llx cpuCapPct=%u netFast=False fwRules=0 sharedAot=False "
         "calls=%llu denied=%llu exit=%u ioPrio=%llu wsBoost=%s warmPool=True gcLargePages=False fastVerify=%s netMode=none warmLease=%s\n",
         workerElev ? "True" : "False",
-        allowElevated ? "tier1b-elevated-optin" : "userspace-baseline",
+        args.accelerated() ? "admin-accelerated" : (largePages ? "userspace-with-1a-prep" : "userspace-baseline"),
+        largePages ? "True" : "False",
         static_cast<unsigned long long>(appliedAff),
         static_cast<unsigned long long>(appliedPrio),
+        opts.cpuRateCapPct,
         static_cast<unsigned long long>(io.rpcCalls),
         static_cast<unsigned long long>(io.rpcDenied),
         io.exitCode,
@@ -856,10 +968,10 @@ bool chrix_try_fast_boot(int argc, wchar_t **argv, int *outExitCode) {
 
     maybe_apply_configured_stage_root();
 
-    if (args.machine == 62 && !env_equals(L"CHRIX_NO_WARM_POOL", L"1")) {
+    if (!args.userMode && args.machine == 62 && !env_equals(L"CHRIX_NO_WARM_POOL", L"1")) {
         std::wstring pipeName;
         if (!get_env(L"CHRIX_CACHE_PIPE", pipeName) || pipeName.empty()) {
-            pipeName = L"chrix-warm-pool-v1";
+            pipeName = ResidentPipe;
         }
         std::wstring pipePath = L"\\\\.\\pipe\\" + pipeName;
         if (try_warm_pool_boot(args, workerDir, pipePath, outExitCode)) {
@@ -870,8 +982,6 @@ bool chrix_try_fast_boot(int argc, wchar_t **argv, int *outExitCode) {
     std::wstring ownerExe = exeDir + L"\\chrix-owner.exe";
     bool useOwnerExe = GetFileAttributesW(ownerExe.c_str()) != INVALID_FILE_ATTRIBUTES;
     std::wstring guardianExe = useOwnerExe ? ownerExe : std::wstring(exePath);
-
-    const bool allowElevated = args.brokerElevated && args.adminOptIn;
 
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE oInR = nullptr, oInW = nullptr, oOutR = nullptr, oOutW = nullptr;
@@ -892,7 +1002,7 @@ bool chrix_try_fast_boot(int argc, wchar_t **argv, int *outExitCode) {
     std::wstring ocmd = L"\"" + guardianExe + L"\"";
     if (!useOwnerExe) ocmd += L" --internal-runtime-owner";
     ocmd += L" \"" + workerDir + L"\" \"" + args.initrdFull + L"\" " + std::to_wstring(args.machine) + L" - - " +
-        std::to_wstring(12u | (allowElevated ? 1u : 0u));
+        std::to_wstring(12u | (args.brokerElevated ? 1u : 0u));
 
     BOOL startedOwner = CreateProcessW(guardianExe.c_str(), ocmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &osi, &opi);
     CloseHandle(oInR);
@@ -1056,9 +1166,9 @@ bool chrix_try_fast_boot(int argc, wchar_t **argv, int *outExitCode) {
     std::wstring launchArgs = std::wstring(args.digestW) + L" \"" + args.cmdlineW + L"\" " +
         std::to_wstring(args.ramMiB) + L" " + args.modeW + L" " + epochW + L" " + std::to_wstring(args.machine);
 
-    ChrixLaunchOpts opts{};
-    opts.size = sizeof(opts);
-    opts.flags = (allowElevated ? 1u : 0u) | 8u | (args.cpus << 8);
+    HandleCloser ram;
+    auto opts = worker_options(args, ram, true);
+    const bool largePages = ram.v != nullptr;
     opts.initrdSection = hSec.v;
     opts.initrdSize = initSize;
 
@@ -1071,6 +1181,7 @@ bool chrix_try_fast_boot(int argc, wchar_t **argv, int *outExitCode) {
     hReqW.close();
     hRspR.close();
     hSec.close();
+    ram.close();
 
     if (!sess) {
         write_all(ownerInW.v, "retire\n", 7);
@@ -1104,12 +1215,14 @@ bool chrix_try_fast_boot(int argc, wchar_t **argv, int *outExitCode) {
     fprintf(
         stderr,
         "[broker] appContainer=true capabilities=0 workerElevated=%s jobLimit=1 tier=%s "
-        "largePages=False affinity=0x%llx priority=0x%x cpuCapPct=0 netFast=False fwRules=0 sharedAot=False "
+        "largePages=%s affinity=0x%llx priority=0x%x cpuCapPct=%u netFast=False fwRules=0 sharedAot=False "
         "calls=%llu denied=%llu exit=%u ioPrio=%u wsBoost=%s warmPool=False gcLargePages=False fastVerify=True netMode=none\n",
         workerElev ? "True" : "False",
-        allowElevated ? "tier1b-elevated-optin" : "userspace-baseline",
+        args.accelerated() ? "admin-accelerated" : (largePages ? "userspace-with-1a-prep" : "userspace-baseline"),
+        largePages ? "True" : "False",
         appliedAff,
         appliedPrio,
+        opts.cpuRateCapPct,
         static_cast<unsigned long long>(io.rpcCalls),
         static_cast<unsigned long long>(io.rpcDenied),
         io.exitCode,

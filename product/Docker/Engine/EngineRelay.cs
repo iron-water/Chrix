@@ -379,6 +379,9 @@ internal static class EnginePipe
     [return: MarshalAs(UnmanagedType.Bool)]
     static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint pid);
 
+    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+    static extern bool GetTokenInformation(SafeAccessTokenHandle token, int kind, out uint value, int size, out int returned);
+
     internal static string UserSid()
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
@@ -389,8 +392,16 @@ internal static class EnginePipe
     {
         // Equivalent to CurrentUserOnly (owner and sole DACL entry are the
         // current user). Additionally reject remote NPFS connections in-kernel.
-        string sid = UserSid();
-        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW($"O:{sid}D:P(A;;GA;;;{sid})", 1, out nint d, 0))
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        using var identity = WindowsIdentity.GetCurrent();
+        string sid = identity.User?.Value ?? throw new IOException("Windows SID unavailable");
+        if (!GetTokenInformation(identity.AccessToken, 20 /* TokenElevation */, out uint elevated, 4, out _))
+            throw Win32("query pipe server token");
+        // Elevated brokers must reject medium-integrity clients of the same
+        // account, including on raw data, control, and warm pool endpoints.
+        // Build the ML ACE natively: PipeSecurity drops mandatory labels.
+        string label = elevated != 0 ? "S:(ML;;NWNRNX;;;HI)" : "";
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW($"O:{sid}D:P(A;;GA;;;{sid}){label}", 1, out nint d, 0))
             throw Win32("create Engine pipe ACL");
         try
         {

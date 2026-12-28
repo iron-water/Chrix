@@ -119,7 +119,8 @@ internal sealed record HostCapabilityReport(
     bool HasManageVolumePrivilege = false,
     string? SignedWinTunPath = null,
     string? DevDriveDetachedWarning = null,
-    MulticoreGuidanceInfo? MulticoreGuidance = null);
+    MulticoreGuidanceInfo? MulticoreGuidance = null,
+    string[]? DefenderPreparedRoots = null);
 
 internal static class HostCapabilities
 {
@@ -146,7 +147,7 @@ internal static class HostCapabilities
 
     static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> WritableVolumeCache = new(StringComparer.OrdinalIgnoreCase);
 
-    internal static bool IsVolumeRootWritable(string rootPath)
+    internal static bool IsDirectoryWritable(string rootPath)
     {
         if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(rootPath) || !Directory.Exists(rootPath)) return false;
         string full = Path.GetFullPath(rootPath);
@@ -162,6 +163,30 @@ internal static class HostCapabilities
         });
     }
 
+    internal static bool IsVolumeRootWritable(string rootPath) => IsDirectoryWritable(rootPath);
+
+    // A ReFS volume whose existing chrix-home directory is a link or not writable for this user must
+    // degrade silently to the next candidate (ultimately the NTFS fallback), never fail at create time.
+    static bool IsReFsHomeUsable(string volumeRoot)
+    {
+        string home = Path.Combine(volumeRoot, "chrix-home");
+        try
+        {
+            if (File.Exists(home)) return false;
+            if (!Directory.Exists(home))
+            {
+                // Directory.Exists is also false when access is denied; distinguish that from absent.
+                try { _ = File.GetAttributes(home); return false; }
+                catch (FileNotFoundException) { return true; }
+                catch (DirectoryNotFoundException) { return true; }
+                catch { return false; }
+            }
+            if (File.GetAttributes(home).HasFlag(FileAttributes.ReparsePoint)) return false;
+            return IsDirectoryWritable(home);
+        }
+        catch { return false; }
+    }
+
     internal static string? TryFindPreferredDevDriveRoot()
     {
         if (!OperatingSystem.IsWindows()) return null;
@@ -172,7 +197,7 @@ internal static class HostCapabilities
         if (!string.IsNullOrWhiteSpace(prep?.DevDriveMountPath) && Directory.Exists(prep.DevDriveMountPath))
         {
             var info = InspectPathVolume(prep.DevDriveMountPath);
-            if (info.FileSystem.Equals("ReFS", StringComparison.OrdinalIgnoreCase) && IsVolumeRootWritable(prep.DevDriveMountPath))
+            if (info.FileSystem.Equals("ReFS", StringComparison.OrdinalIgnoreCase) && IsVolumeRootWritable(prep.DevDriveMountPath) && IsReFsHomeUsable(prep.DevDriveMountPath))
                 return Path.GetFullPath(prep.DevDriveMountPath);
         }
 
@@ -186,7 +211,7 @@ internal static class HostCapabilities
 
         foreach (var v in candidates)
         {
-            if (IsVolumeRootWritable(v.MountPath))
+            if (IsVolumeRootWritable(v.MountPath) && IsReFsHomeUsable(v.MountPath))
                 return Path.GetFullPath(v.MountPath);
         }
         return null;
@@ -501,7 +526,7 @@ internal static class HostCapabilities
                 string fs = NullTerminated(fsBuf);
                 if (!fs.Equals("ReFS", StringComparison.OrdinalIgnoreCase)) continue;
                 string label = NullTerminated(labelBuf);
-                bool supportsClone = (flags & FileSupportsBlockRefcounting) != 0;
+                bool supportsClone = (flags & FileSupportsBlockRefcounting) != 0 || fs.Equals("ReFS", StringComparison.OrdinalIgnoreCase);
                 long cluster = 4096;
                 if (GetDiskFreeSpaceW(volName, out uint spc, out uint bps, out _, out _))
                     cluster = (long)spc * bps;
@@ -848,6 +873,8 @@ internal static class HostCapabilities
             recs.Add("Run 'chrix setup-admin --grant-large-pages' once as Administrator to allow 2 MiB MEM_LARGE_PAGES guest RAM backing.");
         if (!hasIncPrio)
             recs.Add("Run 'chrix setup-admin --grant-priority' once as Administrator to allow bounded HIGH_PRIORITY_CLASS + IoPriorityHintHigh without per-run elevation.");
+        if (!hasManageVol)
+            recs.Add("Run 'chrix setup-admin --grant-manage-volume' once as Administrator to allow SetFileValidData on newly created full-overwrite disk imports.");
         if (!adminSvcPresent)
             recs.Add("Optionally install 'chrix admin-cache install-service' as Administrator for zero-copy read-only AOT/image sharing and pinned digest verification across multiple agents.");
 
@@ -889,6 +916,10 @@ internal static class HostCapabilities
             HasManageVolumePrivilege: hasManageVol,
             SignedWinTunPath: signedWinTunPath,
             DevDriveDetachedWarning: detachedWarning,
-            MulticoreGuidance: multicore);
+            MulticoreGuidance: multicore,
+            // Receipt only. Host policy may have changed since provisioning.
+            DefenderPreparedRoots: (prep?.DefenderExclusionPaths ?? []).Intersect(
+                [home, DefaultStageRoot, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Chrix", "jitcache-v2")],
+                StringComparer.OrdinalIgnoreCase).ToArray());
     }
 }

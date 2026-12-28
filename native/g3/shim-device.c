@@ -210,7 +210,7 @@ static void *chrix_alloc_guest_ram(size_t need_bytes,const char *args){
     size_t lp_min=GetLargePageMinimum();
     if(g_ram_section&&lp_min>=4096){
         size_t map_bytes=(need_bytes+lp_min-1)&~(lp_min-1);
-        void *mapped=MapViewOfFile(g_ram_section,FILE_MAP_READ|FILE_MAP_WRITE,0,0,map_bytes);
+        void *mapped=MapViewOfFile(g_ram_section,FILE_MAP_READ|FILE_MAP_WRITE|FILE_MAP_LARGE_PAGES,0,0,map_bytes);
         CloseHandle(g_ram_section);g_ram_section=NULL;
         if(mapped){g_large_pages_active=1;g_large_page_bytes=lp_min;return mapped;}
     }

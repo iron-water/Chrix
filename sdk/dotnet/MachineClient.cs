@@ -133,11 +133,12 @@ public sealed class MachineClient : IAsyncDisposable
             ".",
             resolved,
             PipeDirection.InOut,
-            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly,
+            LocalPipePeer.Options,
             TokenImpersonationLevel.Identification);
         try
         {
             await pipe.ConnectAsync(ConnectTimeoutMs, cancellationToken).ConfigureAwait(false);
+            LocalPipePeer.Verify(pipe);
         }
         catch (TimeoutException ex)
         {
@@ -754,11 +755,12 @@ public sealed class MachineClient : IAsyncDisposable
             ".",
             pipeName,
             upload ? PipeDirection.Out : PipeDirection.In,
-            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly,
+            LocalPipePeer.Options,
             TokenImpersonationLevel.Identification);
         try
         {
             await pipe.ConnectAsync(StreamConnectTimeoutMs, cancellationToken).ConfigureAwait(false);
+            LocalPipePeer.Verify(pipe);
             return pipe;
         }
         catch (TimeoutException ex)

@@ -110,13 +110,10 @@ doneFlags:
 		if egressBlockDirect {
 			return fmt.Errorf("--egress-block-direct cannot be combined with --net-wintun")
 		}
-		if shmTag != "" {
-			fmt.Fprintln(os.Stdout, "SHM_READY")
-		}
 		if winTunAdapter == "" {
 			winTunAdapter = "ChrixTun"
 		}
-		return runWinTun(context.Background(), transport, winTunDll, winTunAdapter, fw)
+		return runWinTun(context.Background(), transport, winTunDll, winTunAdapter, fw, shmTag != "")
 	}
 	var strictFilter *egressFilterConn
 	if egressBlockDirect {

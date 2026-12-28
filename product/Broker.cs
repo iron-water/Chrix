@@ -162,8 +162,10 @@ internal static class Broker
             throw new PlatformNotSupportedException("requires Windows x64");
 
         var (brokerElevated, _) = HostCapabilities.QueryElevation();
-        if (brokerElevated && !p.AdminOptIn)
-            throw new UnauthorizedAccessException("elevated broker requires explicit --admin-opt-in (Worker still remains in non-elevated zero-capability AppContainer)");
+        // Scheduling policy can be switched off. Token filtering must always
+        // reflect the actual parent token, including in the control group.
+        bool userMode = Environment.GetEnvironmentVariable("CHRIX_USER_MODE") == "1";
+        bool accelerated = brokerElevated && !userMode;
 
         var sched = AdminScheduler.Resolve(p.CpuAffinity, p.Priority, p.CpuRateCapPct, p.AdminOptIn, p.Cpus);
         if (sched.Degraded)
@@ -179,7 +181,7 @@ internal static class Broker
         }
 
         uint machine = p.Arch switch { "arm64" => 183u, "amd64" => 62u, _ => throw new ArgumentException("unsupported guest ISA / CPU mode") };
-        bool demandPaged = p.Ram > Admission.MaxGuestRamMiB && !p.LargePages && !p.Cmdline.Split(' ').Contains("chrix.largepages=1");
+        bool demandPaged = p.Ram > Admission.MaxGuestRamMiB;
         using var admission = Admission.Take(p.Ram, demandPaged);
         bool fastVerifyAny = false;
         using var init = File.OpenRead(p.Initrd);
@@ -202,7 +204,8 @@ internal static class Broker
         // CHRIX_NO_LARGE_PAGES=1 forces the 4 KiB control group for P3.1 A/B measurement on a host that already holds the privilege.
         bool force4k = string.Equals(Environment.GetEnvironmentVariable("CHRIX_NO_LARGE_PAGES"), "1", StringComparison.Ordinal);
         bool hasLpPriv = HostCapabilities.HasPrivilege("SeLockMemoryPrivilege");
-        bool wantLargePages = p.Live == null && !demandPaged && !force4k && (p.LargePages || hasLpPriv);
+        bool wantLargePages = p.Live == null && replay == null && !force4k && !userMode &&
+            (p.LargePages || hasLpPriv) && (!demandPaged || Admission.CanLockRam(p.Ram));
         using var ramSection = wantLargePages ? TryCreateLargePageSection(p.Ram) : null;
         bool largePageBacked = ramSection != null;
         if (force4k)
@@ -210,9 +213,8 @@ internal static class Broker
         else if (p.LargePages && !largePageBacked)
             Console.Error.WriteLine($"[memory] large-pages requested but the 2 MiB section was not created (SeLockMemoryPrivilege={hasLpPriv}); falling back to 4 KiB pages (Tier 0 baseline)");
 
-        bool hasPrioPriv = HostCapabilities.HasPrivilege("SeIncreaseBasePriorityPrivilege") && HostCapabilities.TryEnablePrivilege("SeIncreaseBasePriorityPrivilege");
-        bool wsPriv = HostCapabilities.TryEnablePrivilege("SeIncreaseWorkingSetPrivilege");
-        bool boostWs = wsPriv || hasLpPriv || (brokerElevated && p.AdminOptIn);
+        bool hasPrioPriv = !userMode && HostCapabilities.TryEnablePrivilege("SeIncreaseBasePriorityPrivilege");
+        bool boostWs = !userMode && (HostCapabilities.TryEnablePrivilege("SeIncreaseWorkingSetPrivilege") || hasLpPriv || brokerElevated);
         // Zero-capability AppContainer Workers cannot reserve .NET 11 CoreCLR GC regions with MEM_LARGE_PAGES
         // (CoreCLR aborts startup with 0x8007000E even when the non-elevated Broker holds SeLockMemoryPrivilege
         // and VirtualAlloc(512 MiB, MEM_LARGE_PAGES) succeeds outside AppContainer). Keep guest RAM on the
@@ -222,15 +224,16 @@ internal static class Broker
             Console.Error.WriteLine("[memory] gc-large-pages skipped (zero-capability AppContainer Worker cannot reserve .NET 11 GC regions with MEM_LARGE_PAGES; falling back to 4 KiB GC pages while guest RAM keeps Broker 2 MiB section if available)");
 
         uint launchFlags =
-            ((brokerElevated && p.AdminOptIn) ? 1u : 0u)
+            (brokerElevated ? 1u : 0u)
+            | sched.LaunchFlags
             | (gcLargePages ? 2u : 0u)
             | (hasPrioPriv ? 4u : 0u)
             | (boostWs ? 8u : 0u)
             | (p.Cpus << 8); // trusted topology for the cold-launch jitcache key
 
         string? stageRoot = SharedCacheService.ResolveConfiguredStageRoot();
-        string pipeName = Environment.GetEnvironmentVariable("CHRIX_CACHE_PIPE") ?? HostCapabilities.DefaultCachePipeName;
-        bool warmPipeUp = p.Live == null && p.KernelPath == null && !gcLargePages &&
+        string pipeName = SharedCacheService.WarmPipeName;
+        bool warmPipeUp = !userMode && p.Live == null && replay == null && p.KernelPath == null && !gcLargePages &&
             !string.Equals(Environment.GetEnvironmentVariable("CHRIX_NO_WARM_POOL"), "1", StringComparison.Ordinal) &&
             HostCapabilities.IsNamedPipeReachable(pipeName);
 
@@ -238,7 +241,7 @@ internal static class Broker
         // RuntimeOwner still completes BEFORE chrix-net.exe or any inheritable pipes are created, and is cleanly
         // retired in finally if disk validation throws.
         Task<RuntimeOwner>? coldOwnerTask = (!warmPipeUp && (p.Lower != null || p.Upper != null || p.Share != null))
-            ? Task.Run(() => RuntimeOwner.Start(p.Runtime, p.Initrd, machine, p.InstanceId, p.KernelPath, sharedAotPath, brokerElevated && p.AdminOptIn, zeroCopyInitrd: true, standbyStage: false, stageRoot: stageRoot))
+            ? Task.Run(() => RuntimeOwner.Start(p.Runtime, p.Initrd, machine, p.InstanceId, p.KernelPath, sharedAotPath, brokerElevated, zeroCopyInitrd: true, standbyStage: false, stageRoot: stageRoot))
             : null;
 
         IBlock? roBlock = null; RangeBlock? rangeBlock = null;
@@ -379,7 +382,7 @@ internal static class Broker
                 }
                 else
                 {
-                    adoptedOwner = RuntimeOwner.Start(p.Runtime, p.Initrd, machine, p.InstanceId, p.KernelPath, sharedAotPath, brokerElevated && p.AdminOptIn, zeroCopyInitrd: true, standbyStage: false, stageRoot: stageRoot);
+                    adoptedOwner = RuntimeOwner.Start(p.Runtime, p.Initrd, machine, p.InstanceId, p.KernelPath, sharedAotPath, brokerElevated, zeroCopyInitrd: true, standbyStage: false, stageRoot: stageRoot);
                 }
             }
             using var owner = adoptedOwner;
@@ -394,7 +397,8 @@ internal static class Broker
             object revokeLock = new();
             try
             {
-                string? winTunDll = null;
+                using var autoTunnel = AdminNetworkScope.TryPinDefaultWinTun(p, accelerated);
+                string? winTunDll = autoTunnel?.Name;
                 if (p.Network && p.WinTun)
                 {
                     winTunDll = AdminNetworkScope.RequireSignedWinTun(p.AdminOptIn);
@@ -414,10 +418,12 @@ internal static class Broker
                     binding => !host!.NetworkRevoked && binding.HostPort >= 1024 &&
                                System.Net.IPAddress.TryParse(binding.HostAddress, out var ip) && System.Net.IPAddress.IsLoopback(ip),
                     isolated: host?.Machine.DockerIsolated != null) : null;
-                using var adminFw = p.Network && ports == null ? AdminNetworkScope.Activate(netSessionId, netExe, p.Forwards, p.AdminFirewall, p.AdminOptIn, winTunDll != null, p.AllowNonLoopbackForward) : null;
-                bool fastNet = p.FastNetwork || winTunDll != null || (brokerElevated && p.AdminOptIn);
+                bool fastNet = p.Network && (p.FastNetwork || winTunDll != null || !userMode);
                 Action? onNetRxReady = workerNetWake != null ? () => { try { workerNetWake.Set(); } catch (ObjectDisposedException) { } } : null;
-                using var net = p.Network ? new NetworkBackend(netExe, ports?.Arguments ?? p.Forwards, fastNet, winTunDll, adminFw?.WinTunAdapterName, onNetRxReady, secretProxy?.Port ?? 0, secretProxy?.BlockDirectEgress ?? false) : null;
+                var network = AdminNetworkScope.Start(p, netSessionId, netExe, ports, winTunDll, fastNet, onNetRxReady,
+                    secretProxy?.Port ?? 0, secretProxy?.BlockDirectEgress ?? false);
+                using var adminFw = network.Scope;
+                using var net = network.Backend;
                 // The helper reserves and commits the real listeners. No bind/close probe.
                 ports?.Start(net?.ProcessId);
 
@@ -464,8 +470,8 @@ internal static class Broker
                             {
                                 if (host != null) host.NetworkRevoked = true;
                                 engine?.Retire();
-                                ports?.Dispose(); secretProxy?.Revoke(); adminFw?.Dispose();
                                 session.Revoke("network");
+                                ports?.Dispose(); secretProxy?.Revoke(); adminFw?.Dispose();
                             }
                             else if (kind == "egress") secretProxy?.Revoke();
                             else session.Revoke(kind);
@@ -642,7 +648,7 @@ internal static class Broker
                     }
                     if (warmClaim != null)
                     {
-                        SharedCacheService.TryReleaseWarmWorker(warmClaim.WorkerPid);
+                        SharedCacheService.TryReleaseWarmWorker(warmClaim.WorkerPid, pipeName);
                         CloseHandle(warmClaim.WorkerWaitHandle);
                         Console.Error.WriteLine($"[worker-retire] transport=warm-pool workerPid={warmClaim.WorkerPid} reason={retireReason} exit={exit}");
                     }
@@ -667,7 +673,7 @@ internal static class Broker
                 }
                 if (hostCmd != null || shm != null) Console.Error.WriteLine($"[ipc] hostCmdAllowed={hostCmd?.AllowedCalls ?? 0} hostCmdDenied={hostCmd?.DeniedCalls ?? 0} shmOps={shm?.GuestOps ?? 0} shmDenied={shm?.DeniedOps ?? 0}");
                 if (computeBridge != null) Console.Error.WriteLine($"[compute] endpoints={computeBridge.Endpoints.Length} streams={computeBridge.TotalStreams} shmJobs={computeBridge.TotalShmJobs} denied={computeBridge.DeniedCalls} timeouts={computeBridge.TimeoutCalls} tx={computeBridge.TotalTxBytes} rx={computeBridge.TotalRxBytes} revoked={computeBridge.Revoked}");
-                string tier = (brokerElevated && p.AdminOptIn)
+                string tier = accelerated
                     ? "admin-accelerated"
                     : ((largePageBacked || sharedAotPath != null || !string.IsNullOrWhiteSpace(p.CpuAffinity) || warmClaim != null || hasPrioPriv) ? "userspace-with-1a-prep" : "userspace-baseline");
                 string netMode = net == null ? "none" : net.TransportMode;
@@ -689,7 +695,7 @@ internal static class Broker
                 warmCin?.Dispose(); warmCout?.Dispose(); warmReq?.Dispose(); warmRsp?.Dispose();
                 if (warmClaim != null && !warmEnteredWait)
                 {
-                    SharedCacheService.TryReleaseWarmWorker(warmClaim.WorkerPid);
+                    SharedCacheService.TryReleaseWarmWorker(warmClaim.WorkerPid, pipeName);
                     CloseHandle(warmClaim.WorkerWaitHandle);
                     Console.Error.WriteLine($"[worker-retire] transport=warm-pool workerPid={warmClaim.WorkerPid} reason=pre-wait-abort exit={exit}");
                 }

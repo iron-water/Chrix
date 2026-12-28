@@ -174,8 +174,9 @@ internal sealed class Control:IDisposable
     [System.Runtime.InteropServices.DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
     static extern bool GetNamedPipeClientProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe,out uint pid);
     internal static async Task<Outcome> Request(string name,Operation req,CancellationToken c,uint? serverPid=null){
-        using var p=new NamedPipeClientStream(".",name,PipeDirection.InOut,PipeOptions.Asynchronous|PipeOptions.CurrentUserOnly);
+        using var p=new NamedPipeClientStream(".",name,PipeDirection.InOut,Chrix.Sdk.LocalPipePeer.Options,System.Security.Principal.TokenImpersonationLevel.Identification);
         await p.ConnectAsync(3000,c);
+        Chrix.Sdk.LocalPipePeer.Verify(p);
         if(serverPid is uint expected && (!GetNamedPipeServerProcessId(p.SafePipeHandle,out uint actual)||expected!=actual))
             throw new UnauthorizedAccessException("private pipe does not belong to the launched broker");
         await Send(p,Encode(req),c);
@@ -186,7 +187,7 @@ internal sealed class Control:IDisposable
         readonly string pipeName;readonly SemaphoreSlim gate=new(1,1);NamedPipeClientStream? conn;bool disposed;
         internal PersistentClient(string name){pipeName=name;}
         void Drop(){try{conn?.Dispose();}catch{}conn=null;}
-        async Task<NamedPipeClientStream> EnsureAsync(CancellationToken c){if(conn!=null&&conn.IsConnected)return conn;Drop();var p=new NamedPipeClientStream(".",pipeName,PipeDirection.InOut,PipeOptions.Asynchronous|PipeOptions.CurrentUserOnly);try{await p.ConnectAsync(3000,c);conn=p;return p;}catch{p.Dispose();throw;}}
+        async Task<NamedPipeClientStream> EnsureAsync(CancellationToken c){if(conn!=null&&conn.IsConnected)return conn;Drop();var p=new NamedPipeClientStream(".",pipeName,PipeDirection.InOut,Chrix.Sdk.LocalPipePeer.Options,System.Security.Principal.TokenImpersonationLevel.Identification);try{await p.ConnectAsync(3000,c);Chrix.Sdk.LocalPipePeer.Verify(p);conn=p;return p;}catch{p.Dispose();throw;}}
         internal async Task<Outcome> RequestAsync(Operation req,CancellationToken c){ObjectDisposedException.ThrowIf(disposed,this);byte[] payload=Encode(req);await gate.WaitAsync(c);try{
             bool reused=conn!=null&&conn.IsConnected;
             for(int attempt=0;attempt<2;attempt++){
@@ -275,7 +276,7 @@ internal sealed class Control:IDisposable
         }
     }
 
-    async Task Listen(){var cancel=stop.Token;var connections=new List<Task>();try{while(!cancel.IsCancellationRequested){connections.RemoveAll(t=>t.IsCompleted);if(connections.Count>=16){await Task.WhenAny(connections);continue;}var p=new NamedPipeServerStream(pipe,PipeDirection.InOut,16,PipeTransmissionMode.Byte,PipeOptions.Asynchronous|PipeOptions.CurrentUserOnly);try{await p.WaitForConnectionAsync(cancel);}catch{p.Dispose();throw;}connections.Add(Handle(p,cancel));}}catch(OperationCanceledException)when(cancel.IsCancellationRequested){}finally{await Task.WhenAll(connections);}}
+    async Task Listen(){var cancel=stop.Token;var connections=new List<Task>();try{while(!cancel.IsCancellationRequested){connections.RemoveAll(t=>t.IsCompleted);if(connections.Count>=16){await Task.WhenAny(connections);continue;}var p=EnginePipe.Create(pipe,16,message:false,first:false);try{await p.WaitForConnectionAsync(cancel);}catch{p.Dispose();throw;}connections.Add(Handle(p,cancel));}}catch(OperationCanceledException)when(cancel.IsCancellationRequested){}finally{await Task.WhenAll(connections);}}
     async Task Handle(NamedPipeServerStream p,CancellationToken cancel){using(p)try{bool served=false;
         while(!cancel.IsCancellationRequested){
             using var read=CancellationTokenSource.CreateLinkedTokenSource(cancel);read.CancelAfter(served?180000:5000);

@@ -224,6 +224,10 @@ internal sealed class NetworkBackend:IDisposable
                 return;
             }
         }catch{
+            if(proc!=null){
+                try{if(!proc.HasExited){proc.Kill();proc.WaitForExit(CloseMs);}}catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}
+                proc.Dispose();
+            }
             shmView?.Dispose();shmFile?.Dispose();txEvent?.Dispose();rxEvent?.Dispose();rxReadyEvent?.Dispose();
             throw;
         }

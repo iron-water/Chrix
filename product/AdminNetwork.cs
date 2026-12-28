@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using System.Diagnostics;
 using System.Net;
+using System.Security.Cryptography;
+using Chrix.Devices;
 using System.Text.RegularExpressions;
 
 namespace Chrix.Product;
@@ -12,8 +14,7 @@ internal sealed class AdminNetworkScope : IDisposable
     readonly List<string> ruleNames = [];
     string? winTunAdapterName;
     string? winTunNatName;
-    CancellationTokenSource? natCts;
-    Task? natSetup;
+    bool configureAttempted;
     bool disposed;
 
     internal int ActiveRules => ruleNames.Count;
@@ -29,6 +30,60 @@ internal sealed class AdminNetworkScope : IDisposable
         if (string.IsNullOrEmpty(dll))
             throw new FileNotFoundException("WHQL-signed official wintun.dll not found or Authenticode verification failed (place signed wintun.dll in runtime dir or set CHRIX_WINTUN_DLL)");
         return dll;
+    }
+
+    // Pin the verified amd64 DLL until the helper has loaded it. Authenticode
+    // alone permits any trusted publisher. The default uses the reviewed 0.14.1
+    // binary, never an arbitrary DLL renamed to wintun.dll.
+    internal static FileStream? TryPinDefaultWinTun(BootPlan plan, bool accelerated)
+    {
+        if (!accelerated || !plan.Network || plan.FastNetwork || plan.WinTun || plan.ManagedPorts ||
+            plan.Live != null || plan.EgressPolicy != null || plan.AdminFirewall || plan.AllowNonLoopbackForward ||
+            plan.Forwards.Any(f => f.StartsWith("udp:", StringComparison.Ordinal)) ||
+            Environment.GetEnvironmentVariable("CHRIX_NO_WINTUN") == "1") return null;
+        FileStream? file = null;
+        try
+        {
+            string? path = HostCapabilities.TryFindSignedWinTunPath();
+            if (path == null) return null;
+            file = File.OpenRead(path);
+            if (file.Length < 4 * 1024 * 1024 && Convert.ToHexString(SHA256.HashData(file)) ==
+                "E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE") return file;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or CryptographicException) { }
+        file?.Dispose();
+        return null;
+    }
+
+    internal static (AdminNetworkScope? Scope, NetworkBackend? Backend) Start(BootPlan plan, Guid id, string exe,
+        LivePorts? ports, string? dll, bool fast, Action? wake, int proxyPort, bool blockDirect)
+    {
+        if (!plan.Network) return (null, null);
+        while (true)
+        {
+            AdminNetworkScope? scope = null;
+            NetworkBackend? backend = null;
+            try
+            {
+                if (ports == null)
+                    scope = Activate(id, exe, plan.Forwards, plan.AdminFirewall, plan.AdminOptIn,
+                        dll != null, plan.AllowNonLoopbackForward, automatic: dll != null && !plan.WinTun);
+                backend = new NetworkBackend(exe, ports?.Arguments ?? plan.Forwards, fast, dll,
+                    scope?.WinTunAdapterName, wake, proxyPort, blockDirect);
+                if (dll != null) scope!.ConfigureWinTunInterface();
+                if (!backend.Enabled) throw new IOException("network helper stopped during startup");
+                return (scope, backend);
+            }
+            catch (Exception e)
+            {
+                backend?.Dispose();
+                scope?.Dispose();
+                // Only optional adapter setup may fall back. Invalid grants,
+                // explicit requests and address conflicts still fail closed.
+                if (dll == null || plan.WinTun || e is not (IOException or TimeoutException or System.ComponentModel.Win32Exception)) throw;
+                dll = null;
+            }
+        }
     }
 
     internal static ForwardSpec ParseForward(string spec)
@@ -89,7 +144,7 @@ internal sealed class AdminNetworkScope : IDisposable
         };
     }
 
-    internal static AdminNetworkScope? Activate(Guid sessionId, string netHelperExe, string[] forwards, bool adminFirewall, bool adminOptIn, bool enableWinTun = false, bool allowNonLoopbackForward = false)
+    internal static AdminNetworkScope? Activate(Guid sessionId, string netHelperExe, string[] forwards, bool adminFirewall, bool adminOptIn, bool enableWinTun = false, bool allowNonLoopbackForward = false, bool automatic = false)
     {
         if (forwards.Length == 0 && !enableWinTun) return null;
         var parsed = forwards.Select(ParseForward).ToArray();
@@ -101,7 +156,7 @@ internal sealed class AdminNetworkScope : IDisposable
         if (parsed.Any(f => f.IsPrivilegedPort) && (!elevated || !adminOptIn))
             throw new UnauthorizedAccessException("binding privileged host ports (<1024) requires an elevated session with explicit --admin-opt-in");
 
-        if ((adminFirewall || enableWinTun) && (!elevated || !adminOptIn))
+        if ((adminFirewall || enableWinTun) && (!elevated || !adminOptIn && (!automatic || adminFirewall)))
             throw new UnauthorizedAccessException("--admin-firewall / --net-wintun requires an elevated session with explicit --admin-opt-in");
 
         if (!adminFirewall && !enableWinTun) return null;
@@ -117,12 +172,6 @@ internal sealed class AdminNetworkScope : IDisposable
             {
                 scope.winTunAdapterName = $"ChrixTun-{tag}";
                 scope.winTunNatName = $"Chrix-Temp-Nat-{tag}";
-                scope.natCts = new CancellationTokenSource();
-                // Wait briefly for chrix-net.exe to bring up the WinTUN interface, then bind gateway IP & scoped NAT.
-                string adapter = scope.winTunAdapterName;
-                string nat = scope.winTunNatName;
-                CancellationToken ct = scope.natCts.Token;
-                scope.natSetup = Task.Run(() => ConfigureWinTunInterface(adapter, nat, ct), ct);
             }
             if (adminFirewall)
             {
@@ -150,46 +199,39 @@ internal sealed class AdminNetworkScope : IDisposable
         }
     }
 
-    static void ConfigureWinTunInterface(string adapterName, string natName, CancellationToken cancel)
+    void ConfigureWinTunInterface()
     {
-        try
-        {
-            string script = string.Join("; ",
-                "$ErrorActionPreference='Stop'",
-                $"$ad = $null; for ($i=0; $i -lt 40; $i++) {{ $ad = Get-NetAdapter -Name '{adapterName}' -ErrorAction SilentlyContinue; if ($ad) {{ break }}; Start-Sleep -Milliseconds 100 }}",
-                "if (-not $ad) { exit 0 }",
-                "New-NetIPAddress -InterfaceIndex $ad.ifIndex -IPAddress 192.168.127.1 -PrefixLength 24 -ErrorAction SilentlyContinue | Out-Null",
-                $"if (-not (Get-NetNat -Name '{natName}' -ErrorAction SilentlyContinue)) {{ New-NetNat -Name '{natName}' -InternalIPInterfaceAddressPrefix '192.168.127.0/24' -ErrorAction SilentlyContinue | Out-Null }}");
-            if (!cancel.IsCancellationRequested)
-                RunPowerShell(script, 20000);
-            // If the grant was revoked while the script ran, the NAT may already exist: remove it here
-            // so a fast revoke/exit never leaves Chrix-Temp-Nat-* behind on the host.
-            if (cancel.IsCancellationRequested)
-                RunPowerShell($"Remove-NetNat -Name '{natName}' -Confirm:$false -ErrorAction SilentlyContinue", 10000);
-        }
-        catch (Exception ex)
-        {
-            Console.Error.WriteLine($"[admin-net] WinTUN IP/NAT setup note: {ex.Message}");
-        }
+        // Do not reuse another guest's fixed subnet or an existing host NAT.
+        // The helper's ready signal follows WintunStartSession, not just mmap.
+        string script = string.Join("; ",
+            "$ErrorActionPreference='Stop'",
+            $"$ad = Get-NetAdapter -Name '{winTunAdapterName}'",
+            "if (Get-NetIPAddress -IPAddress 192.168.127.1 -ErrorAction SilentlyContinue) {exit 2}",
+            "if (Get-NetNat) {exit 3}",
+            "New-NetIPAddress -InterfaceIndex $ad.ifIndex -IPAddress 192.168.127.1 -PrefixLength 24 -PolicyStore ActiveStore | Out-Null",
+            $"New-NetNat -Name '{winTunNatName}' -InternalIPInterfaceAddressPrefix '192.168.127.0/24' | Out-Null");
+        configureAttempted = true;
+        RunPowerShell(script);
     }
 
     static void RunPowerShell(string script, int timeoutMs = 15000)
     {
-        var si = new ProcessStartInfo("powershell.exe")
+        var si = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
         {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
         };
-        foreach (string a in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script })
-            si.ArgumentList.Add(a);
-        using var p = Process.Start(si) ?? throw new IOException("failed to start powershell.exe");
+        foreach (string a in new[] { "-NoProfile", "-NonInteractive", "-Command", script }) si.ArgumentList.Add(a);
+        using var p = Process.Start(si) ?? throw new IOException("failed to start PowerShell");
         p.StandardInput.Close();
-        _ = p.StandardOutput.ReadToEnd();
-        _ = p.StandardError.ReadToEnd();
-        if (!p.WaitForExit(timeoutMs)) { try { p.Kill(true); } catch { } }
+        p.BeginOutputReadLine();
+        p.BeginErrorReadLine();
+        if (!p.WaitForExit(timeoutMs))
+        {
+            try { p.Kill(true); p.WaitForExit(2000); } catch (InvalidOperationException) { }
+            throw new TimeoutException("WinTUN network configuration timed out");
+        }
+        if (p.ExitCode != 0) throw new IOException($"WinTUN network configuration unavailable ({p.ExitCode})");
     }
 
     static void RunNetsh(string[] args)
@@ -215,12 +257,7 @@ internal sealed class AdminNetworkScope : IDisposable
     {
         if (disposed) return;
         disposed = true;
-        try { natCts?.Cancel(); } catch { }
-        // The WinTUN IP/NAT helper runs asynchronously; wait for it before removing the NAT, otherwise
-        // a revoke/exit that races the 4 s adapter poll can leave the temporary NAT behind on the host.
-        try { natSetup?.Wait(8000); } catch { }
-        try { natCts?.Dispose(); } catch { }
-        if (!string.IsNullOrEmpty(winTunNatName))
+        if (configureAttempted && !string.IsNullOrEmpty(winTunNatName))
         {
             try { RunPowerShell($"Remove-NetNat -Name '{winTunNatName}' -Confirm:$false -ErrorAction SilentlyContinue", 10000); }
             catch (Exception ex) { Console.Error.WriteLine($"[admin-net] failed to remove NetNat {winTunNatName}: {ex.Message}"); }

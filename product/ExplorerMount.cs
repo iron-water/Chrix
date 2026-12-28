@@ -6,7 +6,22 @@ using System.Text.Json;
 
 namespace Chrix.Product;
 
-internal sealed record ResolvedMountPlan(string Backend, string MountRoot, string RootSource, string BridgePath, string EffectiveTier);
+internal sealed class ResolvedMountPlan
+{
+    internal ResolvedMountPlan(string backend, string mountRoot, string rootSource, string bridgePath, string effectiveTier)
+    {
+        Backend = backend;
+        MountRoot = mountRoot;
+        RootSource = rootSource;
+        BridgePath = bridgePath;
+        EffectiveTier = effectiveTier;
+    }
+    internal string Backend { get; set; }
+    internal string MountRoot { get; set; }
+    internal string RootSource { get; set; }
+    internal string BridgePath { get; set; }
+    internal string EffectiveTier { get; set; }
+}
 
 /*
  * Unified Explorer / local IDE mount coordinator.
@@ -206,7 +221,7 @@ internal static class ExplorerMount
                     Console.WriteLine(JsonSerializer.Serialize(new
                     {
                         mounted = true,
-                        backend = "projfs",
+                        backend = plan.Backend,
                         tier = plan.EffectiveTier,
                         environment = envName,
                         guestRoot,
@@ -256,6 +271,14 @@ internal static class ExplorerMount
         return null;
     }
 
+    sealed class ProjFsUnavailableException : Exception
+    {
+        internal ProjFsUnavailableException(string message, Exception? inner = null) : base(message, inner) { }
+    }
+
+    static bool IsProjFsStartupFailure(Exception ex) =>
+        ex is IOException or UnauthorizedAccessException or DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or PlatformNotSupportedException;
+
     internal static int RunProjFs(
         GuestWorkspaceClient fs,
         string envName,
@@ -266,10 +289,70 @@ internal static class ExplorerMount
         Action<string> onReady,
         Func<Exception, int>? onFailure = null)
     {
-        EnsureBridgeLoaded(plan.BridgePath);
+        try
+        {
+            return RunProjFsCore(fs, envName, guestRoot, plan, verbose, cancel, onReady, onFailure);
+        }
+        catch (ProjFsUnavailableException ex)
+        {
+            if (!TrySwitchToCloudFilesFallback(plan, envName, out string? note))
+                throw;
+            Console.Error.WriteLine($"[mount] note: ProjFS unavailable ({ex.Message}); {note}.");
+            return RunCloudFiles(fs, envName, guestRoot, plan, verbose, cancel, onReady, onFailure);
+        }
+    }
+
+    // Losing ProjFS (for example PrjFlt not allowlisted on a Dev Drive, or a missing/denied filter)
+    // degrades without data loss to Cloud Files on NTFS when that backend is available.
+    static bool TrySwitchToCloudFilesFallback(ResolvedMountPlan plan, string envName, out string? note)
+    {
+        note = null;
+        if (!OperatingSystem.IsWindows()) return false;
+        string sysDir = Environment.SystemDirectory;
+        bool cfAvailable = File.Exists(Path.Combine(sysDir, "cldapi.dll"))
+            && HostCapabilities.QueryServiceState("cldflt") == "running";
+        if (!cfAvailable) return false;
+        string? cfBridge = FindBridgeDll(CfDll, "CHRIX_CLOUDFILES_BRIDGE");
+        if (cfBridge == null) return false;
+        string cfRoot = plan.RootSource is "explicit" or "env"
+            ? plan.MountRoot
+            : Path.GetFullPath(Path.Combine(HostCapabilities.LegacyNtfsMountRoot, envName));
+        if (cfRoot.Length > 200) return false;
+        var vol = HostCapabilities.InspectPathVolume(cfRoot);
+        if (!string.IsNullOrEmpty(vol.FileSystem) && !vol.FileSystem.Equals("unknown", StringComparison.OrdinalIgnoreCase)
+            && !vol.FileSystem.Equals("NTFS", StringComparison.OrdinalIgnoreCase))
+            return false;
+        plan.Backend = "cloudfiles";
+        plan.MountRoot = cfRoot;
+        if (plan.RootSource == "devdrive-auto") plan.RootSource = "ntfs-fallback";
+        plan.BridgePath = cfBridge;
+        plan.EffectiveTier = "userspace-baseline";
+        note = $"falling back to Cloud Files at '{cfRoot}'";
+        return true;
+    }
+
+    static int RunProjFsCore(
+        GuestWorkspaceClient fs,
+        string envName,
+        string guestRoot,
+        ResolvedMountPlan plan,
+        bool verbose,
+        CancellationToken cancel,
+        Action<string> onReady,
+        Func<Exception, int>? onFailure = null)
+    {
+        try { EnsureBridgeLoaded(plan.BridgePath); }
+        catch (Exception ex) when (IsProjFsStartupFailure(ex))
+        {
+            throw new ProjFsUnavailableException($"ProjFS bridge load failed: {ex.GetBaseException().Message}", ex);
+        }
 
         string activeDir = plan.MountRoot;
-        Directory.CreateDirectory(activeDir);
+        try { Directory.CreateDirectory(activeDir); }
+        catch (Exception ex) when (IsProjFsStartupFailure(ex))
+        {
+            throw new ProjFsUnavailableException($"ProjFS mount root unavailable: {ex.GetBaseException().Message}", ex);
+        }
 
         var pathLocks = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.OrdinalIgnoreCase);
         var lastUploadedSha = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -484,7 +567,22 @@ internal static class ExplorerMount
             }
         };
 
-        int hr = chrix_prj_start(activeDir, onList, onStat, onRead, onNotify, out nint handle);
+        void AbortStartup()
+        {
+            workQueue.CompleteAdding();
+            try { worker.Wait(3000); } catch { }
+            try { createPump.Wait(1000); } catch { }
+            workQueue.Dispose();
+        }
+
+        int hr;
+        nint handle = 0;
+        try { hr = chrix_prj_start(activeDir, onList, onStat, onRead, onNotify, out handle); }
+        catch (Exception ex) when (IsProjFsStartupFailure(ex))
+        {
+            AbortStartup();
+            throw new ProjFsUnavailableException($"PrjStartVirtualizing failed: {ex.GetBaseException().Message}", ex);
+        }
         if (hr != 0 && plan.RootSource == "devdrive-auto")
         {
             string fallbackDir = Path.GetFullPath(Path.Combine(HostCapabilities.LegacyNtfsMountRoot, envName));
@@ -492,13 +590,21 @@ internal static class ExplorerMount
                 $"[mount] note: Dev Drive blocked ProjFS at '{activeDir}' (0x{hr:x8}); " +
                 $"run 'chrix setup-admin --devdrive --apply' to allow PrjFlt on Dev Drive. Falling back to NTFS '{fallbackDir}'.");
             activeDir = fallbackDir;
-            Directory.CreateDirectory(activeDir);
-            hr = chrix_prj_start(activeDir, onList, onStat, onRead, onNotify, out handle);
+            try
+            {
+                Directory.CreateDirectory(activeDir);
+                hr = chrix_prj_start(activeDir, onList, onStat, onRead, onNotify, out handle);
+            }
+            catch (Exception ex) when (IsProjFsStartupFailure(ex))
+            {
+                AbortStartup();
+                throw new ProjFsUnavailableException($"PrjStartVirtualizing failed on NTFS fallback: {ex.GetBaseException().Message}", ex);
+            }
         }
         if (hr != 0)
         {
-            workQueue.CompleteAdding();
-            throw new IOException($"PrjStartVirtualizing failed: 0x{hr:x8}");
+            AbortStartup();
+            throw new ProjFsUnavailableException($"PrjStartVirtualizing failed: 0x{hr:x8}");
         }
 
         try

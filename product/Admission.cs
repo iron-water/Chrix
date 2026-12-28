@@ -77,6 +77,12 @@ internal static class Admission
             MaxGuestRamMiBAmd64: MaxGuestRamMiBAmd64);
     }
 
+    internal static bool CanLockRam(uint mib)
+    {
+        var m = new Memory { Size = (uint)Marshal.SizeOf<Memory>() };
+        return GlobalMemoryStatusEx(ref m) && m.Available >= ((ulong)mib + PerGuestOverheadMiB) << 20;
+    }
+
     // Per-user machine-wide 128 MiB reservations. Non-inheritable file handles are released by
     // Windows on broker death. Slot files carry no credentials or user data; no fixed guest count.
     // 64-bit byte count on purpose: 8192 MiB is 0x2_0000_0000 and must never be shifted as 32-bit.

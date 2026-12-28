@@ -209,13 +209,20 @@ struct OwnedStage {
             }catch(const std::exception &e){m->metaErr=e.what();}
             return 0;
         },&ma,0,nullptr);
+        // Profile creation can fail on a host without AppContainer support.
+        // The background pin thread borrows ma and this stage until joined.
+        struct JoinPins {
+            HANDLE thread;
+            void join(){if(thread){WaitForSingleObject(thread,INFINITE);CloseHandle(thread);thread=nullptr;}}
+            ~JoinPins(){join();}
+        } pins{bgTh};
 
         check(SUCCEEDED(CreateAppContainerProfile(name.c_str(),L"Chrix ephemeral worker",name.c_str(),nullptr,0,&sid)),"new session profile");ownsProfile=true;reader=sidtext(sid);
         PWSTR folder=nullptr;check(SUCCEEDED(GetAppContainerFolderPath(reader.c_str(),&folder)),"profile folder");fs::path pf(folder);CoTaskMemFree(folder);
         open_file(profileDir,pf,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT);
         identity(profileDir.v,true);
 
-        if(bgTh){WaitForSingleObject(bgTh,INFINITE);CloseHandle(bgTh);}
+        if(bgTh)pins.join();
         else{
             H token;check(!!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token.v),"owner token");
             auto elev=info(token.v,TokenElevation),u=info(token.v,TokenUser);
@@ -274,19 +281,33 @@ extern "C" __declspec(dllexport) uintptr_t chrix_join_owner(HANDLE guardian,uint
        !AssignProcessToJobObject(job.v,GetCurrentProcess()))return 0;
     return (uintptr_t)wait;
 }
+// The resident pool owns many independent generations. Joining each new
+// lifetime job would nest every subsequent guardian and keep old jobs alive
+// until the daemon exits. Only the worker joins the slot's two jobs, at birth.
+extern "C" __declspec(dllexport) uintptr_t chrix_watch_pool(HANDLE guardian){
+    HANDLE wait=nullptr;
+    if(!DuplicateHandle(GetCurrentProcess(),GetCurrentProcess(),guardian,&wait,
+                        SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,0))return 0;
+    return (uintptr_t)wait;
+}
 static DWORD active_count(HANDLE job){JOBOBJECT_BASIC_ACCOUNTING_INFORMATION i{};check(!!QueryInformationJobObject(job,JobObjectBasicAccountingInformation,&i,sizeof(i),nullptr),"job population");return i.ActiveProcesses;}
 static void reply(const char *s){printf("%s\n",s);fflush(stdout);}
-static bool wants_retirement(HANDLE parent){
+static bool wants_retirement(HANDLE parent,bool pool){
     // Never let a stray duplicate of stdin keep the real broker's resources alive. The
     // process object, not pipe EOF/PID reuse, is the death signal. Only "retire" is graceful.
     auto pipe=GetStdHandle(STD_INPUT_HANDLE);char line[12]{};DWORD used=0;
-    for(;;){auto w=WaitForSingleObject(parent,2);if(w==WAIT_OBJECT_0)return false;check(w==WAIT_TIMEOUT,"owner wait");
+    // Pool retirement runs in the background. Avoid waking every 2 ms per
+    // idle standby, while process death still signals the wait immediately.
+    for(;;){auto w=WaitForSingleObject(parent,pool?100:2);if(w==WAIT_OBJECT_0)return false;check(w==WAIT_TIMEOUT,"owner wait");
         DWORD n=0;if(!PeekNamedPipe(pipe,nullptr,0,nullptr,&n,nullptr))return false;if(!n)continue;
         DWORD got=0;if(!ReadFile(pipe,line+used,(std::min)(n,(DWORD)sizeof(line)-1-used),&got,nullptr)||!got)return false;used+=got;
         if(strchr(line,'\n'))return strcmp(line,"retire\r\n")==0||strcmp(line,"retire\n")==0;
         if(used==sizeof(line)-1)return false;}
 }
 extern "C" __declspec(dllexport) int chrix_runtime_owner_ex2(const wchar_t *runtime,const wchar_t *initrd,unsigned machine,const wchar_t *kernelOverride,const wchar_t *aotOverride,unsigned flags){
+    // Flag 4 alone also appears in the native cold section path (flags=12).
+    const bool pool=(flags&16u)!=0;
+    if(pool&&((flags&~1u)!=(4u|16u)||machine!=62u))return 2;
     try{if(machine!=183&&machine!=62)return 2;H job,parent;job.v=CreateJobObjectW(nullptr,nullptr);check(job.v!=nullptr,"new lifetime job");
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim{};lim.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         check(!!SetInformationJobObject(job.v,JobObjectExtendedLimitInformation,&lim,sizeof(lim)),"broker tree job limit");reply(std::to_string((uintptr_t)job.v).c_str());
@@ -295,18 +316,22 @@ extern "C" __declspec(dllexport) int chrix_runtime_owner_ex2(const wchar_t *runt
             state.prepare(runtime,initrd,machine,kernelOverride,aotOverride,flags);
             char line[64];if(!fgets(line,sizeof(line),stdin))throw std::runtime_error("missing parent handle");
             char *end=nullptr;parent.v=(HANDLE)(uintptr_t)strtoull(line,&end,10);
-            BOOL member=FALSE;check(end&&*end=='\n'&&parent.v&&IsProcessInJob(parent.v,job.v,&member)&&member,"broker not in owner job");
+            check(end&&*end=='\n'&&parent.v,"invalid owner process handle");
+            if(pool)check(GetProcessId(parent.v)&&WaitForSingleObject(parent.v,0)==WAIT_TIMEOUT,"pool not running");
+            else{BOOL member=FALSE;check(IsProcessInJob(parent.v,job.v,&member)&&member,"broker not in owner job");}
             printf("%ls\n",id_text(state.id).c_str());fflush(stdout);
-            if(wants_retirement(parent.v)){
+            if(wants_retirement(parent.v,pool)){
                 auto rdeadline=GetTickCount64()+500;
-                while(WaitForSingleObject(parent.v,0)==WAIT_TIMEOUT&&active_count(job.v)>1&&GetTickCount64()<rdeadline)Sleep(5);
-                check(WaitForSingleObject(parent.v,0)==WAIT_TIMEOUT&&active_count(job.v)==1,"broker still owns live children");
+                const DWORD expected=pool?0u:1u;
+                while(WaitForSingleObject(parent.v,0)==WAIT_TIMEOUT&&active_count(job.v)>expected&&GetTickCount64()<rdeadline)Sleep(5);
+                check(WaitForSingleObject(parent.v,0)==WAIT_TIMEOUT&&active_count(job.v)==expected,"broker still owns live children");
                 cleaned=state.retire();reply(cleaned?"retired":"refused");}
         }catch(const std::exception &e){fprintf(stderr,"[owner] %s\n",e.what());reply("refused");}
-        // Even if EOF arrived early, do not retire another live generation. The guardian is
-        // outside this job; it never kills a PID from disk or a caller-supplied job.
+        // A pool slot can retire independently, even if the control writer
+        // disappears. Its private job never contains the pool or another slot.
+        // Ordinary brokers still use the process object as the death signal.
         if(!parent.v){state.retire();return 1;}
-        check(WaitForSingleObject(parent.v,INFINITE)==WAIT_OBJECT_0,"broker wait");
+        if(!pool)check(WaitForSingleObject(parent.v,INFINITE)==WAIT_OBJECT_0,"broker wait");
         if(active_count(job.v)){check(!!TerminateJobObject(job.v,1),"retire broker descendants");auto deadline=GetTickCount64()+15000;
             while(active_count(job.v)){check(GetTickCount64()<deadline,"descendants did not exit");Sleep(25);}}
         return cleaned||state.retire()?0:1;

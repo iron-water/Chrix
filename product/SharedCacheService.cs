@@ -25,7 +25,7 @@ internal sealed record WarmClaimResult(
     uint AppliedIoPriority,
     uint WorkingSetBoosted);
 
-internal static class SharedCacheService
+internal static partial class SharedCacheService
 {
     static readonly string[] ValidKinds = ["image", "aot", "range", "template"];
     static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
@@ -366,14 +366,14 @@ internal static class SharedCacheService
         return new { published = true, root, artifact = entry, fullPath = dst };
     }
 
-    static byte[] ReadFrame(Stream s)
+    static async ValueTask<byte[]> ReadFrameAsync(Stream s, CancellationToken cancellation)
     {
         byte[] hdr = new byte[4];
-        s.ReadExactly(hdr);
+        await s.ReadExactlyAsync(hdr, cancellation).ConfigureAwait(false);
         int len = BinaryPrimitives.ReadInt32LittleEndian(hdr);
         if (len is < 1 or > 65536) throw new IOException("bad cache frame");
         byte[] body = new byte[len];
-        s.ReadExactly(body);
+        await s.ReadExactlyAsync(body, cancellation).ConfigureAwait(false);
         return body;
     }
 
@@ -433,9 +433,11 @@ internal static class SharedCacheService
     internal static object HandleReadOnlyRequest(string root, JsonElement req, NamedPipeServerStream? pipeServer = null, WarmWorkerPool? warmPool = null)
     {
         string op = req.TryGetProperty("op", out var opEl) ? (opEl.GetString() ?? "") : "";
-        var m = LoadManifest(root);
+        // Warm claims and verification are independent of the optional artifact
+        // manifest. A corrupt or absent manual cache must not break a standby.
         if (op == "status")
         {
+            var m = LoadManifest(root);
             long totalBytes = m.Artifacts.Sum(a => a.Bytes);
             return new
             {
@@ -452,19 +454,22 @@ internal static class SharedCacheService
                 warmPoolReady = warmPool?.ReadyCount ?? 0,
                 warmPoolActive = warmPool?.ActiveClaimedCount ?? 0,
                 warmPoolTotalClaimed = warmPool?.TotalClaimed ?? 0,
+                warmPoolTotalSpawned = warmPool?.TotalSpawned ?? 0,
+                warmPoolSpawnFailures = warmPool?.SpawnFailures ?? 0,
+                warmPoolRetirement = warmPool?.RetirementStatus(),
                 updatedUtc = m.UpdatedUtc
             };
         }
         if (op == "list")
         {
-            return new { ok = true, readOnly = true, root, artifacts = m.Artifacts };
+            return new { ok = true, readOnly = true, root, artifacts = LoadManifest(root).Artifacts };
         }
         if (op == "resolve")
         {
             string kind = CleanKind(req.GetProperty("kind").GetString() ?? "");
             string query = req.GetProperty("query").GetString() ?? "";
             string? arch = req.TryGetProperty("arch", out var aEl) ? aEl.GetString() : null;
-            var hit = m.Artifacts.FirstOrDefault(a =>
+            var hit = LoadManifest(root).Artifacts.FirstOrDefault(a =>
                 a.Kind == kind
                 && (string.IsNullOrEmpty(arch) || a.Architecture == arch)
                 && (a.Name.Equals(query, StringComparison.OrdinalIgnoreCase) || a.Sha256.Equals(query, StringComparison.OrdinalIgnoreCase)));
@@ -493,7 +498,7 @@ internal static class SharedCacheService
             string? name = req.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String ? nEl.GetString() : null;
             return WarmPublishedArtifacts(root, kind, name);
         }
-        if (op == "claim-warm")
+        if (op is "claim-warm" or "release-warm")
         {
             if (warmPool == null || pipeServer == null)
                 return new { ok = false, error = "warm standby pool not active" };
@@ -501,13 +506,9 @@ internal static class SharedCacheService
                 return new { ok = false, error = "could not identify claiming broker process" };
             if (req.TryGetProperty("brokerPid", out var bpEl) && bpEl.GetUInt32() != clientPid)
                 return new { ok = false, error = "broker PID mismatch" };
-            return warmPool.HandleClaim(clientPid, req, pipeServer);
-        }
-        if (op == "release-warm")
-        {
-            if (warmPool == null) return new { ok = false, error = "warm standby pool not active" };
-            uint workerPid = req.GetProperty("workerPid").GetUInt32();
-            return warmPool.HandleRelease(workerPid);
+            return op == "claim-warm"
+                ? warmPool.HandleClaim(clientPid, req, pipeServer)
+                : warmPool.HandleRelease(req.GetProperty("workerPid").GetUInt32(), clientPid);
         }
         // Strictly reject any write/mutate/delete opcode over IPC: the cache service is read-only infrastructure.
         return new { ok = false, error = $"operation '{op}' rejected: shared cache pipe is strictly read-only" };
@@ -517,9 +518,16 @@ internal static class SharedCacheService
     {
         string root = Path.GetFullPath(rootOverride ?? HostCapabilities.DefaultSharedCacheRoot);
         string pipe = pipeNameOverride ?? Environment.GetEnvironmentVariable("CHRIX_CACHE_PIPE") ?? HostCapabilities.DefaultCachePipeName;
-        if (!Directory.Exists(root)) Init(root);
-
         var (elevated, _) = HostCapabilities.QueryElevation();
+        // A manually named pool must not join another owner's listener. Keep
+        // the Windows service's read-only cache separate from standby IPC.
+        bool standby = warmPoolCount > 0 || pipe.Equals(ResidentPipe, StringComparison.OrdinalIgnoreCase);
+        NamedPipeServerStream Listen(bool first) => standby ? DaemonServer.Listen(pipe, first) :
+            new NamedPipeServerStream(pipe, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
+                PipeTransmissionMode.Byte, PipeOptions.Asynchronous | (elevated ? PipeOptions.None : PipeOptions.CurrentUserOnly)
+                    | (first ? PipeOptions.FirstPipeInstance : PipeOptions.None));
+        using var listener = Listen(true);
+        if (!Directory.Exists(root)) Init(root);
         WarmWorkerPool? warmPool = null;
         if (warmPoolCount > 0)
         {
@@ -533,44 +541,14 @@ internal static class SharedCacheService
             _ = Task.Run(() => { try { WarmPublishedArtifacts(root); } catch { } });
         }
 
-        var active = new List<Task>();
-        Console.WriteLine(JsonSerializer.Serialize(new { serving = true, readOnly = true, pipe, root, elevated, warmPool = warmPoolCount }, Json));
-        Console.Out.Flush();
-
         try
         {
-            while (!cancel.IsCancellationRequested)
-            {
-                active.RemoveAll(t => t.IsCompleted);
-                if (active.Count >= 16) { Task.WaitAny(active.ToArray(), cancel); continue; }
-                // Non-elevated daemon binds CurrentUserOnly; elevated Windows Service allows cross-user read-only clients.
-                var opts = PipeOptions.Asynchronous | (elevated ? PipeOptions.None : PipeOptions.CurrentUserOnly);
-                var server = new NamedPipeServerStream(pipe, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte, opts);
-                try { server.WaitForConnectionAsync(cancel).GetAwaiter().GetResult(); }
-                catch { server.Dispose(); if (cancel.IsCancellationRequested) break; continue; }
-                active.Add(Task.Run(() =>
-                {
-                    using (server)
-                    {
-                        try
-                        {
-                            byte[] raw = ReadFrame(server);
-                            using var doc = JsonDocument.Parse(raw);
-                            object reply = HandleReadOnlyRequest(root, doc.RootElement, server, warmPool);
-                            WriteFrame(server, JsonSerializer.SerializeToUtf8Bytes(reply));
-                        }
-                        catch (Exception ex)
-                        {
-                            try { WriteFrame(server, JsonSerializer.SerializeToUtf8Bytes(new { ok = false, error = ex.Message })); } catch { }
-                        }
-                    }
-                }));
-            }
+            Console.WriteLine(JsonSerializer.Serialize(new { serving = true, readOnly = true, pipe, root, elevated, warmPool = warmPoolCount }, Json));
+            Console.Out.Flush();
+            ServeClients(listener, Listen, root, warmPool, resident: false, cancel).GetAwaiter().GetResult();
         }
-        catch (OperationCanceledException) { }
         finally
         {
-            try { Task.WaitAll(active.ToArray(), 3000); } catch { }
             warmPool?.Dispose();
             ClearPins();
         }
@@ -601,7 +579,8 @@ internal static class SharedCacheService
             return null;
         try
         {
-            string pipe = pipeNameOverride ?? Environment.GetEnvironmentVariable("CHRIX_CACHE_PIPE") ?? HostCapabilities.DefaultCachePipeName;
+            string pipe = pipeNameOverride ?? Environment.GetEnvironmentVariable("CHRIX_CACHE_PIPE") ??
+                (!WarmPoolDisabled && HostCapabilities.IsNamedPipeReachable(ResidentPipe) ? ResidentPipe : HostCapabilities.DefaultCachePipeName);
             if (!HostCapabilities.IsNamedPipeReachable(pipe)) return null;
             var rep = RequestPipe(new { op = "verify-file", path = Path.GetFullPath(path), expectedSha256 }, pipe, 15000);
             if (rep.TryGetProperty("ok", out var ok) && ok.GetBoolean() && rep.TryGetProperty("matched", out var m))
@@ -618,11 +597,10 @@ internal static class SharedCacheService
         ulong affinityMask, uint priorityClass, uint cpuRateCapPct, uint ioPriority, uint memPriority, uint flags,
         string? pipeNameOverride = null, nint netWake = 0, nint initrdSection = 0, uint initrdSize = 0)
     {
-        if (string.Equals(Environment.GetEnvironmentVariable("CHRIX_NO_WARM_POOL"), "1", StringComparison.Ordinal))
-            return null;
+        if (WarmPoolDisabled) return null;
         try
         {
-            string pipe = pipeNameOverride ?? Environment.GetEnvironmentVariable("CHRIX_CACHE_PIPE") ?? HostCapabilities.DefaultCachePipeName;
+            string pipe = pipeNameOverride ?? WarmPipeName;
             if (!HostCapabilities.IsNamedPipeReachable(pipe)) return null;
             var rep = RequestPipe(new
             {
@@ -651,7 +629,7 @@ internal static class SharedCacheService
                 memPriority,
                 flags,
                 netWake = (ulong)netWake
-            }, pipe, 1500);
+            }, pipe, 1500, requirePeer: true);
             if (rep.TryGetProperty("ok", out var ok) && ok.GetBoolean() && rep.TryGetProperty("claimed", out var cl) && cl.GetBoolean())
             {
                 return new WarmClaimResult(
@@ -672,9 +650,9 @@ internal static class SharedCacheService
     {
         try
         {
-            string pipe = pipeNameOverride ?? Environment.GetEnvironmentVariable("CHRIX_CACHE_PIPE") ?? HostCapabilities.DefaultCachePipeName;
+            string pipe = pipeNameOverride ?? WarmPipeName;
             if (HostCapabilities.IsNamedPipeReachable(pipe))
-                _ = RequestPipe(new { op = "release-warm", workerPid }, pipe, 1000);
+                _ = RequestPipe(new { op = "release-warm", workerPid }, pipe, 1000, requirePeer: true);
         }
         catch { }
     }
@@ -688,13 +666,18 @@ internal static class SharedCacheService
         return new { transport = "local", root, reply = WarmPublishedArtifacts(root, kind, name) };
     }
 
-    internal static JsonElement RequestPipe(object request, string? pipeNameOverride = null, int timeoutMs = 2000)
+    internal static JsonElement RequestPipe(object request, string? pipeNameOverride = null, int timeoutMs = 2000, bool requirePeer = false)
     {
         string pipe = pipeNameOverride ?? Environment.GetEnvironmentVariable("CHRIX_CACHE_PIPE") ?? HostCapabilities.DefaultCachePipeName;
-        using var client = new NamedPipeClientStream(".", pipe, PipeDirection.InOut, PipeOptions.None);
+        requirePeer |= pipe.Equals(ResidentPipe, StringComparison.OrdinalIgnoreCase);
+        using var client = new NamedPipeClientStream(".", pipe, PipeDirection.InOut,
+            requirePeer ? Chrix.Sdk.LocalPipePeer.Options : PipeOptions.Asynchronous);
         client.Connect(timeoutMs);
+        if (requirePeer) Chrix.Sdk.LocalPipePeer.Verify(client);
         WriteFrame(client, JsonSerializer.SerializeToUtf8Bytes(request));
-        byte[] reply = ReadFrame(client);
+        // Do not time out an in-flight activation and launch a second guest
+        // after ownership may have transferred. Broken pipes still signal EOF.
+        byte[] reply = ReadFrameAsync(client, CancellationToken.None).AsTask().GetAwaiter().GetResult();
         using var doc = JsonDocument.Parse(reply);
         return doc.RootElement.Clone();
     }
@@ -730,6 +713,9 @@ internal static class SharedCacheService
     internal static object StatusOrList(string op, string? rootOverride, string? pipeNameOverride)
     {
         string pipe = pipeNameOverride ?? Environment.GetEnvironmentVariable("CHRIX_CACHE_PIPE") ?? HostCapabilities.DefaultCachePipeName;
+        if (op == "status" && pipeNameOverride == null && rootOverride == null && WarmPipeName == ResidentPipe
+            && !WarmPoolDisabled && DaemonServer.Elevated && HostCapabilities.IsNamedPipeReachable(ResidentPipe))
+            pipe = ResidentPipe;
         if (HostCapabilities.IsNamedPipeReachable(pipe))
         {
             return new { transport = "named-pipe", pipe, reply = RequestPipe(new { op }, pipe) };

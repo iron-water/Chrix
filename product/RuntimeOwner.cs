@@ -14,6 +14,7 @@ internal sealed class RuntimeOwner(Process child, Guid id, nuint jobHandle) : ID
     internal SafeProcessHandle Guardian => child.SafeHandle;
     internal nuint RemoteJob => jobHandle;
     [DllImport("chrix-job", ExactSpelling = true)] static extern nuint chrix_join_owner(SafeProcessHandle guardian, nuint remoteJob);
+    [DllImport("chrix-job", ExactSpelling = true)] static extern nuint chrix_watch_pool(SafeProcessHandle guardian);
     [DllImport("chrix-job", CharSet = CharSet.Unicode, ExactSpelling = true)] static extern int chrix_runtime_owner_ex2(string runtime, string initrd, uint machine, string? kernelOverride, string? aotOverride, uint flags);
     internal static int Serve(string[] a)
     {
@@ -23,12 +24,15 @@ internal sealed class RuntimeOwner(Process child, Guid id, nuint jobHandle) : ID
         uint flags = a.Length >= 7 && uint.TryParse(a[6], out uint f) ? f : 0u;
         return chrix_runtime_owner_ex2(a[1], a[2], m, kOverride, aotOverride, flags);
     }
-    static string Read(Process p, int seconds) => p.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(seconds)).GetAwaiter().GetResult() ?? throw new IOException("runtime owner disconnected");
-    internal static RuntimeOwner Start(string runtime, string initrd, uint machine, string? instance, string? kernelOverride = null, string? aotOverride = null, bool allowElevatedBroker = false, bool zeroCopyInitrd = false, bool standbyStage = false, string? stageRoot = null)
+    static string Read(Process p, int seconds, CancellationToken token = default) => p.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(seconds), token).GetAwaiter().GetResult() ?? throw new IOException("runtime owner disconnected");
+    internal static RuntimeOwner Start(string runtime, string initrd, uint machine, string? instance, string? kernelOverride = null, string? aotOverride = null, bool allowElevatedBroker = false, bool zeroCopyInitrd = false, bool standbyStage = false, string? stageRoot = null, CancellationToken token = default, bool quiet = false)
     {
         var exe = Environment.ProcessPath ?? throw new IOException("missing broker executable path");
         string nativeOwner = Path.Combine(AppContext.BaseDirectory, "chrix-owner.exe");
-        bool useNativeOwner = File.Exists(nativeOwner) && File.Exists(Path.Combine(AppContext.BaseDirectory, "chrix-job.dll"));
+        // The CLI's --internal-runtime-owner uses the same chrix-job.dll as
+        // this process. An old standalone owner may wait for a permanent pool
+        // to exit because it only understands the cold broker protocol.
+        bool useNativeOwner = !standbyStage && File.Exists(nativeOwner) && File.Exists(Path.Combine(AppContext.BaseDirectory, "chrix-job.dll"));
         var si = new ProcessStartInfo(useNativeOwner ? nativeOwner : exe)
         {
             UseShellExecute = false,
@@ -46,7 +50,7 @@ internal sealed class RuntimeOwner(Process child, Guid id, nuint jobHandle) : ID
             si.ArgumentList.Add("--internal-runtime-owner");
         }
         foreach (var arg in new[] { runtime, initrd, machine.ToString(CultureInfo.InvariantCulture) }) si.ArgumentList.Add(arg);
-        uint flags = (allowElevatedBroker ? 1u : 0u) | (zeroCopyInitrd ? 2u : 0u) | (standbyStage ? 4u : 0u);
+        uint flags = (allowElevatedBroker ? 1u : 0u) | (zeroCopyInitrd ? 2u : 0u) | (standbyStage ? 4u | 16u : 0u);
         if (!string.IsNullOrEmpty(kernelOverride) || !string.IsNullOrEmpty(aotOverride) || flags != 0u)
         {
             si.ArgumentList.Add(!string.IsNullOrEmpty(kernelOverride) ? Path.GetFullPath(kernelOverride) : "-");
@@ -56,14 +60,26 @@ internal sealed class RuntimeOwner(Process child, Guid id, nuint jobHandle) : ID
         var p = Process.Start(si) ?? throw new IOException("runtime owner did not start");
         try
         {
-            nuint job = nuint.Parse(Read(p, 30), CultureInfo.InvariantCulture), parent = chrix_join_owner(p.SafeHandle, job);
+            nuint job = nuint.Parse(Read(p, 30, token), CultureInfo.InvariantCulture);
+            // Standby has a per-slot outer Job. The daemon must remain outside
+            // so retiring one worker cannot affect other slots or the daemon.
+            nuint parent = standbyStage ? chrix_watch_pool(p.SafeHandle) : chrix_join_owner(p.SafeHandle, job);
             if (parent == 0) throw new IOException("broker lifetime Job assignment refused");
             p.StandardInput.WriteLine(parent.ToString(CultureInfo.InvariantCulture)); p.StandardInput.Flush();
-            if (!Guid.TryParseExact(Read(p, 90), "D", out var session)) throw new IOException("runtime owner could not prepare stage/profile");
-            Console.Error.WriteLine("[runtime-owner] " + FormatReceipt(session, instance, Environment.ProcessId, p.Id, !string.IsNullOrEmpty(aotOverride)));
+            if (!Guid.TryParseExact(Read(p, 90, token), "D", out var session)) throw new IOException("runtime owner could not prepare stage/profile");
+            if (!quiet) Console.Error.WriteLine("[runtime-owner] " + FormatReceipt(session, instance, Environment.ProcessId, p.Id, !string.IsNullOrEmpty(aotOverride)));
             return new(p, session, job);
         }
-        catch { p.StandardInput.Close(); p.Dispose(); throw; }
+        catch { ClosePipes(p); throw; }
+    }
+    static void ClosePipes(Process guardian)
+    {
+        try { guardian.StandardInput.Dispose(); }
+        finally
+        {
+            try { guardian.StandardOutput.Dispose(); }
+            finally { guardian.Dispose(); }
+        }
     }
     static string FormatReceipt(Guid session, string? instance, int broker, int guardian, bool sharedAot)
     {
@@ -93,6 +109,6 @@ internal sealed class RuntimeOwner(Process child, Guid id, nuint jobHandle) : ID
             child.StandardInput.WriteLine("retire"); child.StandardInput.Flush();
             if (Read(child, 25) != "retired") throw new IOException("runtime retirement not confirmed; no unverified cleanup");
         }
-        finally { child.StandardInput.Close(); child.Dispose(); } // guardian waits on our kernel process object, not this pipe/PID
+        finally { ClosePipes(child); }
     }
 }

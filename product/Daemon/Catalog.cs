@@ -827,6 +827,7 @@ internal static class Catalog
         var env = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var key in new[] { "SystemRoot", "SystemDrive", "windir", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
             "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "USERNAME", "USERDOMAIN", "CHRIX_NO_LARGE_PAGES",
+            "CHRIX_USER_MODE", "CHRIX_NO_WARM_POOL", "CHRIX_NO_WINTUN",
             "CHRIX_VERIFY_STRICT", "CHRIX_DEV_CMDLINE", "CHRIX_CACHE_PIPE", "CHRIX_COLD_SPACE_BUDGET_BYTES", "CHRIX_BLK_STATS", "CHRIX_9P_STATS" })
             if (Environment.GetEnvironmentVariable(key) is { Length: > 0 } value) env[key] = value;
         env["PATH"] = Environment.SystemDirectory;
@@ -836,9 +837,9 @@ internal static class Catalog
         env["CHRIX_HOME"] = Workspace.Home;
         env["CHRIX_RUNTIME"] = Program.Runtime;
         env["CHRIX_PIPE"] = DaemonServer.PipeName();
-        // The detached broker owns the cold-launch job, which is retired if it dies before readiness.
-        env["CHRIX_NO_WARM_POOL"] = "1";
-        foreach (var key in new[] { "CHRIX_ASSETS", "CHRIX_STAGE_ROOT", "CHRIX_SHARED_CACHE" })
+        // Deterministic replay always owns a fresh, cold-launch job.
+        if (replay != null) env["CHRIX_NO_WARM_POOL"] = "1";
+        foreach (var key in new[] { "CHRIX_ASSETS", "CHRIX_STAGE_ROOT", "CHRIX_SHARED_CACHE", "CHRIX_WINTUN_DLL" })
             if (Environment.GetEnvironmentVariable(key) is { Length: > 0 } path) env[key] = Path.GetFullPath(path);
         string? runtimeRoot = Directory.GetParent(RuntimeEnvironment.GetRuntimeDirectory().TrimEnd('\\', '/'))?.Parent?.Parent?.FullName;
         if (runtimeRoot != null && Directory.Exists(Path.Combine(runtimeRoot, "host", "fxr"))) env["DOTNET_ROOT_X64"] = runtimeRoot;

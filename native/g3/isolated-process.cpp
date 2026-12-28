@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Compiled after a small, frozen prefix of the G0 Windows handle/ACL helpers.
-// Tier 0: non-elevated broker per temporary zero-capability AppContainer worker.
-// Tier 1A/1B opt-in: supports Broker-created SEC_LARGE_PAGES section inheritance,
-// bounded SMP affinity/priority/CPU-rate-cap scheduling, working-set protection,
-// optional DOTNET_GCLargePages passthrough, single-use warm standby AppContainer pool,
-// and explicit elevated-broker launch that STILL drops the worker into a non-elevated
-// zero-capability AppContainer.
+// Both ordinary and elevated brokers launch a non-elevated, zero-capability
+// AppContainer worker. Cold launch and single-use standby activation share policy.
 // ChrixLaunchOpts::flags bits:
-//   0x01: allowElevatedBroker (Tier 1B opt-in)
+//   0x01: allowElevatedBroker (also required for an elevated broker in user mode)
 //   0x02: pass DOTNET_GCLargePages=1 to worker environment
-//   0x04: 1A SeIncreaseBasePriorityPrivilege granted (allows bounded HIGH + IoPriorityHintHigh)
+//   0x04: broker enabled SeIncreaseBasePriorityPrivilege (checked against its token)
 //   0x08: boost soft working set to keep large AOT DLL & guest RAM resident
 //   0x10: standby mode (launch Chrix.Worker.exe --standby <machine> with activation pipes only)
+//   0x20: elevated scheduling, including a hard working-set floor when memory permits
+//   0x40: automatic affinity, only if enough physical performance cores are usable
 //   bits 8..11: broker vCPU count (0 = legacy staged configuration)
+#include <algorithm>
+#include <cstddef>
+#include <new>
 #include <thread>
 #include <bcrypt.h>
 #include <winioctl.h>
@@ -20,7 +21,7 @@ struct ChrixLaunchOpts {
     unsigned size;
     unsigned flags;
     HANDLE ramSection;         // optional Broker-created SEC_LARGE_PAGES section handle
-    unsigned long long affinityMask; // 0 = inherit
+    unsigned long long affinityMask; // 0 = inherit, or detect P cores with flag 0x40
     unsigned priorityClass;    // 0 = normal, ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS
     unsigned cpuRateCapPct;    // 0 = uncapped, 1..95 = Job hard CPU rate cap (%)
     unsigned ioPriority;       // 0 = default, 2 = normal, 3 = high
@@ -128,62 +129,146 @@ static void jc_bg_stop(Session *s){
     if(s->jcThread.joinable())s->jcThread.join();
 }
 typedef LONG (NTAPI *NtSetInfoProcFn)(HANDLE,ULONG,PVOID,ULONG);
-static void try_boost_working_set(HANDLE child,unsigned ramMiB,Session *s){
+// A pool may be spawning other workers concurrently. Enable existing scheduling
+// rights only on this thread, after child token validation and before any resume.
+// Do not replace an existing impersonation token or adjust the pool process token.
+struct SchedulingPrivileges {
+    H threadToken;
+    bool active=false;
+    explicit SchedulingPrivileges(bool requested){
+        if(!requested||OpenThreadToken(GetCurrentThread(),TOKEN_QUERY,TRUE,&threadToken.v)||GetLastError()!=ERROR_NO_TOKEN)return;
+        if(!ImpersonateSelf(SecurityImpersonation))return;
+        active=true;
+        if(!OpenThreadToken(GetCurrentThread(),TOKEN_ADJUST_PRIVILEGES,TRUE,&threadToken.v))return;
+        for(const wchar_t *name:{L"SeIncreaseBasePriorityPrivilege",L"SeIncreaseWorkingSetPrivilege"}){
+            TOKEN_PRIVILEGES tp{};
+            tp.PrivilegeCount=1;
+            tp.Privileges[0].Attributes=SE_PRIVILEGE_ENABLED;
+            if(LookupPrivilegeValueW(nullptr,name,&tp.Privileges[0].Luid))
+                AdjustTokenPrivileges(threadToken.v,FALSE,&tp,0,nullptr,nullptr);
+        }
+    }
+    ~SchedulingPrivileges(){
+        if(active&&!RevertToSelf()){
+            // Never leave scheduling rights enabled on a reused pool thread.
+            if(threadToken.v)AdjustTokenPrivileges(threadToken.v,TRUE,nullptr,0,nullptr,nullptr);
+            SetThreadToken(nullptr,nullptr);
+        }
+    }
+};
+static bool priority_privilege_enabled(HANDLE token){
+    LUID id{};
+    if(!LookupPrivilegeValueW(nullptr,L"SeIncreaseBasePriorityPrivilege",&id))return false;
+    try{
+        auto bytes=info(token,TokenPrivileges);
+        const auto *privs=reinterpret_cast<const TOKEN_PRIVILEGES *>(bytes.data());
+        for(DWORD i=0;i<privs->PrivilegeCount;++i){
+            const auto &p=privs->Privileges[i];
+            if(p.Luid.LowPart==id.LowPart&&p.Luid.HighPart==id.HighPart)return (p.Attributes&SE_PRIVILEGE_ENABLED)!=0;
+        }
+    }catch(...){ /* Optional scheduling must not block launch. */ }
+    return false;
+}
+// A single affinity mask cannot express multiple processor groups. Count eligible
+// physical cores after applying the broker and worker constraints, excluding SMT siblings.
+static DWORD_PTR available_performance_cores(DWORD_PTR allowed,unsigned vcpus){
+    if(!allowed||!vcpus||GetActiveProcessorGroupCount()!=1)return 0;
+    DWORD bytes=0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore,nullptr,&bytes);
+    if(!bytes)return 0;
+    std::unique_ptr<BYTE[]> buf(new(std::nothrow) BYTE[bytes]);
+    using Row=SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX;
+    if(!buf||!GetLogicalProcessorInformationEx(RelationProcessorCore,reinterpret_cast<Row *>(buf.get()),&bytes))return 0;
+    DWORD_PTR mask=0;
+    unsigned count=0;
+    BYTE slowest=255,fastest=0;
+    for(DWORD off=0;off<bytes;){
+        constexpr size_t minRow=offsetof(Row,Processor)+sizeof(PROCESSOR_RELATIONSHIP);
+        if(bytes-off<minRow)return 0;
+        const auto *row=reinterpret_cast<const Row *>(buf.get()+off);
+        if(row->Size<minRow||row->Size>bytes-off||row->Relationship!=RelationProcessorCore)return 0;
+        const auto &core=row->Processor;
+        if(core.GroupCount!=1||core.GroupMask[0].Group!=0)return 0;
+        const BYTE level=core.EfficiencyClass;
+        slowest=(std::min)(slowest,level);
+        if(level>fastest){fastest=level;count=0;mask=0;}
+        DWORD_PTR bits=core.GroupMask[0].Mask&allowed;
+        if(bits&&level==fastest){mask|=bits;++count;}
+        off+=row->Size;
+    }
+    return fastest>slowest&&count>=vcpus?mask:0;
+}
+static void try_boost_working_set(HANDLE child,unsigned ramMiB,bool largePages,bool hard,Session *s){
     MEMORYSTATUSEX ms{};ms.dwLength=sizeof(ms);
     if(!GlobalMemoryStatusEx(&ms)||ms.ullAvailPhys<(512ULL<<20))return;
-    // Soft working-set floor covering guest RAM + ~320 MiB offline AOT image, capped at 1/3 of available RAM.
-    SIZE_T want=((SIZE_T)ramMiB+384ULL)<<20;
-    SIZE_T cap=(SIZE_T)(ms.ullAvailPhys/3ULL);
-    if(want>cap)want=cap;
+    // A large-page section has already consumed its resident budget outside the
+    // working set. Reserve only the pageable arena and the AOT/runtime footprint.
+    const SIZE_T arena=largePages?0:(SIZE_T)ramMiB<<20;
+    const SIZE_T want=(std::min)(arena+(384ULL<<20),ms.ullAvailPhys/3ULL);
     if(want<(64ULL<<20))return;
-    SIZE_T maxWs=want+(512ULL<<20);
-    if(maxWs>(SIZE_T)(ms.ullTotalPhys/2ULL))maxWs=(SIZE_T)(ms.ullTotalPhys/2ULL);
-    if(maxWs<=want)maxWs=want+(64ULL<<20);
-    // Soft min/max limits (QUOTA_LIMITS_HARDWS_*_DISABLE): prevents idle trimming without hard-locking host RAM.
+    const SIZE_T maxWs=(std::min)(want+(512ULL<<20),ms.ullAvailPhys/2ULL);
+    const SIZE_T remaining=arena+(768ULL<<20);
+    const SIZE_T reserve=(std::max)(1ULL<<30,ms.ullTotalPhys/8ULL);
+    if(hard&&ms.ullAvailPhys>=remaining+reserve&&ms.ullAvailPageFile>=remaining&&
+       SetProcessWorkingSetSizeEx(child,want,maxWs,QUOTA_LIMITS_HARDWS_MIN_ENABLE|QUOTA_LIMITS_HARDWS_MAX_DISABLE)){
+        s->workingSetBoosted=1;
+        return;
+    }
+    // Keep the soft hint if headroom or privilege is insufficient for a hard floor.
     if(SetProcessWorkingSetSizeEx(child,want,maxWs,QUOTA_LIMITS_HARDWS_MIN_DISABLE|QUOTA_LIMITS_HARDWS_MAX_DISABLE))
         s->workingSetBoosted=1;
 }
-static void apply_worker_scheduling(HANDLE job,HANDLE child,bool elevated,unsigned ramMiB,const ChrixLaunchOpts *opts,Session *s){
+static void apply_worker_scheduling(HANDLE broker,HANDLE brokerToken,unsigned ramMiB,bool largePages,const ChrixLaunchOpts *opts,Session *s){
     if(!opts)return;
-    const bool allowHigh=(elevated&&(opts->flags&1u)!=0)||((opts->flags&4u)!=0);
+    HANDLE child=s->child.v;
+    // Warm requests come from a pipe. Validate claims against the authenticated
+    // broker token, even if the pool itself happens to be elevated.
+    TOKEN_ELEVATION elevation{};DWORD got=0;
+    const bool elevated=(opts->flags&1u)!=0&&GetTokenInformation(brokerToken,TokenElevation,&elevation,sizeof(elevation),&got)&&elevation.TokenIsElevated;
+    const bool admin=elevated&&(opts->flags&0x20u)!=0;
+    const bool allowHigh=elevated||((opts->flags&4u)!=0&&priority_privilege_enabled(brokerToken));
+    SchedulingPrivileges privileges(admin||(allowHigh&&opts->priorityClass==HIGH_PRIORITY_CLASS));
+    bool capped=false;
     // Hard anti-starvation Job CPU rate cap (keeps Windows desktop UI responsive under high priority).
     if(opts->cpuRateCapPct>=1u&&opts->cpuRateCapPct<=95u){
         JOBOBJECT_CPU_RATE_CONTROL_INFORMATION rc{};
         rc.ControlFlags=JOB_OBJECT_CPU_RATE_CONTROL_ENABLE|JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
         rc.CpuRate=opts->cpuRateCapPct*100u;
-        SetInformationJobObject(job,JobObjectCpuRateControlInformation,&rc,sizeof(rc));
+        capped=!!SetInformationJobObject(s->job.v,JobObjectCpuRateControlInformation,&rc,sizeof(rc));
     }
-    if(opts->affinityMask!=0){
-        DWORD_PTR procMask=0,sysMask=0;
-        if(GetProcessAffinityMask(GetCurrentProcess(),&procMask,&sysMask)){
-            DWORD_PTR safe=(DWORD_PTR)(opts->affinityMask & (unsigned long long)procMask);
-            if(safe!=0&&SetProcessAffinityMask(child,safe))s->appliedAffinity=(unsigned long long)safe;
+    const bool autoAffinity=(opts->flags&0x40u)!=0;
+    if(opts->affinityMask||autoAffinity){
+        DWORD_PTR brokerMask=0,childMask=0,sysMask=0;
+        if(GetProcessAffinityMask(broker,&brokerMask,&sysMask)&&GetProcessAffinityMask(child,&childMask,&sysMask)){
+            DWORD_PTR safe=brokerMask&childMask;
+            if(opts->affinityMask)safe&=opts->affinityMask;
+            if(autoAffinity)safe=available_performance_cores(safe,(opts->flags>>8)&15u);
+            if(safe)SetProcessAffinityMask(child,safe);
         }
     }
+    const bool boundedHigh=allowHigh&&capped&&opts->cpuRateCapPct<=90u;
     if(opts->priorityClass!=0){
         DWORD want=NORMAL_PRIORITY_CLASS;
         if(opts->priorityClass==ABOVE_NORMAL_PRIORITY_CLASS)want=ABOVE_NORMAL_PRIORITY_CLASS;
-        else if(opts->priorityClass==HIGH_PRIORITY_CLASS&&allowHigh&&opts->cpuRateCapPct>=1u&&opts->cpuRateCapPct<=95u)want=HIGH_PRIORITY_CLASS;
-        else if(opts->priorityClass==HIGH_PRIORITY_CLASS)want=ABOVE_NORMAL_PRIORITY_CLASS; // graceful cap if unauthorized or uncapped
-        SetPriorityClass(child,want);
+        else if(opts->priorityClass==HIGH_PRIORITY_CLASS)
+            want=boundedHigh?HIGH_PRIORITY_CLASS:ABOVE_NORMAL_PRIORITY_CLASS;
+        if(!SetPriorityClass(child,want)&&want==HIGH_PRIORITY_CLASS)SetPriorityClass(child,ABOVE_NORMAL_PRIORITY_CLASS);
     }
     s->appliedPriority=GetPriorityClass(child);
-    if(s->appliedAffinity==0){
-        DWORD_PTR pm=0,sm=0;if(GetProcessAffinityMask(child,&pm,&sm))s->appliedAffinity=(unsigned long long)pm;
-    }
-    // Opt out of Windows 11 EcoQoS execution-speed throttling for hidden-desktop worker processes (non-privileged API).
-    {
+    DWORD_PTR pm=0,sm=0;if(GetProcessAffinityMask(child,&pm,&sm))s->appliedAffinity=(unsigned long long)pm;
+    // Leave execution-speed policy at the system default for ordinary user-mode launches.
+    if(admin||s->appliedPriority==HIGH_PRIORITY_CLASS){
         PROCESS_POWER_THROTTLING_STATE pts{};
         pts.Version=PROCESS_POWER_THROTTLING_CURRENT_VERSION;
         pts.ControlMask=PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
         pts.StateMask=0;
         SetProcessInformation(child,ProcessPowerThrottling,&pts,sizeof(pts));
     }
-    if(opts->memPriority>=1u&&opts->memPriority<=5u){
+    if(opts->memPriority>=MEMORY_PRIORITY_VERY_LOW&&opts->memPriority<=MEMORY_PRIORITY_NORMAL){
         MEMORY_PRIORITY_INFORMATION mpi{};mpi.MemoryPriority=opts->memPriority;
         SetProcessInformation(child,ProcessMemoryPriority,&mpi,sizeof(mpi));
     }
-    if(opts->ioPriority>=1u&&opts->ioPriority<=3u&&allowHigh){
+    if(opts->ioPriority>=1u&&opts->ioPriority<=3u&&allowHigh&&(opts->ioPriority<3u||boundedHigh)){
         HMODULE nt=GetModuleHandleW(L"ntdll.dll");
         if(nt){
             auto fn=(NtSetInfoProcFn)GetProcAddress(nt,"NtSetInformationProcess");
@@ -193,7 +278,7 @@ static void apply_worker_scheduling(HANDLE job,HANDLE child,bool elevated,unsign
             }
         }
     }
-    if((opts->flags&8u)!=0||opts->ramSection!=nullptr)try_boost_working_set(child,ramMiB,s);
+    if(admin||(opts->flags&8u)!=0||largePages)try_boost_working_set(child,ramMiB,largePages,admin,s);
 }
 /* Sparse-aware FIPS SHA-256 via Windows CNG (BCryptHashData): skips unallocated sparse
  * holes without ReadFile syscalls by feeding a static 1 MiB zero buffer directly into CNG's
@@ -612,7 +697,7 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
         PROCESS_INFORMATION pi={};
         const DWORD cflags=EXTENDED_STARTUPINFO_PRESENT|CREATE_UNICODE_ENVIRONMENT|CREATE_SUSPENDED|(brokerElevated?DETACHED_PROCESS:CREATE_NO_WINDOW);
         if(brokerElevated){
-            // Hard security invariant: even when the broker holds admin rights (Tier 1B opt-in),
+            // Hard security invariant: even when the broker holds admin rights,
             // drop elevation into a non-elevated Medium-IL token before spawning the zero-cap AppContainer worker.
             H dupTok,restricted;
             check(!!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY|TOKEN_DUPLICATE|TOKEN_ASSIGN_PRIMARY|TOKEN_ADJUST_DEFAULT,&dupTok.v),"broker primary token");
@@ -651,7 +736,7 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
         BOOL member=FALSE;
         s->workerElevated=*(DWORD*)we.data();
         check(*(DWORD*)ac.data()==1&&((TOKEN_GROUPS*)cp.data())->GroupCount==0&&s->workerElevated==0&&!adminEnabled&&EqualSid(((TOKEN_APPCONTAINER_INFORMATION*)sid.data())->TokenAppContainer,s->sid)&&IsProcessInJob(s->child.v,s->job.v,&member)&&member&&IsProcessInJob(s->child.v,outer.v,&member)&&member,"unexpected worker privileges/jobs");
-        apply_worker_scheduling(s->job.v,s->child.v,brokerElevated,ram,opts,s.get());
+        if(!standbyMode)apply_worker_scheduling(GetCurrentProcess(),token.v,ram,ramSec!=nullptr,opts,s.get());
         check(ResumeThread(th.v)!=DWORD(-1),"resume");jc_bg_start(s.get());return s.release();
     }catch(const std::exception &e){fprintf(stderr,"[broker] launch: %s\n",e.what());return nullptr;}
 }
@@ -668,8 +753,6 @@ extern "C" __declspec(dllexport) int chrix_activate_standby(
         H selfTok,brokerProc,brokerTok;
         check(!!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&selfTok.v),"pool token");
         auto selfUser=info(selfTok.v,TokenUser);
-        auto selfElev=info(selfTok.v,TokenElevation);
-        const bool poolElevated=((TOKEN_ELEVATION*)selfElev.data())->TokenIsElevated!=0;
         brokerProc.v=OpenProcess(PROCESS_DUP_HANDLE|PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,brokerPid);
         check(brokerProc.v!=nullptr,"open broker for standby handoff");
         check(!!OpenProcessToken(brokerProc.v,TOKEN_QUERY,&brokerTok.v),"broker token");
@@ -704,7 +787,8 @@ extern "C" __declspec(dllexport) int chrix_activate_standby(
         check(!!DuplicateHandle(GetCurrentProcess(),s->child.v,brokerProc.v,&bWait,SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,0),"dup worker wait handle");
         check(!!DuplicateHandle(GetCurrentProcess(),brokerProc.v,GetCurrentProcess(),&lWait,SYNCHRONIZE,FALSE,0),"dup local broker wait");
 
-        if(opts&&(opts->size==sizeof(ChrixLaunchOpts)||opts->size==sizeof(ChrixLaunchOpts)-8||opts->size==sizeof(ChrixLaunchOpts)-24))apply_worker_scheduling(s->job.v,s->child.v,poolElevated,ram,opts,s);
+        if(opts&&(opts->size==sizeof(ChrixLaunchOpts)||opts->size==sizeof(ChrixLaunchOpts)-8||opts->size==sizeof(ChrixLaunchOpts)-24))
+            apply_worker_scheduling(brokerProc.v,brokerTok.v,ram,cRam!=nullptr,opts,s);
 
         *outChildCin=(uintptr_t)cIn;
         *outChildCout=(uintptr_t)cOut;

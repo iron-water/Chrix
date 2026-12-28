@@ -303,7 +303,9 @@ def current_user_sid() -> str:
 
 def current_user_sddl(sid: str | None = None) -> str:
     """Protected DACL with a single ACE: current user gets full control."""
-    return f"D:P(A;;GA;;;{sid or current_user_sid()})"
+    # Elevated tokens otherwise default the owner to BUILTIN\\Administrators.
+    user = sid or current_user_sid()
+    return f"O:{user}D:P(A;;GA;;;{user})"
 
 
 def full_pipe_name(name: str) -> str:

@@ -18,9 +18,16 @@ internal static class Client
         exit = 0;
         if (args.Length == 0 || args[0] is "help" or "--help" or "daemon" or "--internal-app" || Compatibility.IsPrivateEntry(args))
             return false;
-        if ((args[0] is "admin-cache" or "setup-admin" or "admin-net" || (args[0] == "etw" && args.Length > 1 && args[1] == "capture"))
+        if ((args[0] is "admin-cache" or "setup-admin" or "admin-net" or "host-info" or "capabilities" or "tier" || (args[0] == "etw" && args.Length > 1 && args[1] == "capture"))
             && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("CHRIX_PIPE")))
             return false;
+
+        // Backwards-compatible local spelling. Never grant host administration
+        // options on a client-selected endpoint or to a cli.invoke request.
+        if (args[0] is "boot" or "start" && args[^1] == "--admin-opt-in" &&
+            string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("CHRIX_PIPE")) &&
+            HostCapabilities.QueryElevation().Elevated)
+            args = args[..^1];
 
         using var cancelled = new CancellationTokenSource();
         bool detached = false;
@@ -87,8 +94,6 @@ internal static class Client
 
     static void Launch(string pipe)
     {
-        if (HostCapabilities.QueryElevation().Elevated)
-            throw new UnauthorizedAccessException("start chrixd from a non-elevated Windows session");
         var self = SelfStartInfo();
         var argv = new[] { self.FileName }.Concat(self.ArgumentList).Concat(new[] { "daemon", "--pipe", pipe });
         if (int.TryParse(Environment.GetEnvironmentVariable("CHRIX_DAEMON_IDLE_SECONDS"), out int idle) && idle is >= 1 and <= 86400)
@@ -100,10 +105,11 @@ internal static class Client
         foreach (string key in new[] { "SystemRoot", "SystemDrive", "windir", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA",
             "APPDATA", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "USERNAME", "USERDOMAIN",
             "CHRIX_NO_AUTO_DEVDRIVE", "CHRIX_NO_WARM_POOL", "CHRIX_NO_LARGE_PAGES", "CHRIX_VERIFY_STRICT",
+            "CHRIX_USER_MODE", "CHRIX_CACHE_PIPE", "CHRIX_NO_WINTUN",
             "CHRIX_COLD_SPACE_BUDGET_BYTES", "CHRIX_IMPORT_MAX_ARCHIVE_BYTES", "CHRIX_BLK_STATS", "CHRIX_9P_STATS", "CHRIX_MOUNT_VERBOSE" })
             if (Environment.GetEnvironmentVariable(key) is { Length: > 0 } value) env[key] = value;
         foreach (string key in new[] { "CHRIX_HOME", "CHRIX_ASSETS", "CHRIX_RUNTIME", "CHRIX_MOUNT_ROOT", "CHRIX_PROJECTION_POOL",
-            "CHRIX_SSH_HOME", "CHRIX_STAGE_ROOT", "CHRIX_SHARED_CACHE" })
+            "CHRIX_SSH_HOME", "CHRIX_STAGE_ROOT", "CHRIX_SHARED_CACHE", "CHRIX_WINTUN_DLL" })
             if (Environment.GetEnvironmentVariable(key) is { } path && !string.IsNullOrWhiteSpace(path)) env[key] = Path.GetFullPath(path);
         env["CHRIX_PIPE"] = pipe;
         env["PATH"] = Environment.SystemDirectory;

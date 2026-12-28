@@ -222,15 +222,15 @@ func maybeHandleDhcp(frame []byte) []byte {
 	return out
 }
 
-func startForwardProxies(ctx context.Context, fw map[string]string) []io.Closer {
+func startForwardProxies(ctx context.Context, fw map[string]string) ([]io.Closer, error) {
 	var closers []io.Closer
 	for listenSpec, targetAddr := range fw {
 		if len(listenSpec) > 4 && listenSpec[:4] == "udp:" {
-			continue
+			return closers, fmt.Errorf("UDP publication requires the user network")
 		}
 		ln, err := net.Listen("tcp4", listenSpec)
 		if err != nil {
-			continue
+			return closers, err
 		}
 		closers = append(closers, ln)
 		go func(l net.Listener, dst string) {
@@ -252,10 +252,10 @@ func startForwardProxies(ctx context.Context, fw map[string]string) []io.Closer 
 			}
 		}(ln, targetAddr)
 	}
-	return closers
+	return closers, nil
 }
 
-func runWinTun(ctx context.Context, transport net.Conn, dllPath, adapterName string, fw map[string]string) error {
+func runWinTun(ctx context.Context, transport net.Conn, dllPath, adapterName string, fw map[string]string, shm bool) error {
 	api, err := loadWinTun(dllPath)
 	if err != nil {
 		return err
@@ -284,18 +284,24 @@ func runWinTun(ctx context.Context, transport net.Conn, dllPath, adapterName str
 	readEvRaw, _, _ := api.getReadWaitEvent.Call(session)
 	readEv := windows.Handle(readEvRaw)
 
-	// Notify broker that the WinTUN adapter is created and ready for IP/NAT configuration.
-	fmt.Fprintf(os.Stderr, "[wintun] adapter=%s ready=true\n", adapterName)
-
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	closers := startForwardProxies(ctx, fw)
+	closers, err := startForwardProxies(ctx, fw)
 	defer func() {
 		for _, cl := range closers {
 			_ = cl.Close()
 		}
 	}()
+
+	if err != nil {
+		return err
+	}
+	// The broker may still switch to the user stack until this handshake.
+	if shm {
+		writeShmReady()
+	}
+	fmt.Fprintf(os.Stderr, "[wintun] adapter=%s ready=true\n", adapterName)
 
 	var writeMu sync.Mutex
 	errCh := make(chan error, 2)

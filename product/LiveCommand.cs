@@ -82,7 +82,7 @@ internal static class LiveCommand
         NamedPipeServerStream server;
         try
         {
-            server = new NamedPipeServerStream(pipe, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            server = EnginePipe.Create(pipe, 1, message: false, first: true);
         }
         catch (IOException)
         {
@@ -140,8 +140,9 @@ internal static class LiveCommand
         string pipe = PipeName(inst.Id, token);
         try
         {
-            using var client = new NamedPipeClientStream(".", pipe, PipeDirection.Out, PipeOptions.CurrentUserOnly);
+            using var client = new NamedPipeClientStream(".", pipe, PipeDirection.Out, Chrix.Sdk.LocalPipePeer.Options, System.Security.Principal.TokenImpersonationLevel.Identification);
             client.Connect(2000);
+            Chrix.Sdk.LocalPipePeer.Verify(client);
             try { client.WriteByte(1); client.Flush(); } catch (IOException) { }
         }
         catch (TimeoutException)

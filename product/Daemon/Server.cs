@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using System.IO.Pipes;
-using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
@@ -11,6 +10,17 @@ namespace Chrix.Product;
 // group owners. Do not inherit a discretionary ACL from the launching process.
 internal static class DaemonServer
 {
+    internal static bool Elevated
+    {
+        get
+        {
+            if (!OperatingSystem.IsWindows()) return false;
+            using var identity = WindowsIdentity.GetCurrent();
+            return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator)
+                || HostCapabilities.QueryElevation().Elevated;
+        }
+    }
+
     internal static string PipeName()
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("chrixd requires Windows x64");
@@ -33,21 +43,8 @@ internal static class DaemonServer
         return name;
     }
 
-    internal static NamedPipeServerStream Listen(string name, bool first, bool raw = false)
-    {
-        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
-        using var identity = WindowsIdentity.GetCurrent();
-        var user = identity.User ?? throw new IOException("missing user SID");
-        var acl = new PipeSecurity();
-        acl.SetOwner(user);
-        acl.SetAccessRuleProtection(true, false);
-        acl.AddAccessRule(new PipeAccessRule(user, PipeAccessRights.FullControl, AccessControlType.Allow));
-        // Explicit protected DACL is the CurrentUserOnly equivalent. .NET forbids
-        // combining the convenience flag with an explicit PipeSecurity object.
-        var options = PipeOptions.Asynchronous | (first ? PipeOptions.FirstPipeInstance : 0);
-        return NamedPipeServerStreamAcl.Create(name, PipeDirection.InOut, raw ? 1 : 65,
-            PipeTransmissionMode.Byte, options, 65536, 65536, acl, HandleInheritability.None);
-    }
+    internal static NamedPipeServerStream Listen(string name, bool first, bool raw = false) =>
+        EnginePipe.Create(CheckName(name), raw ? 1 : 65, message: false, first);
 
     internal static int Run(string[] args)
     {
@@ -73,9 +70,8 @@ internal static class DaemonServer
                 default: throw new ArgumentException("daemon [--resident | --idle-seconds 1..86400] [--pipe NAME] [--docker-engine NAME] [--docker-isolated CONFIG]");
             }
         }
-        using var identity = WindowsIdentity.GetCurrent();
-        if (new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
-            throw new UnauthorizedAccessException("launch chrixd from a non-elevated user session");
+        if (Elevated && (engine != null || isolated != null))
+            throw new UnauthorizedAccessException("launch Docker endpoints from a non-elevated user session");
         bool privateProbe = EngineEndpoint.IsProbeControlPipe(name);
         if (privateProbe && (engine == null || !Path.IsPathFullyQualified(Environment.GetEnvironmentVariable("CHRIX_HOME") ?? "")))
             throw new ArgumentException("A private Engine probe requires an explicit CHRIX_HOME and a provisioned Engine.");
@@ -88,7 +84,7 @@ internal static class DaemonServer
         using var stop = new CancellationTokenSource();
         ConsoleCancelEventHandler cancel = (_, e) => { e.Cancel = true; stop.Cancel(); };
         Console.CancelKeyPress += cancel;
-        try { Serve(name, idle ?? (engine == null && isolated == null ? 120 : 0), engine, isolated, stop.Token).GetAwaiter().GetResult(); return 0; }
+        try { Serve(name, idle, engine, isolated, stop.Token).GetAwaiter().GetResult(); return 0; }
         finally { Console.CancelKeyPress -= cancel; }
     }
 
@@ -99,7 +95,7 @@ internal static class DaemonServer
             FileShare.None, 1, FileOptions.DeleteOnClose);
     }
 
-    internal static async Task Serve(string name, int idleSeconds, Instance? engine, string? isolated, CancellationToken stop)
+    internal static async Task Serve(string name, int? idle, Instance? engine, string? isolated, CancellationToken stop)
     {
         var active = new List<Task>();
         long emptySince = Environment.TickCount64;
@@ -107,6 +103,10 @@ internal static class DaemonServer
         if (engine != null) EngineEndpoint.Configure(new DaemonEngineHost(engine, name));
         if (isolated != null) IsolatedEndpoint.Configure(IsolatedBootstrap.Options(isolated));
         NamedPipeServerStream? listener = Listen(name, true);
+        await using var pool = Elevated && engine == null && isolated == null
+            ? SharedCacheService.TryStartResidentPool(name, endpointStop.Token) : null;
+        bool resident = pool != null && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("CHRIX_HOME"));
+        int idleSeconds = idle ?? (engine != null || isolated != null ? 0 : 120);
         var engineTask = engine != null ? EngineEndpoint.RunAsync(name, endpointStop.Token) : Task.CompletedTask;
         var isolatedTask = isolated != null ? IsolatedEndpoint.RunAsync(endpointStop.Token) : Task.CompletedTask;
         var capabilities = Features.Detect();
@@ -119,10 +119,13 @@ internal static class DaemonServer
                 var accept = listener.WaitForConnectionAsync(stop);
                 while (!accept.IsCompleted)
                 {
-                    // Running isolated containers keep the daemon (and their endpoint) alive.
-                    if (active.Count != 0 || IsolatedEndpoint.HasWork) emptySince = Environment.TickCount64;
+                    // An explicit idle timeout may reap spare slots, never a claimed guest.
+                    bool hasWork = IsolatedEndpoint.HasWork || pool?.HasWork == true
+                        || (idle == null && resident && pool?.CanStayResident == true);
+                    if (active.Count != 0 || hasWork) emptySince = Environment.TickCount64;
                     active.RemoveAll(t => t.IsCompleted);
-                    if (active.Count == 0 && !IsolatedEndpoint.HasWork && idleSeconds > 0 && Environment.TickCount64 - emptySince >= idleSeconds * 1000L)
+                    if (active.Count == 0 && !hasWork && idleSeconds > 0 && Environment.TickCount64 - emptySince >= idleSeconds * 1000L
+                        && (pool == null || pool.TrySealIfIdle()))
                     {
                         listener.Dispose();
                         try { await accept; } catch (Exception e) when (e is IOException or ObjectDisposedException or OperationCanceledException) { }

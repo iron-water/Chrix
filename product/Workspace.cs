@@ -317,19 +317,41 @@ internal static class Workspace
         string final=Dir(n),stage=Stage(final);
         try{
             CheckSpace(stage,s.Bytes);
-            using(var disk=new FileStream(Path.Combine(stage,"overlay.ext4"),new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.ReadWrite,Share=FileShare.None,PreallocationSize=preallocate?s.Bytes:0})){
-                // Only call SetFileValidData when caller guarantees 100% overwrite from [0..s.Bytes) and deletes stage on any error.
-                if(preallocate&&s.Bytes>=16L<<20){disk.SetLength(s.Bytes);DiskCopy.TrySetFileValidData(disk.SafeFileHandle,s.Bytes);disk.Position=0;}
-                fill(disk);disk.Flush(true);
-                if(disk.Length!=s.Bytes)throw new InvalidDataException("staged disk length mismatch");
-                disk.Position=0;
-                if(Convert.ToHexStringLower(SHA256.HashData(disk))!=s.UpperSha)throw new InvalidDataException("staged disk digest mismatch");
-                // Keep the minimal upper-disk contract enforced by Broker.Run; this is not fsck.
-                disk.Position=1024;Span<byte> sb=stackalloc byte[136];disk.ReadExactly(sb);
-                if(sb[56]!=0x53||sb[57]!=0xef||!sb.Slice(120,12).SequenceEqual("chrix-g1-rw\0"u8))throw new InvalidDataException("not a Chrix ext4 upper");
-                Write(Path.Combine(stage,"environment.json"),New(n,s.RootSha,"restricted",null,false,[]) with{Architecture=s.Architecture});
+            using(var disk=DiskCopy.OpenNewStagingFile(Path.Combine(stage,"overlay.ext4"),preallocate,s.Bytes)){
+                if(disk.Length!=0||disk.Position!=0)throw new InvalidDataException("staged disk is not a new empty file");
+                bool deletePending=false,validData=false;
+                try{
+                    bool wantValidData=preallocate&&s.Bytes>=DiskCopy.MinValidDataBytes
+                        &&OperatingSystem.IsWindowsVersionAtLeast(10,0,14393)
+                        &&HostCapabilities.HasPrivilege("SeManageVolumePrivilege");
+                    if(wantValidData){
+                        // Use a revocable delete disposition (not FileOptions.DeleteOnClose) before
+                        // extending the valid-data range. If it cannot be set, fall back to a plain
+                        // full overwrite without SetFileValidData.
+                        deletePending=DiskCopy.TrySetDeleteDisposition(disk.SafeFileHandle);
+                        if(deletePending){
+                            disk.SetLength(s.Bytes);disk.Position=0;
+                            validData=DiskCopy.TrySetFileValidData(disk,s.Bytes);
+                        }
+                    }
+                    fill(disk);
+                    if(preallocate&&disk.Position!=s.Bytes)throw new InvalidDataException("staged disk was not fully overwritten");
+                    disk.Flush(true);
+                    if(disk.Length!=s.Bytes)throw new InvalidDataException("staged disk length mismatch");
+                    disk.Position=0;
+                    if(Convert.ToHexStringLower(SHA256.HashData(disk))!=s.UpperSha)throw new InvalidDataException("staged disk digest mismatch");
+                    // Keep the minimal upper-disk contract enforced by Broker.Run; this is not fsck.
+                    disk.Position=1024;Span<byte> sb=stackalloc byte[136];disk.ReadExactly(sb);
+                    if(sb[56]!=0x53||sb[57]!=0xef||!sb.Slice(120,12).SequenceEqual("chrix-g1-rw\0"u8))throw new InvalidDataException("not a Chrix ext4 upper");
+                    Write(Path.Combine(stage,"environment.json"),New(n,s.RootSha,"restricted",null,false,[]) with{Architecture=s.Architecture});
+                    if(deletePending)DiskCopy.ClearDeleteDisposition(disk.SafeFileHandle);
+                }catch{
+                    if(validData){try{disk.SetLength(0);disk.Position=0;}catch{}}
+                    throw;
+                }
             }
             // Windows requires closing child handles for the rename. No second disk copy or overwrite.
+            if(!File.Exists(Path.Combine(stage,"overlay.ext4")))throw new IOException("staged disk disappeared before publish");
             Directory.Move(stage,final);
         }catch{RemoveStage(stage);throw;}
     }
@@ -468,12 +490,55 @@ internal static class DiskCopy
     [DllImport("kernel32.dll",SetLastError=true)]static extern bool DeviceIoControl(SafeFileHandle h,uint code,ref FileRange query,int inSize,[Out] FileRange[] ranges,int outSize,out int got,nint overlapped);
     [DllImport("kernel32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)]static extern bool GetDiskFreeSpaceW(string? root,out uint sectorsPerCluster,out uint bytesPerSector,out uint freeClusters,out uint totalClusters);
     [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]static extern bool SetFileValidData(SafeFileHandle hFile,long validDataLength);
+    [DllImport("kernel32.dll",SetLastError=true)]static extern bool SetFileInformationByHandle(SafeFileHandle hFile,int fileInformationClass,ref byte info,uint size);
+    [DllImport("kernel32.dll",SetLastError=true)]static extern bool SetFileInformationByHandleLong(SafeFileHandle hFile,int fileInformationClass,ref long info,uint size);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]static extern SafeFileHandle CreateFileW(string lpFileName,uint dwDesiredAccess,uint dwShareMode,nint lpSecurityAttributes,uint dwCreationDisposition,uint dwFlagsAndAttributes,nint hTemplateFile);
     [DllImport("chrix-job",ExactSpelling=true)]static extern int chrix_sha256_sparse_handle(SafeFileHandle file,ulong length,[Out] byte[] outSha32);
     [DllImport("chrix-job",ExactSpelling=true)]static extern int chrix_sha256_copy_sparse(SafeFileHandle srcFile,SafeFileHandle dstFile,ulong length,int flushDst,[Out] byte[] outSha32);
-    internal static bool TrySetFileValidData(SafeFileHandle handle,long length){
-        if(!OperatingSystem.IsWindows()||length<=0)return false;
-        if(!HostCapabilities.HasPrivilege("SeManageVolumePrivilege")||!HostCapabilities.TryEnablePrivilege("SeManageVolumePrivilege"))return false;
-        return SetFileValidData(handle,length);
+    internal const long MinValidDataBytes=16L<<20;
+    const uint GenericRead=0x80000000,GenericWrite=0x40000000,DeleteAccess=0x00010000,CreateNewDisposition=1,NormalAttributes=0x80;
+    // Open a fresh staging file with DELETE access so a revocable FileDispositionInfo delete flag can
+    // protect the pre-SetFileValidData window (crash leaves no readable uninitialized blocks).
+    internal static FileStream OpenNewStagingFile(string path,bool preallocate,long length){
+        if(!OperatingSystem.IsWindows())
+            return new FileStream(path,new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.ReadWrite,Share=FileShare.None,PreallocationSize=preallocate?length:0});
+        var handle=CreateFileW(path,GenericRead|GenericWrite|DeleteAccess,0,0,CreateNewDisposition,NormalAttributes,0);
+        if(handle.IsInvalid)throw new IOException("cannot create staged disk",new Win32Exception(Marshal.GetLastWin32Error()));
+        try{
+            if(preallocate&&length>0){
+                long allocation=length;
+                if(!SetFileInformationByHandleLong(handle,5 /* FileAllocationInfo */,ref allocation,8))
+                    throw new IOException("cannot preallocate staged disk",new Win32Exception(Marshal.GetLastWin32Error()));
+            }
+            return new FileStream(handle,FileAccess.ReadWrite,4096,false);
+        }catch{handle.Dispose();throw;}
+    }
+    internal static bool TrySetDeleteDisposition(SafeFileHandle handle){
+        if(!OperatingSystem.IsWindows()||handle is null||handle.IsInvalid||handle.IsClosed)return false;
+        try{
+            byte delete=1;
+            return SetFileInformationByHandle(handle,4 /* FileDispositionInfo */,ref delete,1);
+        }catch(Exception e)when(e is IOException or UnauthorizedAccessException or DllNotFoundException or EntryPointNotFoundException or NotSupportedException){return false;}
+    }
+    internal static void ClearDeleteDisposition(SafeFileHandle handle){
+        byte keep=0;
+        if(!SetFileInformationByHandle(handle,4 /* FileDispositionInfo */,ref keep,1))
+            throw new IOException("cannot clear delete disposition on staged disk",new Win32Exception(Marshal.GetLastWin32Error()));
+    }
+    // Only a newly created, empty, non-reparse file that is about to be fully overwritten from 0..length
+    // may use SetFileValidData. Missing privilege or any ineligible state silently falls back to the
+    // normal zero-filled write path without losing data.
+    internal static bool TrySetFileValidData(FileStream file,long length){
+        if(!OperatingSystem.IsWindows()||length<MinValidDataBytes)return false;
+        try{
+            var handle=file.SafeFileHandle;
+            if(handle is null||handle.IsInvalid||handle.IsClosed)return false;
+            if(!file.CanWrite||!file.CanSeek||file.Position!=0||file.Length!=length)return false;
+            var attrs=File.GetAttributes(handle);
+            if((attrs&(FileAttributes.Directory|FileAttributes.ReparsePoint|FileAttributes.SparseFile))!=0)return false;
+            if(!HostCapabilities.HasPrivilege("SeManageVolumePrivilege")||!HostCapabilities.TryEnablePrivilege("SeManageVolumePrivilege"))return false;
+            return SetFileValidData(handle,length);
+        }catch(Exception e)when(e is IOException or UnauthorizedAccessException or ObjectDisposedException or DllNotFoundException or EntryPointNotFoundException or NotSupportedException){return false;}
     }
     static void AppendZeros(IncrementalHash hash,long count){
         while(count>0){
@@ -696,6 +761,7 @@ internal static class DiskCopy
         return actual.Equals(expected, StringComparison.OrdinalIgnoreCase);
     }
     internal static string Copy(FileStream s,FileStream d,long clusterSize=65536){
+        if(d.Length!=0||d.Position!=0)throw new ArgumentException("DiskCopy requires a newly created empty destination file.");
         bool cloned=false;long len=s.Length;
         bool srcSparse=OperatingSystem.IsWindows()&&File.GetAttributes(s.SafeFileHandle).HasFlag(FileAttributes.SparseFile);
         if(OperatingSystem.IsWindows()&&len>0&&len%clusterSize==0){
@@ -729,8 +795,13 @@ internal static class DiskCopy
                     if(!usedRanges)CopyRange(s,d,0,len,buf,true);
                 }else CopyRange(s,d,0,len,buf,true);
             }else{
-                if(len>=16L<<20){d.SetLength(len);TrySetFileValidData(d.SafeFileHandle,len);d.Position=0;}
-                s.CopyTo(d,1<<20);
+                try{
+                    s.CopyTo(d,1<<20);
+                    if(d.Length!=len||d.Position!=len)throw new IOException("disk copy did not cover the full range");
+                }catch{
+                    try{d.SetLength(0);d.Position=0;}catch{}
+                    throw;
+                }
             }
         }
         return cloned?"block-clone":"copy";

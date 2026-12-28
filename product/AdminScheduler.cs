@@ -12,13 +12,19 @@ internal sealed record SchedulerPlan(
     uint MemPriority,
     bool Degraded,
     string? DegradedReason,
-    CpuTopologyInfo Topology);
+    CpuTopologyInfo Topology)
+{
+    internal uint LaunchFlags { get; init; }
+}
 
 internal static class AdminScheduler
 {
     internal const uint NormalPriorityClass = 0x00000020;
     internal const uint AboveNormalPriorityClass = 0x00008000;
     internal const uint HighPriorityClass = 0x00000080;
+    // ChrixLaunchOpts.flags, shared by cold launches and warm claims.
+    private const uint AdminWorkingSet = 0x20;
+    private const uint AutoPerformanceCores = 0x40;
 
     internal static SchedulerPlan Resolve(
         string? affinitySpec,
@@ -30,15 +36,30 @@ internal static class AdminScheduler
         var topo = HostCapabilities.DetectCpuTopology();
         var (elevated, _) = HostCapabilities.QueryElevation();
 
+        // --admin-opt-in remains accepted for compatibility. Only the token can authorize acceleration.
+        _ = adminOptIn;
+        bool userMode = Environment.GetEnvironmentVariable("CHRIX_USER_MODE") == "1";
+        bool admin = elevated && !userMode;
+        uint launchFlags = admin ? AdminWorkingSet : 0u;
         ulong mask = 0;
-        if (!string.IsNullOrWhiteSpace(affinitySpec))
+        string? affinity = affinitySpec?.Trim().ToLowerInvariant();
+        if (affinity == "auto" || (admin && string.IsNullOrEmpty(affinity)))
         {
-            string s = affinitySpec.Trim().ToLowerInvariant();
+            // Homogeneous CPUs also have a nonzero PerformanceCoreMask. Leave them unrestricted.
+            if (topo.IsHybrid && topo.PerformanceCores >= Math.Max(1u, vcpus) && topo.PerformanceCoreMask != 0)
+            {
+                mask = topo.PerformanceCoreMask;
+                launchFlags |= AutoPerformanceCores;
+            }
+        }
+        else if (!string.IsNullOrEmpty(affinity))
+        {
+            string s = affinity;
             if (s is "all" or "none" or "default")
             {
                 mask = 0;
             }
-            else if (s is "pcores" or "p-cores" or "auto")
+            else if (s is "pcores" or "p-cores")
             {
                 mask = topo.PerformanceCoreMask != 0 ? topo.PerformanceCoreMask : topo.RecommendedSmpAffinityMask;
                 // Keep at least max(vcpus, 1) bits, never starving the UI if all cores are equal.
@@ -59,7 +80,8 @@ internal static class AdminScheduler
             }
         }
 
-        string pName = string.IsNullOrWhiteSpace(prioritySpec) ? "normal" : prioritySpec.Trim().ToLowerInvariant();
+        string pName = string.IsNullOrWhiteSpace(prioritySpec)
+            ? (admin ? "high" : "normal") : prioritySpec.Trim().ToLowerInvariant();
         uint prioClass = NormalPriorityClass;
         uint cpuCap = requestedCpuCapPct;
         uint ioPrio = 0;
@@ -79,11 +101,10 @@ internal static class AdminScheduler
         }
         else if (pName == "high")
         {
-            // Host UI anti-starvation hard quota: HIGH priority always enforces a Job CPU cap (default 85%, max 90%).
-            cpuCap = cpuCap == 0 ? 85u : Math.Clamp(cpuCap, 10u, 90u);
-            memPrio = 5;
-            bool hasPrioPriv = HostCapabilities.HasPrivilege("SeIncreaseBasePriorityPrivilege");
-            if ((elevated && adminOptIn) || hasPrioPriv)
+            // HIGH requires a successful hard Job quota. Keep stricter caller limits.
+            cpuCap = cpuCap == 0 ? 90u : Math.Min(cpuCap, 90u);
+            memPrio = 5; // Highest documented ProcessMemoryPriority value.
+            if (admin || (!userMode && HostCapabilities.HasPrivilege("SeIncreaseBasePriorityPrivilege")))
             {
                 prioClass = HighPriorityClass;
                 ioPrio = 3; // IoPriorityHintHigh
@@ -93,9 +114,7 @@ internal static class AdminScheduler
                 prioClass = AboveNormalPriorityClass;
                 pName = "above-normal";
                 degraded = true;
-                reason = elevated
-                    ? "high-priority-requires-explicit-admin-opt-in"
-                    : "non-elevated-capped-to-above-normal (grant SeIncreaseBasePriorityPrivilege via 'chrix setup-admin --grant-priority' once, or run elevated with --admin-opt-in)";
+                reason = userMode ? "user-mode-capped-to-above-normal" : "non-elevated-capped-to-above-normal";
             }
         }
         else
@@ -104,6 +123,9 @@ internal static class AdminScheduler
         }
 
         if (cpuCap > 95) throw new ArgumentException("--cpu-cap-pct must be 0 or 10..95");
-        return new SchedulerPlan(mask, prioClass, pName, cpuCap, ioPrio, memPrio, degraded, reason, topo);
+        return new SchedulerPlan(mask, prioClass, pName, cpuCap, ioPrio, memPrio, degraded, reason, topo)
+        {
+            LaunchFlags = launchFlags
+        };
     }
 }
