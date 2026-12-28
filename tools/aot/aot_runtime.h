@@ -2427,7 +2427,7 @@ static inline void aot_fast_memset(uint8_t *dst, uint8_t val, size_t n) {
     while (n--) *dst++ = val;
 }
 
-/* Fast page-chunked checked REP MOVS / REP STOS (matches Engine.cs StringMove semantics) */
+/* Fast page-chunked checked REP MOVS / REP STOS (all widths w=1/2/4/8; matches Engine.cs StringMove) */
 int aot_rep_movs(AotState *st, AotCtx *ctx, int w, uint64_t *rdi, uint64_t *rsi, uint64_t *rcx, uint32_t fl, uint64_t max_steps, uint64_t *done_out) {
     uint64_t cnt = *rcx;
     *done_out = 0;
@@ -2436,12 +2436,22 @@ int aot_rep_movs(AotState *st, AotCtx *ctx, int w, uint64_t *rdi, uint64_t *rsi,
     uint64_t step = df ? (0ULL - (uint64_t)w) : (uint64_t)w;
     uint64_t done = 0;
     uint64_t lim = max_steps > 0 ? max_steps : 1ULL;
-    if (!df && w == 1) {
+    if (!df) {
         while (cnt > 0 && done < lim) {
             uint64_t s = *rsi, d = *rdi;
             uint32_t s_rem = 4096u - (uint32_t)(s & 4095u);
             uint32_t d_rem = 4096u - (uint32_t)(d & 4095u);
-            uint64_t chunk = (s_rem < d_rem) ? s_rem : d_rem;
+            uint32_t rem_b = (s_rem < d_rem) ? s_rem : d_rem;
+            uint64_t chunk = (w == 1) ? (uint64_t)rem_b : (uint64_t)(rem_b / (uint32_t)w);
+            if (chunk == 0) {
+                uint64_t v = 0;
+                if (!aot_read_slow(st, ctx, s, w, &v)) { *done_out = done; return AOT_EXIT_FAULT; }
+                int wr = aot_write_slow(st, ctx, d, w, v);
+                if (wr == AOT_WR_FAULT) { *done_out = done; return AOT_EXIT_FAULT; }
+                *rsi = s + (uint64_t)w; *rdi = d + (uint64_t)w; cnt--; *rcx = cnt; done++;
+                if (wr == AOT_WR_SMC) { *done_out = done; return AOT_EXIT_SMC; }
+                continue;
+            }
             if (chunk > cnt) chunk = cnt;
             uint64_t b_rem = lim - done;
             if (chunk > b_rem) chunk = b_rem;
@@ -2451,12 +2461,39 @@ int aot_rep_movs(AotState *st, AotCtx *ctx, int w, uint64_t *rdi, uint64_t *rsi,
             uint8_t *ram = (uint8_t *)(uintptr_t)st->ram_origin;
             const uint8_t *src_p = ((sp & ~4095ULL) == st->ram_zero) ? (g_aot_zero_page + (sp & 4095u)) : (ram + sp);
             uint8_t *dst_p = ram + dp;
-            if (src_p < dst_p && (size_t)(dst_p - src_p) < (size_t)chunk) {
-                for (uint64_t i = 0; i < chunk; i++) dst_p[i] = src_p[i];
+            size_t bytes = (size_t)(chunk * (uint64_t)w);
+            if (src_p < dst_p && (size_t)(dst_p - src_p) < bytes) {
+                if (w == 1) {
+                    for (uint64_t i = 0; i < chunk; i++) {
+                        dst_p[i] = src_p[i];
+                        __asm__ volatile("" ::: "memory");
+                    }
+                } else if (w == 2) {
+                    for (uint64_t i = 0; i < chunk; i++) {
+                        uint16_t tmp;
+                        __builtin_memcpy(&tmp, src_p + i * 2u, 2);
+                        __builtin_memcpy(dst_p + i * 2u, &tmp, 2);
+                        __asm__ volatile("" ::: "memory");
+                    }
+                } else if (w == 4) {
+                    for (uint64_t i = 0; i < chunk; i++) {
+                        uint32_t tmp;
+                        __builtin_memcpy(&tmp, src_p + i * 4u, 4);
+                        __builtin_memcpy(dst_p + i * 4u, &tmp, 4);
+                        __asm__ volatile("" ::: "memory");
+                    }
+                } else {
+                    for (uint64_t i = 0; i < chunk; i++) {
+                        uint64_t tmp;
+                        __builtin_memcpy(&tmp, src_p + i * 8u, 8);
+                        __builtin_memcpy(dst_p + i * 8u, &tmp, 8);
+                        __asm__ volatile("" ::: "memory");
+                    }
+                }
             } else {
-                aot_fast_memcpy(dst_p, src_p, (size_t)chunk);
+                aot_fast_memcpy(dst_p, src_p, bytes);
             }
-            *rsi = s + chunk; *rdi = d + chunk; cnt -= chunk; *rcx = cnt; done += chunk;
+            *rsi = s + (uint64_t)bytes; *rdi = d + (uint64_t)bytes; cnt -= chunk; *rcx = cnt; done += chunk;
             if (aot_write_commit_smc(st, ctx, dp & ~4095ULL) == AOT_WR_SMC) {
                 *done_out = done;
                 return AOT_EXIT_SMC;
@@ -2485,18 +2522,50 @@ int aot_rep_stos(AotState *st, AotCtx *ctx, int w, uint64_t *rdi, uint64_t rax, 
     uint64_t step = df ? (0ULL - (uint64_t)w) : (uint64_t)w;
     uint64_t done = 0;
     uint64_t lim = max_steps > 0 ? max_steps : 1ULL;
-    if (!df && w == 1) {
-        uint8_t val = (uint8_t)rax;
+    if (!df) {
         while (cnt > 0 && done < lim) {
             uint64_t d = *rdi;
-            uint64_t chunk = 4096u - (uint32_t)(d & 4095u);
+            uint32_t d_rem = 4096u - (uint32_t)(d & 4095u);
+            uint64_t chunk = (w == 1) ? (uint64_t)d_rem : (uint64_t)(d_rem / (uint32_t)w);
+            if (chunk == 0) {
+                int wr = aot_write_slow(st, ctx, d, w, rax);
+                if (wr == AOT_WR_FAULT) { *done_out = done; return AOT_EXIT_FAULT; }
+                *rdi = d + (uint64_t)w; cnt--; *rcx = cnt; done++;
+                if (wr == AOT_WR_SMC) { *done_out = done; return AOT_EXIT_SMC; }
+                continue;
+            }
             if (chunk > cnt) chunk = cnt;
             uint64_t b_rem = lim - done;
             if (chunk > b_rem) chunk = b_rem;
             uint64_t dp;
             if (!aot_translate_write(st, ctx, d, &dp)) { *done_out = done; return AOT_EXIT_FAULT; }
-            aot_fast_memset(((uint8_t *)(uintptr_t)st->ram_origin) + dp, val, (size_t)chunk);
-            *rdi = d + chunk; cnt -= chunk; *rcx = cnt; done += chunk;
+            uint8_t *dst_p = ((uint8_t *)(uintptr_t)st->ram_origin) + dp;
+            if (w == 1) {
+                aot_fast_memset(dst_p, (uint8_t)rax, (size_t)chunk);
+            } else if (w == 8) {
+                size_t rem = (size_t)chunk;
+#if defined(__AVX2__)
+                if (rem >= 4u) {
+                    __m256i v = _mm256_set1_epi64x((long long)rax);
+                    while (rem >= 4u) { _mm256_storeu_si256((__m256i *)dst_p, v); dst_p += 32; rem -= 4u; }
+                }
+#endif
+                while (rem--) { __builtin_memcpy(dst_p, &rax, 8); dst_p += 8; }
+            } else if (w == 4) {
+                uint32_t v32 = (uint32_t)rax;
+                size_t rem = (size_t)chunk;
+#if defined(__AVX2__)
+                if (rem >= 8u) {
+                    __m256i v = _mm256_set1_epi32((int)v32);
+                    while (rem >= 8u) { _mm256_storeu_si256((__m256i *)dst_p, v); dst_p += 32; rem -= 8u; }
+                }
+#endif
+                while (rem--) { __builtin_memcpy(dst_p, &v32, 4); dst_p += 4; }
+            } else {
+                uint16_t v16 = (uint16_t)rax;
+                for (uint64_t i = 0; i < chunk; i++) __builtin_memcpy(dst_p + i * 2u, &v16, 2);
+            }
+            *rdi = d + chunk * (uint64_t)w; cnt -= chunk; *rcx = cnt; done += chunk;
             if (aot_write_commit_smc(st, ctx, dp & ~4095ULL) == AOT_WR_SMC) {
                 *done_out = done;
                 return AOT_EXIT_SMC;

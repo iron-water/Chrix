@@ -27,6 +27,7 @@ struct ChrixLaunchOpts {
     unsigned memPriority;
     HANDLE initrdSection;
     unsigned initrdSize;
+    HANDLE netWakeEvent;
 };
 
 extern "C" __declspec(dllimport) uintptr_t chrix_join_owner(HANDLE, uintptr_t);
@@ -295,12 +296,119 @@ struct FastBootArgs {
     uint32_t machine = 183;
     uint32_t cpus = 1;
     uint32_t timeoutSec = 1800;
+    bool adminOptIn = false;
+    bool brokerElevated = false;
 };
+
+static bool is_process_elevated() {
+    HandleCloser tok;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok.v)) return false;
+    TOKEN_ELEVATION elev{};
+    DWORD got = 0;
+    if (!GetTokenInformation(tok.v, TokenElevation, &elev, sizeof(elev), &got)) return false;
+    return elev.TokenIsElevated != 0;
+}
+
+static std::string wide_to_utf8(const std::wstring &w) {
+    if (w.empty()) return {};
+    int need = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (need <= 0) return {};
+    std::string out(static_cast<size_t>(need), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), need, nullptr, nullptr);
+    return out;
+}
+
+static std::string json_escape(const std::string &s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '"': out += "\\\""; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+static bool pipe_is_reachable(const std::wstring &pipePath) {
+    if (WaitNamedPipeW(pipePath.c_str(), 1)) return true;
+    DWORD err = GetLastError();
+    return err == ERROR_PIPE_BUSY || err == ERROR_SEM_TIMEOUT;
+}
+
+static bool cache_pipe_request(const std::wstring &pipePath, const std::string &reqJson, std::string &respJson, DWORD waitMs = 1500) {
+    respJson.clear();
+    if (reqJson.empty() || reqJson.size() > 65536) return false;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        h = CreateFileW(pipePath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) break;
+        DWORD err = GetLastError();
+        if (err != ERROR_PIPE_BUSY) return false;
+        if (!WaitNamedPipeW(pipePath.c_str(), waitMs)) return false;
+    }
+    if (h == INVALID_HANDLE_VALUE) return false;
+    HandleCloser pipe(h);
+    uint32_t reqLen = static_cast<uint32_t>(reqJson.size());
+    if (!write_all(pipe.v, &reqLen, 4) || !write_all(pipe.v, reqJson.data(), reqLen)) return false;
+    uint32_t respLen = 0;
+    if (!read_exact(pipe.v, &respLen, 4) || respLen == 0 || respLen > 65536) return false;
+    respJson.resize(respLen);
+    return read_exact(pipe.v, respJson.data(), respLen);
+}
+
+static const char *json_find_value(const std::string &json, const char *key) {
+    std::string pat = "\"";
+    pat += key;
+    pat += "\"";
+    size_t pos = 0;
+    while ((pos = json.find(pat, pos)) != std::string::npos) {
+        size_t p = pos + pat.size();
+        while (p < json.size() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\r' || json[p] == '\n')) p++;
+        if (p < json.size() && json[p] == ':') {
+            p++;
+            while (p < json.size() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\r' || json[p] == '\n')) p++;
+            if (p < json.size()) return json.c_str() + p;
+        }
+        pos += pat.size();
+    }
+    return nullptr;
+}
+
+static bool json_get_bool(const std::string &json, const char *key, bool &out) {
+    const char *v = json_find_value(json, key);
+    if (!v) return false;
+    if (strncmp(v, "true", 4) == 0) { out = true; return true; }
+    if (strncmp(v, "false", 5) == 0) { out = false; return true; }
+    return false;
+}
+
+static bool json_get_u64(const std::string &json, const char *key, uint64_t &out) {
+    const char *v = json_find_value(json, key);
+    if (!v || *v < '0' || *v > '9') return false;
+    char *end = nullptr;
+    unsigned long long parsed = strtoull(v, &end, 10);
+    if (!end || end == v) return false;
+    out = static_cast<uint64_t>(parsed);
+    return true;
+}
 
 static bool parse_fast_boot(int argc, wchar_t **argv, FastBootArgs &out) {
     if (env_equals(L"CHRIX_NO_FAST_BOOT", L"1")) return false;
-    std::wstring cachePipe;
-    if (get_env(L"CHRIX_CACHE_PIPE", cachePipe) && !cachePipe.empty()) return false;
     if (argc < 7 || wcscmp(argv[1], L"boot") != 0) return false;
     if (!get_full_file(argv[2], out.initrdFull)) return false;
     if (!is_valid_hex64(argv[3])) return false;
@@ -316,6 +424,8 @@ static bool parse_fast_boot(int argc, wchar_t **argv, FastBootArgs &out) {
     for (int i = 7; i < argc; i++) {
         if (wcscmp(argv[i], L"--offline") == 0) {
             offline = true;
+        } else if (wcscmp(argv[i], L"--admin-opt-in") == 0) {
+            out.adminOptIn = true;
         } else if (wcscmp(argv[i], L"--arch") == 0) {
             if (++i >= argc) return false;
             if (wcscmp(argv[i], L"amd64") == 0) out.machine = 62;
@@ -331,11 +441,395 @@ static bool parse_fast_boot(int argc, wchar_t **argv, FastBootArgs &out) {
     }
     if (!offline) return false;
 
-    if (out.machine == 62 && !env_equals(L"CHRIX_NO_WARM_POOL", L"1")) {
-        if (WaitNamedPipeW(L"\\\\.\\pipe\\chrix-warm-pool-v1", 1) || GetLastError() == ERROR_PIPE_BUSY || GetLastError() == ERROR_SEM_TIMEOUT) {
-            return false;
+    out.brokerElevated = is_process_elevated();
+    if (out.brokerElevated && !out.adminOptIn) return false;
+    return true;
+}
+
+struct GuestIoResult {
+    unsigned exitCode = 255;
+    bool timedOut = false;
+    uint64_t rpcCalls = 0;
+    uint64_t rpcDenied = 0;
+};
+
+static GuestIoResult run_guest_io_and_wait(
+    HandleCloser &hCinW, HandleCloser &hCoutR, HandleCloser &hReqR, HandleCloser &hRspW,
+    const BYTE epochBytes[16], uint32_t cpus, uint32_t timeoutSec,
+    HANDLE workerWaitHandle, void *coldSess) {
+    GuestIoResult res{};
+    std::atomic<uint64_t> rpcCalls{0}, rpcDenied{0};
+    std::thread rpcThread([&]() {
+        BYTE hdr[48]{};
+        uint32_t seq = 0;
+        while (read_exact(hReqR.v, hdr, 48)) {
+            uint32_t magic = 0, id = 0, len = 0, reqSize = 0, statusIn = 0;
+            uint16_t ver = 0, op = 0;
+            memcpy(&magic, hdr, 4);
+            memcpy(&ver, hdr + 4, 2);
+            memcpy(&op, hdr + 6, 2);
+            memcpy(&id, hdr + 24, 4);
+            memcpy(&len, hdr + 28, 4);
+            memcpy(&reqSize, hdr + 40, 4);
+            memcpy(&statusIn, hdr + 44, 4);
+            if (magic != 0x58524843u || ver != 1 || memcmp(hdr + 8, epochBytes, 16) != 0 ||
+                id != ++seq || len > 262144 || statusIn != 0) {
+                break;
+            }
+            if (len > 0) {
+                std::vector<BYTE> tmp(len);
+                if (!read_exact(hReqR.v, tmp.data(), len)) break;
+            }
+            rpcCalls.fetch_add(1, std::memory_order_relaxed);
+            BYTE out[48 + 24]{};
+            memcpy(out, hdr, 48);
+            uint32_t respLen = 0, st = 0;
+            if (op == 1) {
+                respLen = 24;
+                out[48 + 21] = static_cast<BYTE>(cpus);
+            } else if (op == 10) {
+                respLen = 4;
+                uint32_t geom = 80u | (24u << 16);
+                memcpy(out + 48, &geom, 4);
+            } else {
+                st = 13;
+                rpcDenied.fetch_add(1, std::memory_order_relaxed);
+            }
+            memcpy(out + 28, &respLen, 4);
+            memcpy(out + 44, &st, 4);
+            if (!write_all(hRspW.v, out, 48 + respLen)) break;
+        }
+    });
+
+    std::thread outThread([&]() {
+        BYTE buf[8192];
+        DWORD got = 0;
+        HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        while (ReadFile(hCoutR.v, buf, sizeof(buf), &got, nullptr) && got > 0) {
+            write_all(hOut, buf, got);
+        }
+    });
+
+    std::atomic<bool> stopInput{false};
+    HandleCloser hStopEv(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    HANDLE hStdIn = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD consoleMode = 0;
+    bool interactiveConsole = hStdIn && hStdIn != INVALID_HANDLE_VALUE && GetConsoleMode(hStdIn, &consoleMode) != 0;
+    DWORD inType = (hStdIn && hStdIn != INVALID_HANDLE_VALUE) ? GetFileType(hStdIn) : FILE_TYPE_UNKNOWN;
+    bool shouldPumpStdin = !interactiveConsole && (inType == FILE_TYPE_PIPE || inType == FILE_TYPE_DISK);
+
+    std::thread stdinThread;
+    HANDLE stdinThreadHandle = nullptr;
+    if (shouldPumpStdin) {
+        stdinThread = std::thread([&]() {
+            BYTE buf[4096];
+            DWORD got = 0;
+            while (!stopInput.load(std::memory_order_relaxed) &&
+                   ReadFile(hStdIn, buf, sizeof(buf), &got, nullptr) && got > 0) {
+                if (!write_all(hCinW.v, buf, got)) break;
+            }
+            hCinW.close();
+        });
+        stdinThreadHandle = static_cast<HANDLE>(stdinThread.native_handle());
+    } else if (interactiveConsole) {
+        stdinThread = std::thread([&]() {
+            HANDLE waitHandles[2]{hStopEv.v, hStdIn};
+            while (!stopInput.load(std::memory_order_relaxed)) {
+                DWORD w = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
+                if (w != WAIT_OBJECT_0 + 1) break;
+                INPUT_RECORD rec[16]{};
+                DWORD readCnt = 0;
+                if (!PeekConsoleInputW(hStdIn, rec, 16, &readCnt) || readCnt == 0) continue;
+                BYTE out[64]{};
+                DWORD outLen = 0;
+                for (DWORD i = 0; i < readCnt && outLen < sizeof(out); i++) {
+                    if (!ReadConsoleInputW(hStdIn, &rec[i], 1, &readCnt)) break;
+                    if (rec[i].EventType == KEY_EVENT && rec[i].Event.KeyEvent.bKeyDown) {
+                        wchar_t wc = rec[i].Event.KeyEvent.uChar.UnicodeChar;
+                        if (wc > 0 && wc < 128) out[outLen++] = static_cast<BYTE>(wc);
+                    }
+                }
+                if (outLen > 0 && !write_all(hCinW.v, out, outLen)) break;
+            }
+            hCinW.close();
+        });
+    } else {
+        hCinW.close();
+    }
+
+    ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeoutSec) * 1000ULL;
+    for (;;) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline) {
+            res.timedOut = true;
+            break;
+        }
+        unsigned slice = static_cast<unsigned>((std::min<ULONGLONG>)(100ULL, deadline - now));
+        if (workerWaitHandle) {
+            DWORD w = WaitForSingleObject(workerWaitHandle, slice);
+            if (w != WAIT_TIMEOUT) {
+                DWORD code = 255;
+                if (w == WAIT_OBJECT_0 && GetExitCodeProcess(workerWaitHandle, &code)) {
+                    res.exitCode = code;
+                }
+                break;
+            }
+        } else {
+            if (chrix_wait(coldSess, slice, &res.exitCode) != WAIT_TIMEOUT) break;
         }
     }
+    if (coldSess) chrix_close(coldSess);
+
+    stopInput.store(true, std::memory_order_relaxed);
+    if (hStopEv.v) SetEvent(hStopEv.v);
+    if (stdinThreadHandle) CancelSynchronousIo(stdinThreadHandle);
+    hCinW.close();
+    hCoutR.close();
+    hReqR.close();
+    hRspW.close();
+
+    if (stdinThread.joinable()) stdinThread.join();
+    outThread.join();
+    rpcThread.join();
+
+    res.rpcCalls = rpcCalls.load(std::memory_order_relaxed);
+    res.rpcDenied = rpcDenied.load(std::memory_order_relaxed);
+    return res;
+}
+
+static double qpc_ms(LARGE_INTEGER a, LARGE_INTEGER b, LARGE_INTEGER freq) {
+    return static_cast<double>(b.QuadPart - a.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+}
+
+static bool gen_random_guid(GUID &out) {
+    using RtlGenRandomFn = BOOLEAN(NTAPI *)(PVOID, ULONG);
+    HMODULE hAdv = GetModuleHandleW(L"advapi32.dll");
+    if (!hAdv) hAdv = LoadLibraryW(L"advapi32.dll");
+    auto fn = hAdv ? reinterpret_cast<RtlGenRandomFn>(reinterpret_cast<void *>(GetProcAddress(hAdv, "SystemFunction036"))) : nullptr;
+    if (fn && fn(&out, sizeof(out))) {
+        auto *b = reinterpret_cast<BYTE *>(&out);
+        b[7] = static_cast<BYTE>((b[7] & 0x0Fu) | 0x40u); // RFC 4122 version 4
+        b[8] = static_cast<BYTE>((b[8] & 0x3Fu) | 0x80u); // RFC 4122 variant
+        return true;
+    }
+    return SUCCEEDED(CoCreateGuid(&out));
+}
+
+static bool try_warm_pool_boot(
+    const FastBootArgs &args, const std::wstring &workerDir, const std::wstring &pipePath,
+    int *outExitCode) {
+    const bool dbg = env_equals(L"CHRIX_FAST_BOOT_DEBUG", L"1");
+    LARGE_INTEGER qFreq{}, t0{}, t1{}, t2{}, t3{}, t4{}, t5{};
+    if (dbg) { QueryPerformanceFrequency(&qFreq); QueryPerformanceCounter(&t0); }
+    if (!pipe_is_reachable(pipePath)) {
+        if (dbg) fprintf(stderr, "[fast-boot-dbg] pipe unreachable err=%lu\n", GetLastError());
+        return false;
+    }
+
+    HandleCloser hFile(CreateFileW(args.initrdFull.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (hFile.v == INVALID_HANDLE_VALUE) {
+        if (dbg) fprintf(stderr, "[fast-boot-dbg] open initrd failed err=%lu\n", GetLastError());
+        hFile.v = nullptr;
+        return false;
+    }
+    LARGE_INTEGER li{};
+    const uint64_t initrdCap = (std::min<uint64_t>)(static_cast<uint64_t>(args.ramMiB) << 19, 0xFFFFFFFFull);
+    if (!GetFileSizeEx(hFile.v, &li) || li.QuadPart <= 0 || static_cast<uint64_t>(li.QuadPart) > initrdCap) {
+        *outExitCode = 2;
+        fprintf(stderr, "invalid initrd size\n");
+        return true;
+    }
+    const uint64_t initSize64 = static_cast<uint64_t>(li.QuadPart);
+    const DWORD initSize = static_cast<DWORD>(initSize64);
+
+    HandleCloser hSec(CreateFileMappingW(hFile.v, nullptr, PAGE_READONLY, static_cast<DWORD>(initSize64 >> 32), initSize, nullptr));
+    hFile.close();
+    if (!hSec.v) {
+        if (dbg) fprintf(stderr, "[fast-boot-dbg] CreateFileMapping failed err=%lu\n", GetLastError());
+        return false;
+    }
+    if (dbg) QueryPerformanceCounter(&t1);
+
+    std::string expectedSha;
+    expectedSha.reserve(64);
+    for (const wchar_t *q = args.digestW; *q; q++) {
+        char c = static_cast<char>(*q);
+        if (c >= 'A' && c <= 'Z') c += 32;
+        expectedSha.push_back(c);
+    }
+
+    auto verifyLocal = [&]() -> int {
+        const BYTE *view = static_cast<const BYTE *>(MapViewOfFile(hSec.v, FILE_MAP_READ, 0, 0, initSize));
+        if (!view) return -1;
+        std::string actualSha;
+        bool hashOk = hash_view_sha256(view, initSize, actualSha);
+        UnmapViewOfFile(view);
+        if (!hashOk) return -1;
+        return (actualSha == expectedSha) ? 1 : 0;
+    };
+
+    const bool strictVerify = env_equals(L"CHRIX_VERIFY_STRICT", L"1");
+    if (strictVerify) {
+        int vr = verifyLocal();
+        if (vr < 0) return false;
+        if (vr == 0) {
+            *outExitCode = 3;
+            fprintf(stderr, "initrd sha256 mismatch\n");
+            return true;
+        }
+    }
+
+    std::vector<std::unique_ptr<HandleCloser>> admissionLeases;
+    if (!acquire_admission(args.ramMiB, admissionLeases)) {
+        *outExitCode = 1;
+        return true;
+    }
+
+    SECURITY_ATTRIBUTES saNone{sizeof(saNone), nullptr, FALSE};
+    HANDLE cinR = nullptr, cinW = nullptr, coutR = nullptr, coutW = nullptr;
+    HANDLE reqR = nullptr, reqW = nullptr, rspR = nullptr, rspW = nullptr;
+    if (!CreatePipe(&cinR, &cinW, &saNone, 0) ||
+        !CreatePipe(&coutR, &coutW, &saNone, 0) ||
+        !CreatePipe(&reqR, &reqW, &saNone, 1024 * 1024) ||
+        !CreatePipe(&rspR, &rspW, &saNone, 1024 * 1024)) {
+        if (cinR) CloseHandle(cinR); if (cinW) CloseHandle(cinW);
+        if (coutR) CloseHandle(coutR); if (coutW) CloseHandle(coutW);
+        if (reqR) CloseHandle(reqR); if (reqW) CloseHandle(reqW);
+        if (rspR) CloseHandle(rspR); if (rspW) CloseHandle(rspW);
+        return false;
+    }
+    HandleCloser hCinR(cinR), hCinW(cinW), hCoutR(coutR), hCoutW(coutW);
+    HandleCloser hReqR(reqR), hReqW(reqW), hRspR(rspR), hRspW(rspW);
+
+    GUID epochGuid{};
+    if (!gen_random_guid(epochGuid)) return false;
+    char epochA[64]{};
+    snprintf(
+        epochA, sizeof(epochA), "%08x%04x%04x%02x%02x%02x%02x%02x%02x%02x%02x",
+        epochGuid.Data1, epochGuid.Data2, epochGuid.Data3,
+        epochGuid.Data4[0], epochGuid.Data4[1], epochGuid.Data4[2], epochGuid.Data4[3],
+        epochGuid.Data4[4], epochGuid.Data4[5], epochGuid.Data4[6], epochGuid.Data4[7]);
+    BYTE epochBytes[16]{};
+    memcpy(epochBytes, &epochGuid, 16);
+    if (dbg) QueryPerformanceCounter(&t2);
+
+    const bool allowElevated = args.brokerElevated && args.adminOptIn;
+    const uint32_t launchFlags = (allowElevated ? 1u : 0u) | 8u | (args.cpus << 8);
+    auto buildClaimReq = [&](bool inlineVerify) -> std::string {
+        std::string req = "{\"op\":\"claim-warm\",\"brokerPid\":" + std::to_string(GetCurrentProcessId()) +
+            ",\"runtime\":\"" + json_escape(wide_to_utf8(workerDir)) +
+            "\",\"aotPath\":null,\"machine\":" + std::to_string(args.machine) +
+            ",\"ram\":" + std::to_string(args.ramMiB) +
+            ",\"digest\":\"" + expectedSha +
+            "\",\"cmdline\":\"" + json_escape(wide_to_utf8(args.cmdlineW)) +
+            "\",\"mode\":\"" + wide_to_utf8(args.modeW) +
+            "\",\"epoch\":\"" + std::string(epochA) +
+            "\",\"cin\":" + std::to_string(reinterpret_cast<uintptr_t>(hCinR.v)) +
+            ",\"cout\":" + std::to_string(reinterpret_cast<uintptr_t>(hCoutW.v)) +
+            ",\"req\":" + std::to_string(reinterpret_cast<uintptr_t>(hReqW.v)) +
+            ",\"rsp\":" + std::to_string(reinterpret_cast<uintptr_t>(hRspR.v)) +
+            ",\"initrd\":0,\"initrdSection\":" + std::to_string(reinterpret_cast<uintptr_t>(hSec.v)) +
+            ",\"initrdSize\":" + std::to_string(initSize);
+        if (inlineVerify) {
+            req += ",\"initrdPath\":\"" + json_escape(wide_to_utf8(args.initrdFull)) + "\"";
+        }
+        req += ",\"ramSection\":0,\"affinityMask\":0,\"priorityClass\":0,\"cpuRateCapPct\":0,\"ioPriority\":0,\"memPriority\":0,\"flags\":" +
+            std::to_string(launchFlags) + ",\"netWake\":0}";
+        return req;
+    };
+
+    std::string claimResp;
+    bool ok = false, claimed = false, fastVerify = false;
+    uint64_t waitHandleVal = 0, workerPidVal = 0, appliedAff = 0, appliedPrio = 0, workerElev = 0, appliedIo = 0, wsBoost = 0;
+    bool pipeOk = cache_pipe_request(pipePath, buildClaimReq(!strictVerify), claimResp, 1500);
+    if (pipeOk) {
+        bool digestMismatch = false, verifyFallback = false;
+        if (json_get_bool(claimResp, "digestMismatch", digestMismatch) && digestMismatch) {
+            *outExitCode = 3;
+            fprintf(stderr, "initrd sha256 mismatch\n");
+            return true;
+        }
+        if (!strictVerify && json_get_bool(claimResp, "verifyFallback", verifyFallback) && verifyFallback) {
+            int vr = verifyLocal();
+            if (vr < 0) return false;
+            if (vr == 0) {
+                *outExitCode = 3;
+                fprintf(stderr, "initrd sha256 mismatch\n");
+                return true;
+            }
+            pipeOk = cache_pipe_request(pipePath, buildClaimReq(false), claimResp, 1500);
+        }
+    }
+    if (!pipeOk ||
+        !json_get_bool(claimResp, "ok", ok) || !ok ||
+        !json_get_bool(claimResp, "claimed", claimed) || !claimed ||
+        !json_get_u64(claimResp, "workerWaitHandle", waitHandleVal) || waitHandleVal == 0 ||
+        !json_get_u64(claimResp, "workerPid", workerPidVal) || workerPidVal == 0) {
+        if (dbg) fprintf(stderr, "[fast-boot-dbg] claim-warm failed resp=%s err=%lu\n", claimResp.c_str(), GetLastError());
+        return false;
+    }
+    json_get_bool(claimResp, "fastVerify", fastVerify);
+    json_get_u64(claimResp, "appliedAffinity", appliedAff);
+    json_get_u64(claimResp, "appliedPriority", appliedPrio);
+    json_get_u64(claimResp, "workerElevated", workerElev);
+    json_get_u64(claimResp, "appliedIoPriority", appliedIo);
+    json_get_u64(claimResp, "workingSetBoosted", wsBoost);
+    if (dbg) QueryPerformanceCounter(&t3);
+
+    HandleCloser hWorkerWait(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(waitHandleVal)));
+    hCinR.close();
+    hCoutW.close();
+    hReqW.close();
+    hRspR.close();
+    hSec.close();
+
+    GuestIoResult io = run_guest_io_and_wait(
+        hCinW, hCoutR, hReqR, hRspW, epochBytes, args.cpus, args.timeoutSec, hWorkerWait.v, nullptr);
+    hWorkerWait.close();
+    if (dbg) QueryPerformanceCounter(&t4);
+
+    std::string relReq = "{\"op\":\"release-warm\",\"workerPid\":" + std::to_string(workerPidVal) + "}";
+    std::string relResp;
+    cache_pipe_request(pipePath, relReq, relResp, 1000);
+    admissionLeases.clear();
+    if (dbg) {
+        QueryPerformanceCounter(&t5);
+        fprintf(stderr, "[fast-boot-dbg] openSec=%.2fms admitPipes=%.2fms claimRpc=%.2fms runWait=%.2fms release=%.2fms total=%.2fms\n",
+            qpc_ms(t0, t1, qFreq), qpc_ms(t1, t2, qFreq), qpc_ms(t2, t3, qFreq), qpc_ms(t3, t4, qFreq), qpc_ms(t4, t5, qFreq), qpc_ms(t0, t5, qFreq));
+    }
+
+    const char *retireReason = io.timedOut ? "guest-deadline" : "guest-exit";
+    fprintf(
+        stderr,
+        "[worker-retire] transport=warm-pool workerPid=%llu reason=%s exit=%u\n",
+        static_cast<unsigned long long>(workerPidVal),
+        retireReason,
+        io.exitCode);
+    if (io.timedOut) {
+        fprintf(stderr, "[broker] guest deadline\n");
+        fflush(stderr);
+        *outExitCode = 1;
+        return true;
+    }
+
+    fprintf(
+        stderr,
+        "[broker] appContainer=true capabilities=0 workerElevated=%s jobLimit=1 tier=%s "
+        "largePages=False affinity=0x%llx priority=0x%llx cpuCapPct=0 netFast=False fwRules=0 sharedAot=False "
+        "calls=%llu denied=%llu exit=%u ioPrio=%llu wsBoost=%s warmPool=True gcLargePages=False fastVerify=%s netMode=none warmLease=%s\n",
+        workerElev ? "True" : "False",
+        allowElevated ? "tier1b-elevated-optin" : "userspace-baseline",
+        static_cast<unsigned long long>(appliedAff),
+        static_cast<unsigned long long>(appliedPrio),
+        static_cast<unsigned long long>(io.rpcCalls),
+        static_cast<unsigned long long>(io.rpcDenied),
+        io.exitCode,
+        static_cast<unsigned long long>(appliedIo),
+        wsBoost ? "True" : "False",
+        fastVerify ? "True" : "False",
+        epochA);
+    fflush(stderr);
+    *outExitCode = static_cast<int>(io.exitCode);
     return true;
 }
 
@@ -360,11 +854,24 @@ bool chrix_try_fast_boot(int argc, wchar_t **argv, int *outExitCode) {
     }
     if (!dir_exists(workerDir)) return false;
 
+    maybe_apply_configured_stage_root();
+
+    if (args.machine == 62 && !env_equals(L"CHRIX_NO_WARM_POOL", L"1")) {
+        std::wstring pipeName;
+        if (!get_env(L"CHRIX_CACHE_PIPE", pipeName) || pipeName.empty()) {
+            pipeName = L"chrix-warm-pool-v1";
+        }
+        std::wstring pipePath = L"\\\\.\\pipe\\" + pipeName;
+        if (try_warm_pool_boot(args, workerDir, pipePath, outExitCode)) {
+            return true;
+        }
+    }
+
     std::wstring ownerExe = exeDir + L"\\chrix-owner.exe";
     bool useOwnerExe = GetFileAttributesW(ownerExe.c_str()) != INVALID_FILE_ATTRIBUTES;
     std::wstring guardianExe = useOwnerExe ? ownerExe : std::wstring(exePath);
 
-    maybe_apply_configured_stage_root();
+    const bool allowElevated = args.brokerElevated && args.adminOptIn;
 
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE oInR = nullptr, oInW = nullptr, oOutR = nullptr, oOutW = nullptr;
@@ -384,7 +891,8 @@ bool chrix_try_fast_boot(int argc, wchar_t **argv, int *outExitCode) {
     PROCESS_INFORMATION opi{};
     std::wstring ocmd = L"\"" + guardianExe + L"\"";
     if (!useOwnerExe) ocmd += L" --internal-runtime-owner";
-    ocmd += L" \"" + workerDir + L"\" \"" + args.initrdFull + L"\" " + std::to_wstring(args.machine) + L" - - 12";
+    ocmd += L" \"" + workerDir + L"\" \"" + args.initrdFull + L"\" " + std::to_wstring(args.machine) + L" - - " +
+        std::to_wstring(12u | (allowElevated ? 1u : 0u));
 
     BOOL startedOwner = CreateProcessW(guardianExe.c_str(), ocmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &osi, &opi);
     CloseHandle(oInR);
@@ -400,7 +908,7 @@ bool chrix_try_fast_boot(int argc, wchar_t **argv, int *outExitCode) {
     HandleCloser ownerInW(oInW);
     HandleCloser ownerOutR(oOutR);
 
-    HandleCloser hFile(CreateFileW(args.initrdFull.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    HandleCloser hFile(CreateFileW(args.initrdFull.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
     if (hFile.v == INVALID_HANDLE_VALUE) {
         hFile.v = nullptr;
         ownerInW.close();
@@ -550,7 +1058,7 @@ bool chrix_try_fast_boot(int argc, wchar_t **argv, int *outExitCode) {
 
     ChrixLaunchOpts opts{};
     opts.size = sizeof(opts);
-    opts.flags = 8u;
+    opts.flags = (allowElevated ? 1u : 0u) | 8u | (args.cpus << 8);
     opts.initrdSection = hSec.v;
     opts.initrdSize = initSize;
 
@@ -577,130 +1085,8 @@ bool chrix_try_fast_boot(int argc, wchar_t **argv, int *outExitCode) {
     unsigned appliedPrio = 0, workerElev = 0, workerPid = 0, appliedIoPrio = 0, wsBoosted = 0;
     chrix_query_worker_metrics_ex(sess, &appliedAff, &appliedPrio, &workerElev, &workerPid, &appliedIoPrio, &wsBoosted);
 
-    std::atomic<uint64_t> rpcCalls{0}, rpcDenied{0};
-    std::thread rpcThread([&]() {
-        BYTE hdr[48]{};
-        uint32_t seq = 0;
-        while (read_exact(hReqR.v, hdr, 48)) {
-            uint32_t magic = 0, id = 0, len = 0, reqSize = 0, statusIn = 0;
-            uint16_t ver = 0, op = 0;
-            memcpy(&magic, hdr, 4);
-            memcpy(&ver, hdr + 4, 2);
-            memcpy(&op, hdr + 6, 2);
-            memcpy(&id, hdr + 24, 4);
-            memcpy(&len, hdr + 28, 4);
-            memcpy(&reqSize, hdr + 40, 4);
-            memcpy(&statusIn, hdr + 44, 4);
-            if (magic != 0x58524843u || ver != 1 || memcmp(hdr + 8, epochBytes, 16) != 0 ||
-                id != ++seq || len > 262144 || statusIn != 0) {
-                break;
-            }
-            if (len > 0) {
-                std::vector<BYTE> tmp(len);
-                if (!read_exact(hReqR.v, tmp.data(), len)) break;
-            }
-            rpcCalls.fetch_add(1, std::memory_order_relaxed);
-            BYTE out[48 + 24]{};
-            memcpy(out, hdr, 48);
-            uint32_t respLen = 0, st = 0;
-            if (op == 1) {
-                respLen = 24;
-                out[48 + 21] = static_cast<BYTE>(args.cpus);
-            } else if (op == 10) {
-                respLen = 4;
-                uint32_t geom = 80u | (24u << 16);
-                memcpy(out + 48, &geom, 4);
-            } else {
-                st = 13;
-                rpcDenied.fetch_add(1, std::memory_order_relaxed);
-            }
-            memcpy(out + 28, &respLen, 4);
-            memcpy(out + 44, &st, 4);
-            if (!write_all(hRspW.v, out, 48 + respLen)) break;
-        }
-    });
-
-    std::thread outThread([&]() {
-        BYTE buf[8192];
-        DWORD got = 0;
-        HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
-        while (ReadFile(hCoutR.v, buf, sizeof(buf), &got, nullptr) && got > 0) {
-            write_all(hOut, buf, got);
-        }
-    });
-
-    std::atomic<bool> stopInput{false};
-    HandleCloser hStopEv(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    HANDLE hStdIn = GetStdHandle(STD_INPUT_HANDLE);
-    DWORD consoleMode = 0;
-    bool interactiveConsole = hStdIn && hStdIn != INVALID_HANDLE_VALUE && GetConsoleMode(hStdIn, &consoleMode) != 0;
-    DWORD inType = (hStdIn && hStdIn != INVALID_HANDLE_VALUE) ? GetFileType(hStdIn) : FILE_TYPE_UNKNOWN;
-    bool shouldPumpStdin = !interactiveConsole && (inType == FILE_TYPE_PIPE || inType == FILE_TYPE_DISK);
-
-    std::thread stdinThread;
-    HANDLE stdinThreadHandle = nullptr;
-    if (shouldPumpStdin) {
-        stdinThread = std::thread([&]() {
-            BYTE buf[4096];
-            DWORD got = 0;
-            while (!stopInput.load(std::memory_order_relaxed) &&
-                   ReadFile(hStdIn, buf, sizeof(buf), &got, nullptr) && got > 0) {
-                if (!write_all(hCinW.v, buf, got)) break;
-            }
-            hCinW.close();
-        });
-        stdinThreadHandle = static_cast<HANDLE>(stdinThread.native_handle());
-    } else if (interactiveConsole) {
-        stdinThread = std::thread([&]() {
-            HANDLE waitHandles[2]{hStopEv.v, hStdIn};
-            while (!stopInput.load(std::memory_order_relaxed)) {
-                DWORD w = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
-                if (w != WAIT_OBJECT_0 + 1) break;
-                INPUT_RECORD rec[16]{};
-                DWORD readCnt = 0;
-                if (!PeekConsoleInputW(hStdIn, rec, 16, &readCnt) || readCnt == 0) continue;
-                BYTE out[64]{};
-                DWORD outLen = 0;
-                for (DWORD i = 0; i < readCnt && outLen < sizeof(out); i++) {
-                    if (!ReadConsoleInputW(hStdIn, &rec[i], 1, &readCnt)) break;
-                    if (rec[i].EventType == KEY_EVENT && rec[i].Event.KeyEvent.bKeyDown) {
-                        wchar_t wc = rec[i].Event.KeyEvent.uChar.UnicodeChar;
-                        if (wc > 0 && wc < 128) out[outLen++] = static_cast<BYTE>(wc);
-                    }
-                }
-                if (outLen > 0 && !write_all(hCinW.v, out, outLen)) break;
-            }
-            hCinW.close();
-        });
-    } else {
-        hCinW.close();
-    }
-
-    unsigned exitCode = 255;
-    bool timedOut = false;
-    ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(args.timeoutSec) * 1000ULL;
-    for (;;) {
-        ULONGLONG now = GetTickCount64();
-        if (now >= deadline) {
-            timedOut = true;
-            break;
-        }
-        unsigned slice = static_cast<unsigned>((std::min<ULONGLONG>)(100ULL, deadline - now));
-        if (chrix_wait(sess, slice, &exitCode) != WAIT_TIMEOUT) break;
-    }
-    chrix_close(sess);
-
-    stopInput.store(true, std::memory_order_relaxed);
-    if (hStopEv.v) SetEvent(hStopEv.v);
-    if (stdinThreadHandle) CancelSynchronousIo(stdinThreadHandle);
-    hCinW.close();
-    hCoutR.close();
-    hReqR.close();
-    hRspW.close();
-
-    if (stdinThread.joinable()) stdinThread.join();
-    outThread.join();
-    rpcThread.join();
+    GuestIoResult io = run_guest_io_and_wait(
+        hCinW, hCoutR, hReqR, hRspW, epochBytes, args.cpus, args.timeoutSec, nullptr, sess);
 
     write_all(ownerInW.v, "retire\n", 7);
     std::string retired = read_pipe_line(ownerOutR.v);
@@ -709,7 +1095,7 @@ bool chrix_try_fast_boot(int argc, wchar_t **argv, int *outExitCode) {
     ownerProc.close();
     admissionLeases.clear();
 
-    if (timedOut) {
+    if (io.timedOut) {
         fprintf(stderr, "[broker] guest deadline\n");
         *outExitCode = 1;
         return true;
@@ -717,23 +1103,24 @@ bool chrix_try_fast_boot(int argc, wchar_t **argv, int *outExitCode) {
 
     fprintf(
         stderr,
-        "[broker] appContainer=true capabilities=0 workerElevated=%s jobLimit=1 tier=userspace-baseline "
+        "[broker] appContainer=true capabilities=0 workerElevated=%s jobLimit=1 tier=%s "
         "largePages=False affinity=0x%llx priority=0x%x cpuCapPct=0 netFast=False fwRules=0 sharedAot=False "
         "calls=%llu denied=%llu exit=%u ioPrio=%u wsBoost=%s warmPool=False gcLargePages=False fastVerify=True netMode=none\n",
         workerElev ? "True" : "False",
+        allowElevated ? "tier1b-elevated-optin" : "userspace-baseline",
         appliedAff,
         appliedPrio,
-        static_cast<unsigned long long>(rpcCalls.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(rpcDenied.load(std::memory_order_relaxed)),
-        exitCode,
+        static_cast<unsigned long long>(io.rpcCalls),
+        static_cast<unsigned long long>(io.rpcDenied),
+        io.exitCode,
         appliedIoPrio,
         wsBoosted ? "True" : "False");
     fflush(stderr);
 
-    if (retired != "retired" && exitCode == 0) {
+    if (retired != "retired" && io.exitCode == 0) {
         *outExitCode = 1;
         return true;
     }
-    *outExitCode = static_cast<int>(exitCode);
+    *outExitCode = static_cast<int>(io.exitCode);
     return true;
 }

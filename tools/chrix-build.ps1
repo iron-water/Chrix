@@ -6,6 +6,8 @@ param(
     [string]$ProofManifest,
     [switch]$IncdecJcc,
     [switch]$AluJcc,
+    [switch]$NoIncdecJcc,
+    [switch]$NoAluJcc,
     [switch]$SinglePage,
     [switch]$RuleStats,
     [string[]]$Elf,
@@ -552,8 +554,8 @@ if($AotDll){
                             # Package-level builds never run Z3 proof replay or profile instrumentation.
                             $aotArgs+='--no-proof'
                         }
-                        if($IncdecJcc){$aotArgs+='--incdec-jcc'}
-                        if($AluJcc){$aotArgs+='--alu-jcc'}
+                        if(-not $NoIncdecJcc){$aotArgs+='--incdec-jcc'}
+                        if(-not $NoAluJcc){$aotArgs+='--alu-jcc'}
                         if($SinglePage){$aotArgs+='--single-page'}
                         if($RuleStats){$aotArgs+='--rule-stats'}
                         $prevPrefix=$env:CHRIX_AOT_LLVM_PREFIX

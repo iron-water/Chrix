@@ -933,6 +933,27 @@ static int g2_warmup_kernel_only(uint32_t id) {
     }
     return 1;
 }
+__declspec(dllexport) int g3_standby_warmup_kernel(uint32_t id) {
+    if (id != CHRIX_MACHINE_AMD64 && id != CHRIX_MACHINE_ARM64) return 0;
+    if (machine && machine != id) return 0;
+    if (!machine && !g3_select_machine(id)) return 0;
+    if (!warm_kernel_image) {
+        HMODULE hm = NULL;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)(void *)g3_standby_warmup_kernel, &hm);
+        wchar_t kp[4096];
+        DWORD kn = GetModuleFileNameW(hm, kp, 4096);
+        if (kn > 0 && kn < 4096) {
+            wchar_t *sl = wcsrchr(kp, L'\\');
+            if (sl) {
+                chrix_resolve_kernel_path(kp, 4096, sl);
+                warm_kernel_image = LoadLibraryW(kp);
+            }
+        }
+    }
+    if (!warm_kernel_image) return 0;
+    (void)g3_prefetch_module((void *)warm_kernel_image);
+    return 1;
+}
 static DWORD WINAPI mach_bg_thread(LPVOID unused) {
     (void)unused;
     g_async_mach_ok = g2_warmup_kernel_only(g_async_mach_id);
@@ -1169,16 +1190,29 @@ static int g3_run_to_boundary(g3_aot_ctx *c, g3_aot_state *st, uint32_t flags,
         ? (const volatile uint32_t *)kcpu->irq : NULL;
     if (chrix_pause_requested()) { *interrupted = 1; return 1; }
     for (;;) {
+        uint64_t prev_rcx = st->r[1];
         int rc = irq ? c->run_native(st, irq) : c->run(st);
         if (st->budget > previous || st->steps_done != previous - st->budget) {
             st->steps_done = UINT64_MAX; /* managed overrun check rejects the result */
             return 1;
         }
         st->steps_done = entry_budget - st->budget;
-        if (!(flags & 16u) || (rc != 4 && rc != 1) || st->budget == previous) return rc;
+        int rep_progress = (rc == 1 && st->budget > st->poll_at && st->r[1] < prev_rcx);
+        if (!(flags & 16u) || (rc != 4 && rc != 1) || (st->budget == previous && !rep_progress)) return rc;
         if (kcpu && kcpu->irq && *kcpu->irq) { *interrupted = 1; return 1; }
         if (chrix_pause_requested()) { *interrupted = 1; return 1; }
         if (rc == 1 || st->budget <= st->poll_at) {
+            if (rep_progress) {
+                if (deadline != UINT64_MAX) {
+                    LARGE_INTEGER now;
+                    QueryPerformanceCounter(&now);
+                    if ((uint64_t)now.QuadPart >= deadline) { *interrupted = 1; return 1; }
+                }
+                previous = st->budget;
+                st->steps_done = 0;
+                st->new_code_frame = 1u;
+                continue;
+            }
             if (!(flags & 32u) || st->budget <= minimum || st->budget > st->poll_at) return rc;
             if (deadline != UINT64_MAX) {
                 LARGE_INTEGER now;

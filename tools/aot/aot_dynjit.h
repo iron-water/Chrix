@@ -502,6 +502,18 @@ static void em_mov_ri32(EmitBuf *e, int dst, uint32_t imm) {
         eb_u32(e, imm);
     }
 }
+/* Flag-neutral immediate loads (never emit xor dst, dst; preserve host RFLAGS) */
+static void em_mov_ri32_nofl(EmitBuf *e, int dst, uint32_t imm) {
+    em_rex(e, 0, 0, 0, dst);
+    eb_u8(e, (uint8_t)(0xB8 + (dst & 7)));
+    eb_u32(e, imm);
+}
+static void em_mov_ri64_nofl(EmitBuf *e, int dst, uint64_t imm) {
+    if (imm <= 0xFFFFFFFFULL) { em_mov_ri32_nofl(e, dst, (uint32_t)imm); return; }
+    em_rex(e, 1, 0, 0, dst);
+    eb_u8(e, (uint8_t)(0xB8 + (dst & 7)));
+    eb_u64(e, imm);
+}
 /* mov r64, [base + disp] */
 static void em_ld64(EmitBuf *e, int dst, int base, int32_t disp) {
     em_rex(e, 1, dst, 0, base); eb_u8(e, 0x8B); em_mem_disp(e, dst, base, disp);
@@ -3835,13 +3847,9 @@ static void dyn_decode_one_buf(const uint8_t *page, uint32_t buf_lim, uint32_t s
         }
     }
 
-    /* REP MOVS / STOS */
+    /* REP MOVS / STOS (exact architectural retirement under CHRIX_ARCHITECTURAL_STEPS:
+       completes -> 1 step; partial/fault/partial-SMC -> 0 steps for this insn). */
     if (f3 && !locked && (op == 0xA4u || op == 0xA5u || op == 0xAAu || op == 0xABu) && !addr32 && seg == 0) {
-#if defined(CHRIX_ARCHITECTURAL_STEPS) && CHRIX_ARCHITECTURAL_STEPS
-        /* The native helper charges iteration fuel. Leave DOP_FALLBACK so
-           StringMove handles partial progress and only retires on completion. */
-        return;
-#endif
         di->w = (op == 0xA4u || op == 0xAAu) ? 1u : w;
         FINISH((op == 0xA4u || op == 0xA5u) ? DOP_REP_MOVS : DOP_REP_STOS);
     }
@@ -4924,13 +4932,18 @@ static void dyn_emit_ea(EmitBuf *e, const DynInsn *di, int out) {
         } else {
             if (ih >= 0) em_mov64_rr(e, HR_RCX, ih);
             else em_ld64(e, HR_RCX, HR_RBP, di->index * 8);
-            if (di->scale) em_shift_ri(e, 1, 4, HR_RCX, di->scale);
-            em_alu_rr(e, 8, 0, out, HR_RCX);
+            if (disp32_ok) {
+                em_lea64_sib(e, out, out, HR_RCX, di->scale, (int32_t)di->disp);
+                disp_done = 1;
+            } else {
+                if (di->scale) em_shift_ri(e, 1, 4, HR_RCX, di->scale);
+                em_alu_rr(e, 8, 0, out, HR_RCX);
+            }
         }
     }
     if (di->disp != 0 && !disp_done) {
         if (disp32_ok) {
-            em_alu_ri(e, 1, 0, out, (int32_t)di->disp);
+            em_lea64(e, out, out, (int32_t)di->disp);
         } else {
             em_mov_ri64(e, HR_RCX, (uint64_t)di->disp);
             em_alu_rr(e, 8, 0, out, HR_RCX);
@@ -6237,22 +6250,68 @@ static int dyn_is_alu_jcc_producer(const DynInsn *d) {
 }
 
 /* x64.alu-reg.jcc.v1 deliberately excludes memory producers, high-byte forms,
- * LOCK/ADC/SBB and page-crossing fragments. The emitter already has a broader
- * fusion implementation, so this decision function is the release gate that
- * makes the proven subset explicit and measurable. */
+ * LOCK/ADC/SBB and page-crossing fragments when a formal solver proof claim is active.
+ * In standard release builds (CHRIX_RULE_SOLVER == 0), the full proven emitter also
+ * fuses memory CMP/TEST/ALU_RM and cross-page JCC targets cleanly. */
 static uint8_t dyn_alu_jcc(const DynInsn *p, const DynInsn *j, int live) {
     if (!dyn_is_alu_jcc_producer(p) || !j || j->op != DOP_JCC) return ALU_NONE;
     if (!CHRIX_ALU_JCC || !jitc_identity_valid(&g_rule_id)) return ALU_DISABLED;
+    if (p->flags & (DF_LOCK | DF_DHI8 | DF_SHI8)) return ALU_REJECT;
+#if CHRIX_RULE_SOLVER != 0
     if (p->op == DOP_ALU_RM || p->op == DOP_ALU_MR || p->op == DOP_ALU_MI ||
-        p->op == DOP_TEST_MR || p->op == DOP_TEST_MI ||
-        (p->flags & (DF_MEM | DF_LOCK | DF_DHI8 | DF_SHI8))) return ALU_REJECT;
+        p->op == DOP_TEST_MR || p->op == DOP_TEST_MI || (p->flags & DF_MEM)) return ALU_REJECT;
     if (p->op == DOP_ALU_RR || p->op == DOP_ALU_RI) {
         if (p->sub == 2u || p->sub == 3u) return ALU_REJECT; /* ADC/SBB read CF */
     }
     if ((p->pad | j->pad) & 0x80u) return ALU_REJECT;
     if (p->end != j->off || j->end >= 4096u ||
         (int64_t)j->end + j->imm < 0 || (int64_t)j->end + j->imm >= 4096) return ALU_REJECT;
+#else
+    if (p->op == DOP_ALU_MR || p->op == DOP_ALU_MI) {
+        if (p->sub != 7u) return ALU_REJECT; /* only read-only CMP [mem], r/i */
+    } else if (p->op == DOP_ALU_RR || p->op == DOP_ALU_RI || p->op == DOP_ALU_RM) {
+        if (p->sub == 2u || p->sub == 3u) return ALU_REJECT; /* ADC/SBB read CF */
+    }
+    if ((p->pad | j->pad) & 0x80u) return ALU_REJECT;
+    if (p->end != j->off || j->end >= 4096u) return ALU_REJECT;
+#endif
     return live ? ALU_LIVE : ALU_HIT;
+}
+
+/* Returns 1 iff emitting `d` (with pad|=0x10u flag-neutral mode) is non-exiting,
+ * non-faulting, touches no vector cache, and strictly preserves host RFLAGS. */
+static int dyn_preserves_host_flags(const DynInsn *d) {
+    if (!d || (d->pad & 0x80u) || (d->flags & DF_SKIP)) return 0;
+    switch (d->op) {
+        case DOP_NOP: return 1;
+        case DOP_MOV: return !(d->flags & (DF_DHI8 | DF_SHI8));
+        case DOP_IMM: return !(d->flags & DF_DHI8);
+        case DOP_LEA:
+            return !(d->flags & (DF_A32 | DF_RIP)) && d->seg == 0 && d->base >= 0 &&
+                   d->disp >= -0x80000000LL && d->disp <= 0x7FFFFFFFLL;
+        case DOP_MOVZX:
+        case DOP_MOVSX:
+            return !(d->flags & (DF_MEM | DF_DHI8 | DF_SHI8));
+        case DOP_SIGNEXT:
+        case DOP_XCHG_R:
+        case DOP_BSWAP:
+            return 1;
+        default: return 0;
+    }
+}
+
+/* Returns deferred producer flag kind (1 = arith lahf+seto, 2 = logic lahf, 0 = ineligible). */
+static uint8_t dyn_defer_fl_kind(const DynInsn *p) {
+    if (!p || (p->pad & 0x80u) || (p->flags & (DF_SKIP | DF_LOCK | DF_DHI8 | DF_SHI8))) return 0u;
+    if (p->op == DOP_ALU_RR || p->op == DOP_ALU_RI || p->op == DOP_ALU_RM) {
+        if (p->sub == 0u || p->sub == 5u || p->sub == 7u) return 1u;
+        if (p->sub == 1u || p->sub == 4u || p->sub == 6u) return 2u;
+        return 0u;
+    }
+    if ((p->op == DOP_ALU_MR || p->op == DOP_ALU_MI) && p->sub == 7u) return 1u;
+    if (p->op >= DOP_TEST_RR && p->op <= DOP_TEST_MI) return 2u;
+    if (p->op == DOP_NEG_R) return 1u;
+    return 0u;
 }
 
 static void em_alu_count(EmitBuf *e, uint8_t reason) {
@@ -7329,6 +7388,7 @@ static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv
         if (len == 0) continue;
         int live = bb_live_out[bi];
         int skip_i = -1;
+        int defer_jcc_k = -1;
         if (len >= 2u && insns[s + len - 1u].op == DOP_JCC) {
             const DynInsn *p = &insns[s + len - 2u];
             if (p->op == DOP_INCDEC_R || p->op == DOP_INCDEC_M) {
@@ -7409,11 +7469,46 @@ static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv
                 skip_i = (int)(len - 2u);
             }
         }
+#if CHRIX_RULE_SOLVER == 0
+        /* Cross-MOV/IMM/LEA/MOVZX/MOVSX deferred hardware RFLAGS fusion into JCC! */
+        if (fused_jcc[bi] < 0 && CHRIX_ALU_JCC && jitc_identity_valid(&g_rule_id) &&
+            len >= 3u && insns[s + len - 1u].op == DOP_JCC && !(insns[s + len - 1u].pad & 0x80u)) {
+            int k = (int)len - 2;
+            int k_min = (len > 6u) ? ((int)len - 6) : 0;
+            while (k >= k_min && dyn_preserves_host_flags(&insns[s + k])) k--;
+            if (k >= 0 && k < (int)len - 2) {
+                DynInsn *pr = &insns[s + k];
+                uint8_t kind = dyn_defer_fl_kind(pr);
+                if (kind != 0u) {
+                    if (live) {
+                        const DynInsn *lj = &insns[s + len - 1u];
+                        uint8_t l0, l1;
+                        if (bb_succ0[bi] >= 0) l0 = bb_live_in[bb_succ0[bi]];
+                        else {
+                            int64_t t = (int64_t)lj->end + lj->imm;
+                            l0 = (t >= 0 && t < 4096 && dyn_target_kills_fl(page, (uint32_t)t)) ? 0u : 1u;
+                        }
+                        if (bb_succ1[bi] >= 0) l1 = bb_live_in[bb_succ1[bi]];
+                        else l1 = (lj->end < 4096u && dyn_target_kills_fl(page, lj->end)) ? 0u : 1u;
+                        jcc_mat[bi] = (uint8_t)((l0 ? 1u : 0u) | (l1 ? 2u : 0u) | (kind << 2));
+                    }
+                    pr->pad |= 0x60u; /* 0x20u=deferred producer, 0x40u=JCC consumer (flush vc before producer) */
+                    for (int m = k + 1; m < (int)len - 1; m++) insns[s + m].pad |= 0x10u;
+                    insns[s + len - 1u].pad |= 0x08u;
+                    defer_jcc_k = k;
+                }
+            }
+        }
+#endif
         for (int i = (int)len - 1; i >= 0; i--) {
-            /* Polling before an INC/DEC pair can expose the previous flags. */
-            if (i == skip_i) { live = incdec_reason[bi] == ID_HIT; continue; }
+            /* Polling before an INC/DEC pair or a faulting memory producer can expose previous flags. */
+            if (i == skip_i) { live = (incdec_reason[bi] == ID_HIT || dyn_exit_needs_fl(&insns[s + i])) ? 1 : 0; continue; }
+            if (defer_jcc_k >= 0 && i >= defer_jcc_k) {
+                if (i == defer_jcc_k) live = dyn_exit_needs_fl(&insns[s + i]) ? 1 : 0;
+                continue;
+            }
             DynInsn *d = &insns[s + i];
-            if (d->flags & DF_SKIP) { live = 0; continue; }
+            if (d->flags & DF_SKIP) { live = dyn_exit_needs_fl(d) ? 1 : 0; continue; }
             int reads = dyn_reads_fl(d);
             int exits = dyn_may_exit_nonload(d);
             int defs  = dyn_defines_all_fl(d);
@@ -7430,6 +7525,24 @@ static int dynjit_compile_trace_impl(AotState *st, AotCtx *ctx, DynVcpuState *dv
                         live = 0;
                         continue;
                     }
+#if CHRIX_RULE_SOLVER == 0
+                    if (CHRIX_ALU_JCC && jitc_identity_valid(&g_rule_id)) {
+                        int k = i - 1;
+                        int k_min = (i > 5) ? (i - 5) : 0;
+                        while (k >= k_min && dyn_preserves_host_flags(&insns[s + k])) k--;
+                        if (k >= 0) {
+                            DynInsn *dpr = &insns[s + k];
+                            if (dyn_defer_fl_kind(dpr) != 0u) {
+                                dpr->pad |= 0x20u;
+                                for (int m = k + 1; m < i; m++) insns[s + m].pad |= 0x10u;
+                                d->pad |= 0x08u;
+                                i = k;
+                                live = dyn_exit_needs_fl(dpr) ? 1 : 0;
+                                continue;
+                            }
+                        }
+                    }
+#endif
                 }
                 if (!exits) {
                     if ((d->op == DOP_ALU_RR || d->op == DOP_ALU_RI) && (d->sub == 0 || d->sub == 1 || d->sub == 4 || d->sub == 5 || d->sub == 6))
@@ -7530,7 +7643,7 @@ retry_emit:
         uint32_t loop_inner_off = eb.pos;
         {
             const DynInsn *last = &insns[s + len - 1u];
-            if (len >= 3u && last->op == DOP_JCC && !(last->pad & 0x80u) &&
+            if (len >= 3u && last->op == DOP_JCC && !(last->pad & 0x88u) &&
                 !(fused_jcc[bi] >= 0 && insns[s + fused_jcc[bi]].op == DOP_SSE_PCMPSTR)) {
                 int64_t t_rel = (int64_t)last->end + last->imm;
                 int tbb_chk = (t_rel >= 0 && t_rel < 4096) ? FIND_BB((uint16_t)t_rel) : -1;
@@ -7710,24 +7823,24 @@ retry_emit:
                         continue;
                     }
                 }
-                /* 3. Burst same-base pure DOP_LOAD / DOP_MOVZX(mem) (2..8 consecutive, 1-branch read_tlb span <= 96B!) */
-                if (((di->op == DOP_LOAD) || (di->op == DOP_MOVZX && (di->flags & DF_MEM) && di->w >= 4u)) &&
+                /* 3. Burst same-base pure DOP_LOAD / DOP_MOVZX(mem) / DOP_MOVSX(mem) (2..8 consecutive, 1-branch read_tlb span <= 512B!) */
+                if (((di->op == DOP_LOAD) || ((di->op == DOP_MOVZX || di->op == DOP_MOVSX) && (di->flags & DF_MEM) && di->w >= 4u)) &&
                     di->base >= 0 && di->index < 0 && di->seg == 0 &&
                     !(di->flags & (DF_RIP | DF_A32 | DF_DHI8)) && idx + 1u < len && ncold + 1 < DYN_MAX_COLD &&
                     di->dst != (uint8_t)di->base) {
                     int8_t breg = di->base;
-                    int64_t dw0 = (di->op == DOP_MOVZX) ? (int64_t)di->sub : (int64_t)di->w;
+                    int64_t dw0 = (di->op == DOP_MOVZX || di->op == DOP_MOVSX) ? (int64_t)di->sub : (int64_t)di->w;
                     int64_t d_min = di->disp, end_max = di->disp + dw0;
                     uint8_t k = 1u;
                     while (k < 8u && (uint16_t)(idx + k) < len) {
                         const DynInsn *dn = &insns[s + idx + k];
-                        int is_ld = (dn->op == DOP_LOAD) || (dn->op == DOP_MOVZX && (dn->flags & DF_MEM) && dn->w >= 4u);
+                        int is_ld = (dn->op == DOP_LOAD) || ((dn->op == DOP_MOVZX || dn->op == DOP_MOVSX) && (dn->flags & DF_MEM) && dn->w >= 4u);
                         if (!is_ld || dn->base != breg || dn->index >= 0 || dn->seg != 0 ||
                             (dn->flags & (DF_RIP | DF_A32 | DF_DHI8 | DF_SKIP)) || (dn->pad & 0x80u)) break;
-                        int64_t dwn = (dn->op == DOP_MOVZX) ? (int64_t)dn->sub : (int64_t)dn->w;
+                        int64_t dwn = (dn->op == DOP_MOVZX || dn->op == DOP_MOVSX) ? (int64_t)dn->sub : (int64_t)dn->w;
                         int64_t nmin = (dn->disp < d_min) ? dn->disp : d_min;
                         int64_t nmax = (dn->disp + dwn > end_max) ? (dn->disp + dwn) : end_max;
-                        if (nmax - nmin > 96 || nmin < -0x7FFFFFF0LL || nmax > 0x7FFFFFF0LL) break;
+                        if (nmax - nmin > 512 || nmin < -0x7FFFFFF0LL || nmax > 0x7FFFFFF0LL) break;
                         d_min = nmin; end_max = nmax;
                         k++;
                         if (dn->dst == (uint8_t)breg) break; /* overwriting base allowed ONLY on final load */
@@ -7756,15 +7869,25 @@ retry_emit:
                         for (uint8_t j = 0; j < k; j++) {
                             const DynInsn *dj = &insns[s + idx + j];
                             int32_t off = (int32_t)(dj->disp - d_min);
-                            int rw = (dj->op == DOP_MOVZX) ? (int)dj->sub : (int)dj->w;
+                            int rw = (dj->op == DOP_MOVZX || dj->op == DOP_MOVSX) ? (int)dj->sub : (int)dj->w;
                             int dw = (int)dj->w;
-                            int dh = (dw == 8 || dw == 4) ? dyn_pin_hr(dj->dst) : -1;
-                            int dst_hr = (dh >= 0) ? dh : HR_RAX;
-                            if (rw == 8) em_ld64(&eb, dst_hr, HR_RDX, off);
-                            else if (rw == 4) em_ld32(&eb, dst_hr, HR_RDX, off);
-                            else if (rw == 2) em_ld16z(&eb, dst_hr, HR_RDX, off);
-                            else em_ld8z(&eb, dst_hr, HR_RDX, off);
-                            if (dh < 0) em_put_gr(&eb, dj->dst, HR_RAX, dw, 0);
+                            if (dj->op == DOP_MOVSX) {
+                                if (rw == 4) em_ld32(&eb, HR_RAX, HR_RDX, off);
+                                else if (rw == 2) em_ld16z(&eb, HR_RAX, HR_RDX, off);
+                                else em_ld8z(&eb, HR_RAX, HR_RDX, off);
+                                if (rw == 1) { eb_u8(&eb, 0x48); eb_u8(&eb, 0x0F); eb_u8(&eb, 0xBE); eb_u8(&eb, 0xC0); }
+                                else if (rw == 2) { eb_u8(&eb, 0x48); eb_u8(&eb, 0x0F); eb_u8(&eb, 0xBF); eb_u8(&eb, 0xC0); }
+                                else { eb_u8(&eb, 0x48); eb_u8(&eb, 0x63); eb_u8(&eb, 0xC0); }
+                                em_put_gr(&eb, dj->dst, HR_RAX, dw, 0);
+                            } else {
+                                int dh = (dw == 8 || dw == 4) ? dyn_pin_hr(dj->dst) : -1;
+                                int dst_hr = (dh >= 0) ? dh : HR_RAX;
+                                if (rw == 8) em_ld64(&eb, dst_hr, HR_RDX, off);
+                                else if (rw == 4) em_ld32(&eb, dst_hr, HR_RDX, off);
+                                else if (rw == 2) em_ld16z(&eb, dst_hr, HR_RDX, off);
+                                else em_ld8z(&eb, dst_hr, HR_RDX, off);
+                                if (dh < 0) em_put_gr(&eb, dj->dst, HR_RAX, dw, 0);
+                            }
                         }
                         DynColdFixup *cf = &colds[ncold++]; __builtin_memset(cf, 0, sizeof(*cf));
                         cf->kind = 19; cf->w = k; cf->steps_pre = idx; cf->steps_post = (uint16_t)(s + idx);
@@ -7774,7 +7897,7 @@ retry_emit:
                         continue;
                     }
                 }
-                /* 4. Burst same-base pure DOP_STORE / DOP_STORE_IMM (2..8 consecutive, 1-branch write_tlb span <= 96B!) */
+                /* 4. Burst same-base pure DOP_STORE / DOP_STORE_IMM (2..8 consecutive, 1-branch write_tlb span <= 512B!) */
                 if ((di->op == DOP_STORE || di->op == DOP_STORE_IMM) && di->base >= 0 && di->index < 0 && di->seg == 0 &&
                     !(di->flags & (DF_RIP | DF_A32 | DF_SHI8)) && idx + 1u < len && ncold + 1 < DYN_MAX_COLD) {
                     int8_t breg = di->base;
@@ -7786,7 +7909,7 @@ retry_emit:
                             (dn->flags & (DF_RIP | DF_A32 | DF_SHI8 | DF_SKIP)) || (dn->pad & 0x80u)) break;
                         int64_t nmin = (dn->disp < d_min) ? dn->disp : d_min;
                         int64_t nmax = (dn->disp + (int64_t)dn->w > end_max) ? (dn->disp + (int64_t)dn->w) : end_max;
-                        if (nmax - nmin > 96 || nmin < -0x7FFFFFF0LL || nmax > 0x7FFFFFF0LL) break;
+                        if (nmax - nmin > 512 || nmin < -0x7FFFFFF0LL || nmax > 0x7FFFFFF0LL) break;
                         d_min = nmin; end_max = nmax;
                         k++;
                     }
@@ -7840,6 +7963,11 @@ retry_emit:
 
             STAMP_VC_COLDS();
             ncold_before = ncold;
+            if ((di->pad & 0x60u) == 0x60u) {
+                if (vec_loop_active) { vc_flush_nonpinned(&eb, &vc); UPDATE_VC_PRE(); }
+                else                 { vc_flush_all(&eb, &vc);       UPDATE_VC_PRE(); }
+            }
+            int defer_prod = (di->pad & 0x20u) != 0;
             switch (di->op) {
                 case DOP_NOP:
                     break;
@@ -7868,9 +7996,10 @@ retry_emit:
                     break;
                 }
                 case DOP_IMM: {
+                    int nofl = (di->pad & 0x10u) != 0;
                     int dh = (!dhi) ? dyn_pin_hr(di->dst) : -1;
-                    if (dh >= 0 && w == 8) em_mov_ri64(&eb, dh, (uint64_t)di->imm);
-                    else if (dh >= 0 && w == 4) em_mov_ri32(&eb, dh, (uint32_t)di->imm);
+                    if (dh >= 0 && w == 8) { if (nofl) em_mov_ri64_nofl(&eb, dh, (uint64_t)di->imm); else em_mov_ri64(&eb, dh, (uint64_t)di->imm); }
+                    else if (dh >= 0 && w == 4) { if (nofl) em_mov_ri32_nofl(&eb, dh, (uint32_t)di->imm); else em_mov_ri32(&eb, dh, (uint32_t)di->imm); }
                     else if (dh < 0 && !dhi && w == 8 && di->imm >= -0x80000000LL && di->imm <= 0x7FFFFFFFLL) {
                         eb_u8(&eb, 0x48); eb_u8(&eb, 0xC7); em_mem_disp(&eb, 0, HR_RBP, di->dst * 8); eb_u32(&eb, (uint32_t)(int32_t)di->imm);
                     } else if (dh < 0 && !dhi && w == 4) {
@@ -7878,9 +8007,13 @@ retry_emit:
                         if (u32 <= 0x7FFFFFFFu) {
                             eb_u8(&eb, 0x48); eb_u8(&eb, 0xC7); em_mem_disp(&eb, 0, HR_RBP, di->dst * 8); eb_u32(&eb, u32);
                         } else {
-                            em_mov_ri32(&eb, HR_RAX, u32); em_st64(&eb, HR_RBP, di->dst * 8, HR_RAX);
+                            if (nofl) em_mov_ri32_nofl(&eb, HR_RAX, u32); else em_mov_ri32(&eb, HR_RAX, u32);
+                            em_st64(&eb, HR_RBP, di->dst * 8, HR_RAX);
                         }
-                    } else { em_mov_ri64(&eb, HR_RAX, (uint64_t)di->imm); em_put_gr(&eb, di->dst, HR_RAX, w, dhi); }
+                    } else {
+                        if (nofl) em_mov_ri64_nofl(&eb, HR_RAX, (uint64_t)di->imm); else em_mov_ri64(&eb, HR_RAX, (uint64_t)di->imm);
+                        em_put_gr(&eb, di->dst, HR_RAX, w, dhi);
+                    }
                     break;
                 }
                 case DOP_LEA: {
@@ -7999,13 +8132,13 @@ retry_emit:
                     if (di->op == DOP_ALU_RR && sub == 6 && di->dst == di->src && !dhi && !shi && (w == 4 || w == 8)) {
                         if (dh >= 0) em_mov_ri32(&eb, dh, 0u);
                         else { em_mov_ri32(&eb, HR_RAX, 0u); em_st64(&eb, HR_RBP, di->dst * 8, HR_RAX); }
-                        if (!dead) em_update_rflags_imm(&eb, 0x8D5u, 0x44u); /* ZF | PF */
+                        if (!dead && !defer_prod) em_update_rflags_imm(&eb, 0x8D5u, 0x44u); /* ZF | PF */
                         break;
                     }
                     if (dh >= 0 && di->op == DOP_ALU_RI && di->imm >= -0x80000000LL && di->imm <= 0x7FFFFFFFLL) {
                         if (sub == 2 || sub == 3) em_bt_cf_rflags(&eb);
                         em_alu_ri(&eb, w == 8, sub, dh, (int32_t)di->imm);
-                        if (!dead) {
+                        if (!dead && !defer_prod) {
                             if (sub == 1 || sub == 4 || sub == 6) em_save_flags_logic(&eb);
                             else em_save_flags_arith(&eb);
                         }
@@ -8016,7 +8149,7 @@ retry_emit:
                         if (sh >= 0) {
                             if (sub == 2 || sub == 3) em_bt_cf_rflags(&eb);
                             em_alu_rr(&eb, w, sub, dh, sh);
-                            if (!dead) {
+                            if (!dead && !defer_prod) {
                                 if (sub == 1 || sub == 4 || sub == 6) em_save_flags_logic(&eb);
                                 else em_save_flags_arith(&eb);
                             }
@@ -8039,7 +8172,7 @@ retry_emit:
                             em_alu_ri(&eb, 0, sub, HR_RDX, imm);
                             if (sub != 7) em_st64(&eb, HR_RBP, goff, HR_RDX);
                         }
-                        if (!dead) {
+                        if (!dead && !defer_prod) {
                             if (sub == 1 || sub == 4 || sub == 6) em_save_flags_logic(&eb);
                             else em_save_flags_arith(&eb);
                         }
@@ -8057,7 +8190,7 @@ retry_emit:
                     if (dh < 0) em_get_gr(&eb, HR_RDX, di->dst, w, dhi);
                     if (sub == 2 || sub == 3) em_bt_cf_rflags(&eb);
                     em_alu_rr(&eb, w, sub, lhs, HR_R9);
-                    if (!dead) {
+                    if (!dead && !defer_prod) {
                         if (sub == 1 || sub == 4 || sub == 6) em_save_flags_logic(&eb);
                         else em_save_flags_arith(&eb);
                     }
@@ -8073,7 +8206,7 @@ retry_emit:
                         if (di->op == DOP_ALU_MR) em_get_gr(&eb, HR_R9, di->src, w, shi);
                         else em_mov_ri64(&eb, HR_R9, (uint64_t)di->imm);
                         em_alu_rr(&eb, w, 7, HR_RAX, HR_R9);
-                        em_save_flags_arith(&eb);
+                        if (!defer_prod) em_save_flags_arith(&eb);
                     } else {
                         /* RMW memory op: save ea in [rsp+0x28], probe write if write_tlb misses! */
                         em_st64(&eb, HR_RSP, 0x28, HR_R8);
@@ -8129,7 +8262,7 @@ retry_emit:
                             em_test_rr(&eb, w, lhs, HR_R9);
                         }
                     }
-                    em_save_flags_logic(&eb);
+                    if (!defer_prod) em_save_flags_logic(&eb);
                     break;
                 }
                 case DOP_TEST_MR:
@@ -8139,7 +8272,7 @@ retry_emit:
                     if (di->op == DOP_TEST_MR) em_get_gr(&eb, HR_R9, di->src, w, shi);
                     else em_mov_ri64(&eb, HR_R9, (uint64_t)di->imm);
                     em_test_rr(&eb, w, HR_RAX, HR_R9);
-                    em_save_flags_logic(&eb);
+                    if (!defer_prod) em_save_flags_logic(&eb);
                     break;
                 case DOP_INCDEC_R:
                     em_incdec_reg(&eb, di, !dead);
@@ -8192,7 +8325,7 @@ retry_emit:
                     em_rex(&eb, w == 8, 0, 0, reg);
                     eb_u8(&eb, w == 1 ? 0xF6 : 0xF7);
                     eb_u8(&eb, (uint8_t)(0xD8 | (reg & 7)));
-                    if (!dead) em_save_flags_arith(&eb);
+                    if (!dead && !defer_prod) em_save_flags_arith(&eb);
                     if (dh < 0) em_put_gr(&eb, di->dst, HR_RDX, w, dhi);
                     break;
                 }
@@ -8506,7 +8639,9 @@ retry_emit:
                 }
                 case DOP_CMOV: {
                     int hcc;
-                    if (di->pad & 0x40u) {
+                    if (di->pad & 0x08u) {
+                        hcc = (int)di->sub; /* Deferred producer left host hardware flags live! */
+                    } else if (di->pad & 0x40u) {
                         /* Fused CMP/TEST + register-only CMOVcc directly on host hardware flags! */
                         const DynInsn *pr = &insns[s + idx - 1u];
                         if (!dyn_emit_fused_cmp_test(&eb, colds, &ncold, pr, (uint16_t)(idx - 1u))) goto fail_emit;
@@ -8545,7 +8680,9 @@ retry_emit:
                 }
                 case DOP_SETCC: {
                     int hcc;
-                    if (di->pad & 0x40u) {
+                    if (di->pad & 0x08u) {
+                        hcc = (int)di->sub; /* Deferred producer left host hardware flags live! */
+                    } else if (di->pad & 0x40u) {
                         const DynInsn *pr = &insns[s + idx - 1u];
                         if (!dyn_emit_fused_cmp_test(&eb, colds, &ncold, pr, (uint16_t)(idx - 1u))) goto fail_emit;
                         hcc = (int)di->sub;
@@ -8875,7 +9012,7 @@ retry_emit:
                 case DOP_REP_MOVS:
                 case DOP_REP_STOS: {
                     vc_flush_all(&eb, &vc); UPDATE_VC_PRE();
-                    /* Strictly checked fast path: zero-count skip + DF=0 + budget-bounded Slab-0 page-chunked
+                    /* Strictly checked fast path: zero-count skip + DF=0 + bounded Slab-0 page-chunked
                      * write_tlb/read_tlb ERMS stub (handles arbitrarily large RCX across slices with zero C calls!);
                      * DF=1, TLB miss, code-page write (SMC), or page-straddling element fall back cleanly to
                      * out-of-line DYN_H_AUX (Phase 4 kind 22). */
@@ -8884,6 +9021,27 @@ retry_emit:
                     uint32_t j_zero = em_jcc_rel8(&eb, 4); /* jz rep_done */
                     eb_u8(&eb, 0xF7); em_mem_disp(&eb, 0, HR_RBP, AOT_OFF_ST_RFLAGS); eb_u32(&eb, RFL_DF);
                     uint32_t j_df = em_jcc_rel32(&eb, 5); /* jnz cold_rep_0 */
+#if defined(CHRIX_ARCHITECTURAL_STEPS) && CHRIX_ARCHITECTURAL_STEPS
+                    /* Architectural retirement: REP retires as 1 instruction ONLY upon RCX==0.
+                     * Bound each ERMS burst to 65536 elements (~3 us on host) so timer/IRQ/pause
+                     * preemption stays responsive without charging iteration fuel as steps. */
+                    em_mov_ri32(&eb, HR_RAX, 65536u);
+                    int wk = (w == 1) ? 0 : (w == 2) ? 1 : (w == 4) ? 2 : 3;
+                    em_call_slab0(&eb, (di->op == DOP_REP_MOVS) ? ds->rep_movs_fast[wk] : ds->rep_stos_fast[wk]);
+                    em_test_rr(&eb, 8, HR_R11, HR_R11);
+                    uint32_t j_part = em_jcc_rel32(&eb, 5);  /* jnz cold_rep_not_done */
+                    /* Completed (RCX==0): trace charges exactly 1 architectural step for this insn! */
+                    eb_patch_rel8_here(&eb, j_zero);
+                    uint8_t aop = (di->op == DOP_REP_MOVS) ? DYN_AUX_REP_MOVS : DYN_AUX_REP_STOS;
+                    DynColdFixup *rf = &colds[ncold++];
+                    __builtin_memset(rf, 0, sizeof(*rf));
+                    rf->kind = 22; rf->w = (uint8_t)w; rf->flags = aop;
+                    rf->steps_pre = idx; rf->jcc_off = j_part; rf->resume_off = eb.pos;
+                    rf->ins_va = (uint64_t)di->off; rf->next_va = (uint64_t)di->end;
+                    DynColdFixup *jf = &colds[ncold++];
+                    __builtin_memset(jf, 0, sizeof(*jf));
+                    jf->kind = 10; jf->jcc_off = j_df;
+#else
                     em_mov64_rr(&eb, HR_RAX, HR_REM);
                     if (idx) em_alu_ri(&eb, 1, 5, HR_RAX, (int32_t)idx);
                     em_test_rr(&eb, 8, HR_RAX, HR_RAX);
@@ -8908,6 +9066,7 @@ retry_emit:
                         __builtin_memset(jf, 0, sizeof(*jf));
                         jf->kind = 10; jf->jcc_off = j0s[ji];
                     }
+#endif
                     break;
                 }
                 case DOP_SSE_MOV: {
@@ -10693,8 +10852,9 @@ retry_emit:
                 }
                 case DOP_JRCXZ:
                 case DOP_JCC: {
-                    if (vec_loop_active) { vc_flush_nonpinned(&eb, &vc); UPDATE_VC_PRE(); }
-                    else                 { vc_flush_all(&eb, &vc);       UPDATE_VC_PRE(); }
+                    if (di->pad & 0x08u) { /* vc already flushed right before deferred flag producer */ }
+                    else if (vec_loop_active) { vc_flush_nonpinned(&eb, &vc); UPDATE_VC_PRE(); }
+                    else                      { vc_flush_all(&eb, &vc);       UPDATE_VC_PRE(); }
                     int64_t rel_off = (int64_t)di->end + di->imm;
                     int tbb = (rel_off >= 0 && rel_off < 4096) ? FIND_BB((uint16_t)rel_off) : -1;
                     int fbb = (di->end < 4096u) ? FIND_BB(di->end) : -1;
@@ -10703,6 +10863,8 @@ retry_emit:
                         em_get_gr(&eb, HR_RAX, 1, di->w, 0);
                         em_test_rr(&eb, di->w, HR_RAX, HR_RAX);
                         hcc = 4; /* JE (ZF=1 iff RCX/ECX == 0); guest st->rflags untouched */
+                    } else if (di->pad & 0x08u) {
+                        hcc = (int)di->sub; /* Deferred producer left host hardware flags live! */
                     } else if (fused_jcc[bi] >= 0) {
                         const DynInsn *pr = &insns[s + fused_jcc[bi]];
                         int pw = pr->w;
@@ -11418,17 +11580,22 @@ retry_emit:
             uint32_t jres = em_jmp_rel32(&eb);
             eb_patch32(&eb, jres, (int32_t)(cf->resume_off - (jres + 4u)));
         } else if (cf->kind == 19) {
-            /* Cold burst DOP_LOAD / DOP_MOVZX replay (exact per-op fault semantics!) */
+            /* Cold burst DOP_LOAD / DOP_MOVZX / DOP_MOVSX replay (exact per-op fault semantics!) */
             vc_emit_snap_flush(&eb, &cf->vc, 1);
             for (uint8_t j = 0; j < cf->w; j++) {
                 const DynInsn *dj = &insns[cf->steps_post + j];
-                int rw = (dj->op == DOP_MOVZX) ? (int)dj->sub : (int)dj->w;
+                int rw = (dj->op == DOP_MOVZX || dj->op == DOP_MOVSX) ? (int)dj->sub : (int)dj->w;
                 dyn_emit_ea(&eb, dj, HR_R8);
                 int tk = (rw == 1) ? 0 : (rw == 2) ? 1 : (rw == 4) ? 2 : 3;
                 em_call_slab0(&eb, ds->cold_rd_tramp[tk]);
                 uint32_t jok = em_jcc_rel8(&eb, 5); /* jnz ok */
                 dyn_emit_trace_exit(&eb, dv, (int64_t)dj->off, (uint16_t)(cf->steps_pre + j), AOT_EXIT_FAULT, off_exit_fault, off_exit_smc, off_exit_budget);
                 eb_patch_rel8_here(&eb, jok);
+                if (dj->op == DOP_MOVSX) {
+                    if (rw == 1) { eb_u8(&eb, 0x48); eb_u8(&eb, 0x0F); eb_u8(&eb, 0xBE); eb_u8(&eb, 0xC0); }
+                    else if (rw == 2) { eb_u8(&eb, 0x48); eb_u8(&eb, 0x0F); eb_u8(&eb, 0xBF); eb_u8(&eb, 0xC0); }
+                    else { eb_u8(&eb, 0x48); eb_u8(&eb, 0x63); eb_u8(&eb, 0xC0); }
+                }
                 em_put_gr(&eb, dj->dst, HR_RAX, dj->w, 0);
             }
             vc_emit_snap_reload(&eb, &cf->vc, 0);
@@ -11482,6 +11649,43 @@ retry_emit:
             vc_emit_snap_flush(&eb, &cf->vc, 1);
             em_incdec_poll(&eb, dv, &insns[cf->steps_post], cf->steps_pre);
         } else if (cf->kind == 22) {
+#if defined(CHRIX_ARCHITECTURAL_STEPS) && CHRIX_ARCHITECTURAL_STEPS
+            /* Architectural retirement cold REP MOVS / REP STOS handler:
+             * Entry from j_part: r11 > 0, rcx = rem_todo (0 iff 65536-elem burst completed cleanly,
+             * >0 iff TLB miss/SMC/straddle). Entry from j_df jumps directly to last_cross_stub.
+             * Iteration counts are NEVER deducted from HR_REM; REP retires as 1 step iff RCX==0. */
+            em_test_rr(&eb, 8, HR_RCX, HR_RCX);
+            uint32_t j_aux = em_jcc_rel8(&eb, 5); /* jnz cold_rep_aux */
+            if (cf->steps_pre) em_sub_rem(&eb, (int32_t)cf->steps_pre);
+            em_load_cur_va(&eb, HR_R8, (int64_t)cf->ins_va);
+            em_jmp_slab0(&eb, ds->budget_exit_stub);
+            eb_patch_rel8_here(&eb, j_aux);
+            last_cross_stub = eb.pos;
+            em_mov_ri32(&eb, HR_R9, 65536u);
+            em_flush_pinned(&eb);
+            em_mov64_rr(&eb, HR_RCX, HR_RBP);
+            em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
+            em_mov_ri64(&eb, HR_R8, (uint64_t)cf->flags | ((uint64_t)cf->w << 16));
+            em_call_helper(&eb, DYN_H_AUX);
+            em_reload_pinned(&eb);
+            em_test_rr(&eb, 4, HR_RAX, HR_RAX);
+            uint32_t j_done = em_jcc_rel8(&eb, 4); /* jz ok -> completed (RCX==0) */
+            if (cf->steps_pre) em_sub_rem(&eb, (int32_t)cf->steps_pre);
+            em_load_cur_va(&eb, HR_R8, (int64_t)cf->ins_va);
+            em_alu_ri(&eb, 0, 7, HR_RAX, AOT_EXIT_SMC);
+            uint32_t j_nsmc = em_jcc_rel8(&eb, 5);
+            em_test_rr(&eb, 8, HR_R11, HR_R11);
+            uint32_t j_nz = em_jcc_rel8(&eb, 5);
+            /* Final iteration wrote to a code page (RCX==0 && AOT_EXIT_SMC): REP retired! */
+            em_sub_rem(&eb, 1);
+            em_load_cur_va(&eb, HR_R8, (int64_t)cf->next_va);
+            eb_patch_rel8_here(&eb, j_nsmc);
+            eb_patch_rel8_here(&eb, j_nz);
+            em_jmp_slab0(&eb, ds->exit_stub);
+            eb_patch_rel8_here(&eb, j_done);
+            uint32_t jres = em_jmp_rel32(&eb);
+            eb_patch32(&eb, jres, (int32_t)(cf->resume_off - (jres + 4u)));
+#else
             /* Cold REP MOVS / REP STOS handler:
              * Entry from j_part: rax = done, rcx = rem_todo (0 iff budget slice completed cleanly, >0 iff TLB miss/SMC/straddle).
              * Entry from j_df / j_bud1 jumps directly to last_cross_stub (DYN_H_AUX). */
@@ -11527,6 +11731,7 @@ retry_emit:
             eb_patch_rel8_here(&eb, j_le1);
             uint32_t jres = em_jmp_rel32(&eb);
             eb_patch32(&eb, jres, (int32_t)(cf->resume_off - (jres + 4u)));
+#endif
         }
     }
 

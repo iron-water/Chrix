@@ -152,8 +152,15 @@ int wmain(int argc, wchar_t **argv) {
     }
 
     int fastRc = 1;
-    // External commands first enter the managed Machine API client. Only a
-    // broker-dispatched boot may use the native fast path. Keep argv[0] intact.
+    // Allow direct native fast-boot for offline initrd boots unless a daemon
+    // pipe is explicitly configured (CHRIX_PIPE) or fast-boot is disabled.
+    std::wstring daemonPipe;
+    if (argc >= 7 && wcscmp(argv[1], L"boot") == 0 && (!get_env(L"CHRIX_PIPE", daemonPipe) || daemonPipe.empty())) {
+        if (chrix_try_fast_boot(argc, argv, &fastRc)) {
+            return fastRc;
+        }
+    }
+    // Broker-dispatched boots (--internal-app boot) also use the native fast path.
     if (argc >= 8 && wcscmp(argv[1], L"--internal-app") == 0 && wcscmp(argv[2], L"boot") == 0) {
         wchar_t *marker = argv[1];
         argv[1] = argv[0];

@@ -18,6 +18,9 @@ internal static class Client
         exit = 0;
         if (args.Length == 0 || args[0] is "help" or "--help" or "daemon" or "--internal-app" || Compatibility.IsPrivateEntry(args))
             return false;
+        if ((args[0] is "admin-cache" or "setup-admin" or "admin-net" || (args[0] == "etw" && args.Length > 1 && args[1] == "capture"))
+            && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("CHRIX_PIPE")))
+            return false;
 
         using var cancelled = new CancellationTokenSource();
         bool detached = false;

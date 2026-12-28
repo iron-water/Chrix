@@ -271,7 +271,7 @@ internal sealed class WarmWorkerPool : IDisposable
         }
     }
 
-    internal object HandleClaim(uint verifiedClientPid, JsonElement req)
+    internal object HandleClaim(uint verifiedClientPid, JsonElement req, NamedPipeServerStream? pipeServer = null)
     {
         if (disposed) return new { ok = false, error = "warm pool shutting down" };
         uint reqMachine = req.GetProperty("machine").GetUInt32();
@@ -281,6 +281,19 @@ internal sealed class WarmWorkerPool : IDisposable
         if (reqMachine != machine || !string.Equals(reqRuntime, runtimeDir, StringComparison.OrdinalIgnoreCase)
             || !string.Equals(reqAot ?? "", aotPath ?? "", StringComparison.OrdinalIgnoreCase))
             return new { ok = false, error = "warm pool configuration mismatch" };
+
+        // Optional inline pinned-digest verification (1-RPC fast path): verified BEFORE dequeuing any standby slot.
+        bool inlineVerified = false;
+        if (req.TryGetProperty("initrdPath", out var ipEl) && ipEl.ValueKind == JsonValueKind.String)
+        {
+            string initrdPath = ipEl.GetString() ?? "";
+            string reqDigest = req.TryGetProperty("digest", out var dgEl) ? (dgEl.GetString() ?? "") : "";
+            if (!SharedCacheService.TryVerifyFileForClient(initrdPath, reqDigest, pipeServer, out bool matched, out _, out string? vErr))
+                return new { ok = false, verifyFallback = true, error = vErr ?? "verify fallback" };
+            if (!matched)
+                return new { ok = false, digestMismatch = true, error = "initrd sha256 mismatch" };
+            inlineVerified = true;
+        }
 
         if (!ready.TryDequeue(out var slot))
         {
@@ -320,7 +333,22 @@ internal sealed class WarmWorkerPool : IDisposable
             nint brokerCout = (nint)req.GetProperty("cout").GetUInt64();
             nint brokerReq = (nint)req.GetProperty("req").GetUInt64();
             nint brokerRsp = (nint)req.GetProperty("rsp").GetUInt64();
-            nint brokerInitrd = (nint)req.GetProperty("initrd").GetUInt64();
+            nint brokerInitrd = req.TryGetProperty("initrd", out var inEl) ? (nint)inEl.GetUInt64() : 0;
+            nint brokerInitrdSec = req.TryGetProperty("initrdSection", out var isEl) ? (nint)isEl.GetUInt64() : 0;
+            uint initrdSize = req.TryGetProperty("initrdSize", out var izEl) ? izEl.GetUInt32() : 0u;
+            bool useInitSec = brokerInitrdSec != 0 && initrdSize > 0;
+            if (useInitSec)
+            {
+                ulong cap = Math.Min((ulong)ram << 19, 0xFFFFFFFFUL);
+                if (initrdSize > cap)
+                {
+                    activeEpochs.TryRemove(epoch, out _);
+                    RetireSlot(slot, WorkerRetirementReason.ClaimRejected);
+                    TriggerRefill();
+                    return new { ok = false, error = "warm pool invalid initrd section size" };
+                }
+                brokerInitrd = 0;
+            }
             nint brokerRamSec = req.TryGetProperty("ramSection", out var rsEl) ? (nint)rsEl.GetUInt64() : 0;
             nint brokerNetWake = req.TryGetProperty("netWake", out var nwEl) ? (nint)nwEl.GetUInt64() : 0;
 
@@ -334,6 +362,8 @@ internal sealed class WarmWorkerPool : IDisposable
                 CpuRateCapPct = req.TryGetProperty("cpuRateCapPct", out var ccEl) ? ccEl.GetUInt32() : 0u,
                 IoPriority = req.TryGetProperty("ioPriority", out var ioEl) ? ioEl.GetUInt32() : 0u,
                 MemPriority = req.TryGetProperty("memPriority", out var mpEl) ? mpEl.GetUInt32() : 0u,
+                InitrdSection = useInitSec ? brokerInitrdSec : 0,
+                InitrdSize = useInitSec ? initrdSize : 0u,
                 NetWakeEvent = brokerNetWake,
             };
 
@@ -361,7 +391,9 @@ internal sealed class WarmWorkerPool : IDisposable
                 cout = (ulong)cOut,
                 req = (ulong)cReq,
                 rsp = (ulong)cRsp,
-                initrd = (ulong)cInitrd,
+                initrd = useInitSec ? 0UL : (ulong)cInitrd,
+                initrdSection = useInitSec ? (ulong)cInitrd : 0UL,
+                initrdSize = useInitSec ? initrdSize : 0u,
                 ramSection = (ulong)cRam,
                 netWake = (ulong)cNetWake
             });
@@ -395,6 +427,7 @@ internal sealed class WarmWorkerPool : IDisposable
             {
                 ok = true,
                 claimed = true,
+                fastVerify = inlineVerified,
                 workerWaitHandle = (ulong)brokerWait,
                 workerPid,
                 leaseEpoch = epoch,

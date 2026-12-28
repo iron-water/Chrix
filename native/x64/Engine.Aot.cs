@@ -135,6 +135,10 @@ internal sealed partial class Cpu
         lock (AotLoadLock)
         {
             if (!SharedAotTried) { SharedAot = TryLoadAot(null); SharedAotTried = true; }
+            if (SharedAot != null && SharedAot.Handle != IntPtr.Zero && Interlocked.CompareExchange(ref SharedAotPrefetched, 1, 0) == 0)
+            {
+                try { _ = g3_prefetch_module(SharedAot.Handle); } catch { }
+            }
             return SharedAot != null;
         }
     }

@@ -35,6 +35,7 @@ internal static class Program
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_verify_sha256(byte[] data,uint len,string hex64);
     [DllImport(Shim,ExactSpelling=true,CharSet=CharSet.Unicode)]static extern void g3_begin_startup_async(uint mach,string? aotPath,uint noDynJit);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_finish_machine_async(uint mach);
+    [DllImport(Shim,ExactSpelling=true)]static extern int g3_standby_warmup_kernel(uint mach);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_stdin_live();
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_hot_pause();
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_hot_resume(int success);
@@ -129,18 +130,41 @@ internal static class Program
         g3_begin_startup_async(machine,abi.IsAmd64?Chrix.X64.Cpu.FindDefaultAotPath():null,noDj);
         return RunActivated(a[1],a[2],mib,a[4],session,machine,false,a[7],a[8],ramSec,new FileStream(new SafeFileHandle(GetStdHandle(-10),ownsHandle:false),FileAccess.Read,1),new FileStream(new SafeFileHandle(GetStdHandle(-11),ownsHandle:false),FileAccess.Write,1),0,initSec,initSz,netWake);
     }
+    static void PrepareAllMethods(Type t){
+        const System.Reflection.BindingFlags bf = System.Reflection.BindingFlags.DeclaredOnly | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+        foreach (var c in t.GetConstructors(bf))
+            if (!c.IsGenericMethodDefinition) try { RuntimeHelpers.PrepareMethod(c.MethodHandle); } catch { }
+        foreach (var m in t.GetMethods(bf))
+            if (!m.IsGenericMethodDefinition && !m.IsAbstract) try { RuntimeHelpers.PrepareMethod(m.MethodHandle); } catch { }
+    }
     static int FromStandby(string machineArg){
         if(!uint.TryParse(machineArg,out uint machine)||!CpuAbi.TryGet(machine,out var abi)||g2_version()!=1||g3_select_machine(machine)!=1)return 252;
-        // Pre-warm runtime primitives, JSON/device types & optional read-only AOT image while zero-capability sandbox is idle.
+        // Pre-warm read-only kernel PE, AOT DLL, P-core affinity, runtime primitives, JSON/device types & hot activation/emulation methods while zero-capability sandbox is idle.
+        g3_prefer_perf_cores();
+        _ = g3_standby_warmup_kernel(machine);
         _ = g3_verify_sha256(Array.Empty<byte>(),0u,"");
-        using (JsonDocument.Parse("{\"digest\":\"\",\"cmdline\":\"\",\"ram\":64,\"mode\":\"jit\",\"epoch\":\"\",\"cin\":0,\"cout\":0,\"req\":0,\"rsp\":0,\"initrd\":0,\"ramSection\":0}")) { }
+        _ = System.Diagnostics.Stopwatch.GetTimestamp();
+        _ = Guid.TryParseExact("00000000000000000000000000000000","N",out _);
+        using (var sw = new StreamWriter(Stream.Null,new System.Text.UTF8Encoding(false),4096,leaveOpen:true){AutoFlush=true}) { sw.Flush(); }
+        using (JsonDocument.Parse("{\"digest\":\"\",\"cmdline\":\"\",\"ram\":64,\"mode\":\"jit\",\"epoch\":\"\",\"cin\":0,\"cout\":0,\"req\":0,\"rsp\":0,\"initrd\":0,\"initrdSection\":0,\"initrdSize\":0,\"ramSection\":0,\"netWake\":0}")) { }
         _ = new DeviceBus(Array.Empty<Virtio?>());
+        PrepareAllMethods(typeof(Program));
+        PrepareAllMethods(typeof(CpuAbi));
+        PrepareAllMethods(typeof(ResourceClient));
+        PrepareAllMethods(typeof(DeviceBus));
+        PrepareAllMethods(typeof(Virtio));
+        PrepareAllMethods(typeof(ConsoleDevice));
+        PrepareAllMethods(typeof(VsockDevice));
+        PrepareAllMethods(typeof(HotRuntime));
+        foreach (var nt in typeof(Program).GetNestedTypes(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public))
+            PrepareAllMethods(nt);
         if (abi.IsAmd64)
         {
             _ = Chrix.X64.Cpu.PreloadAot();
             RuntimeHelpers.RunClassConstructor(typeof(Chrix.X64.Cpu).TypeHandle);
-            foreach (var m in typeof(Chrix.X64.Cpu).GetMethods(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public))
-                if (m.Name is "RunNative" or "EnableAot" or "EnableHostMath" && !m.IsGenericMethodDefinition) RuntimeHelpers.PrepareMethod(m.MethodHandle);
+            PrepareAllMethods(typeof(Chrix.X64.Cpu));
+            PrepareAllMethods(typeof(Mmu));
+            PrepareAllMethods(typeof(Physical));
         }
         Console.WriteLine("WARM");
         Console.Out.Flush();
@@ -155,20 +179,24 @@ internal static class Program
         string epochStr=root.GetProperty("epoch").GetString()??"";
         nuint cinH=(nuint)root.GetProperty("cin").GetUInt64();
         nuint coutH=(nuint)root.GetProperty("cout").GetUInt64();
-        nuint initrdH=(nuint)root.GetProperty("initrd").GetUInt64();
+        nuint initrdH=root.TryGetProperty("initrd",out var inEl)?(nuint)inEl.GetUInt64():0;
+        nint initSec=root.TryGetProperty("initrdSection",out var isEl)?(nint)isEl.GetUInt64():0;
+        uint initSz=root.TryGetProperty("initrdSize",out var izEl)?izEl.GetUInt32():0u;
         string rspH=root.GetProperty("rsp").GetUInt64().ToString(System.Globalization.CultureInfo.InvariantCulture);
         string reqH=root.GetProperty("req").GetUInt64().ToString(System.Globalization.CultureInfo.InvariantCulture);
         nint ramSec=(nint)root.GetProperty("ramSection").GetUInt64();
         nint netWake=root.TryGetProperty("netWake",out var nwEl)?(nint)nwEl.GetUInt64():0;
-        if(!Guid.TryParseExact(epochStr,"N",out var session)||mode is not ("interp" or "jit")||!ValidRamMiB(mib)||cmdline.Length>450||cmdline.Any(c=>c<' '||c>'~')||cinH==0||coutH==0||initrdH==0)return 2;
+        bool hasInitSec=initSec!=0&&initSz>0;
+        if(!Guid.TryParseExact(epochStr,"N",out var session)||mode is not ("interp" or "jit")||!ValidRamMiB(mib)||cmdline.Length>450||cmdline.Any(c=>c<' '||c>'~')||cinH==0||coutH==0||(initrdH==0&&!hasInitSec))return 2;
+        if(hasInitSec)initrdH=0;
         // Bind duplicated broker console pipes to both Win32 STD handles (for native kernel shim) and managed ConsoleDevice.
         SetStdHandle(-10,(nint)cinH);
         SetStdHandle(-11,(nint)coutH);
         SetStdHandle(-12,(nint)coutH);
-        var cinFs=new FileStream(new SafeFileHandle((nint)cinH,ownsHandle:false),FileAccess.Read);
-        var coutFs=new FileStream(new SafeFileHandle((nint)coutH,ownsHandle:false),FileAccess.Write);
+        var cinFs=new FileStream(new SafeFileHandle((nint)cinH,ownsHandle:false),FileAccess.Read,1);
+        var coutFs=new FileStream(new SafeFileHandle((nint)coutH,ownsHandle:false),FileAccess.Write,1);
         Console.SetError(new StreamWriter(coutFs,new System.Text.UTF8Encoding(false),4096,leaveOpen:true){AutoFlush=true});
-        return RunActivated(digest,cmdline,mib,mode,session,machine,true,rspH,reqH,ramSec,cinFs,coutFs,(nint)initrdH,0,0,netWake);
+        return RunActivated(digest,cmdline,mib,mode,session,machine,true,rspH,reqH,ramSec,cinFs,coutFs,(nint)initrdH,hasInitSec?initSec:0,hasInitSec?initSz:0u,netWake);
     }
     internal static int Boot(byte[] bytes,string cmd,uint mib,string mode,DeviceBus bus,Virtio?[] ds,uint machine,Func<byte[],bool>? observe,uint cpus=1,ResourceClient? live=null,ResourceClient? events=null)
         =>Boot(bytes,0,0,"",cmd,mib,mode,bus,ds,machine,observe,cpus,live,events);

@@ -688,7 +688,14 @@ extern "C" __declspec(dllexport) int chrix_activate_standby(
         check(!!DuplicateHandle(brokerProc.v,brokerCout,s->child.v,&cOut,0,FALSE,DUPLICATE_SAME_ACCESS),"dup cout");
         check(!!DuplicateHandle(brokerProc.v,brokerReq,s->child.v,&cReq,0,FALSE,DUPLICATE_SAME_ACCESS),"dup req");
         check(!!DuplicateHandle(brokerProc.v,brokerRsp,s->child.v,&cRsp,0,FALSE,DUPLICATE_SAME_ACCESS),"dup rsp");
-        check(!!DuplicateHandle(brokerProc.v,brokerInitrd,s->child.v,&cInitrd,GENERIC_READ,FALSE,0),"dup initrd");
+        const bool hasInitSec=opts&&(opts->size==sizeof(ChrixLaunchOpts)||opts->size==sizeof(ChrixLaunchOpts)-8)&&opts->initrdSection&&opts->initrdSection!=INVALID_HANDLE_VALUE&&opts->initrdSize>0;
+        if(brokerInitrd&&brokerInitrd!=INVALID_HANDLE_VALUE){
+            check(!!DuplicateHandle(brokerProc.v,brokerInitrd,s->child.v,&cInitrd,GENERIC_READ,FALSE,0),"dup initrd");
+        }else if(hasInitSec){
+            check(!!DuplicateHandle(brokerProc.v,opts->initrdSection,s->child.v,&cInitrd,FILE_MAP_READ|SECTION_QUERY,FALSE,0),"dup initrd section");
+        }else{
+            check(false,"missing initrd handle or section");
+        }
         if(brokerRamSec&&brokerRamSec!=INVALID_HANDLE_VALUE)
             check(!!DuplicateHandle(brokerProc.v,brokerRamSec,s->child.v,&cRam,0,FALSE,DUPLICATE_SAME_ACCESS),"dup ram section");
         const bool hasNetWake=opts&&opts->size==sizeof(ChrixLaunchOpts);

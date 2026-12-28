@@ -331,16 +331,34 @@ internal static class Broker
                 warmCout = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None);
                 warmReq = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None, 1024 * 1024);
                 warmRsp = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None, 1024 * 1024);
-                warmClaim = SharedCacheService.TryClaimWarmWorker(
-                    p.Runtime, sharedAotPath, machine, p.Ram,
-                    p.Digest, p.Cmdline, p.Mode, epoch.ToString("N"),
-                    warmCin.ClientSafePipeHandle.DangerousGetHandle(),
-                    warmCout.ClientSafePipeHandle.DangerousGetHandle(),
-                    warmReq.ClientSafePipeHandle.DangerousGetHandle(),
-                    warmRsp.ClientSafePipeHandle.DangerousGetHandle(),
-                    init.SafeFileHandle.DangerousGetHandle(),
-                    ramSection != null ? ramSection.DangerousGetHandle() : 0,
-                    sched.AffinityMask, sched.PriorityClass, sched.CpuRateCapPct, sched.IoPriority, sched.MemPriority, launchFlags, pipeName, workerNetWakeHandle);
+                System.IO.MemoryMappedFiles.MemoryMappedFile? initMmf = null;
+                nint initSecHandle = 0;
+                uint initSecSize = 0;
+                try
+                {
+                    if (init.Length > 0 && init.Length <= Math.Min((long)p.Ram << 19, 0xFFFFFFFFL))
+                    {
+                        initMmf = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(
+                            init, null, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: true);
+                        initSecHandle = initMmf.SafeMemoryMappedFileHandle.DangerousGetHandle();
+                        initSecSize = (uint)init.Length;
+                    }
+                    warmClaim = SharedCacheService.TryClaimWarmWorker(
+                        p.Runtime, sharedAotPath, machine, p.Ram,
+                        p.Digest, p.Cmdline, p.Mode, epoch.ToString("N"),
+                        warmCin.ClientSafePipeHandle.DangerousGetHandle(),
+                        warmCout.ClientSafePipeHandle.DangerousGetHandle(),
+                        warmReq.ClientSafePipeHandle.DangerousGetHandle(),
+                        warmRsp.ClientSafePipeHandle.DangerousGetHandle(),
+                        init.SafeFileHandle.DangerousGetHandle(),
+                        ramSection != null ? ramSection.DangerousGetHandle() : 0,
+                        sched.AffinityMask, sched.PriorityClass, sched.CpuRateCapPct, sched.IoPriority, sched.MemPriority, launchFlags, pipeName, workerNetWakeHandle,
+                        initSecHandle, initSecSize);
+                }
+                finally
+                {
+                    initMmf?.Dispose();
+                }
                 if (warmClaim == null)
                 {
                     warmCin.Dispose(); warmCout.Dispose(); warmReq.Dispose(); warmRsp.Dispose();

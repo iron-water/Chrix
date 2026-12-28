@@ -386,6 +386,50 @@ internal static class SharedCacheService
         s.Flush();
     }
 
+    internal static bool TryVerifyFileForClient(string rawPath, string expected, NamedPipeServerStream? pipeServer, out bool matched, out bool cached, out string? error)
+    {
+        matched = false;
+        cached = false;
+        error = null;
+        if (string.IsNullOrWhiteSpace(rawPath) || !Path.IsPathFullyQualified(rawPath) || expected.Length != 64)
+        {
+            error = "invalid verify-file request";
+            return false;
+        }
+        string full = Path.GetFullPath(rawPath);
+        // Never pin mutable VM overlay disks; only immutable assets/templates/kernels.
+        if (Path.GetFileName(full).Equals("overlay.ext4", StringComparison.OrdinalIgnoreCase))
+        {
+            error = "mutable overlay disks are not eligible for digest pinning";
+            return false;
+        }
+        if (pipeServer != null)
+        {
+            bool clientCanRead = false;
+            pipeServer.RunAsClient(() =>
+            {
+                try
+                {
+                    using var probe = File.Open(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    clientCanRead = true;
+                }
+                catch { clientCanRead = false; }
+            });
+            if (!clientCanRead)
+            {
+                error = "client lacks read access to target file";
+                return false;
+            }
+        }
+        if (!TryGetOrPinDigest(full, out string actualSha, out cached))
+        {
+            error = "file missing, reparse point, or multi-linked";
+            return false;
+        }
+        matched = actualSha.Equals(expected, StringComparison.OrdinalIgnoreCase);
+        return true;
+    }
+
     internal static object HandleReadOnlyRequest(string root, JsonElement req, NamedPipeServerStream? pipeServer = null, WarmWorkerPool? warmPool = null)
     {
         string op = req.TryGetProperty("op", out var opEl) ? (opEl.GetString() ?? "") : "";
@@ -439,29 +483,8 @@ internal static class SharedCacheService
         {
             string rawPath = req.TryGetProperty("path", out var pEl) ? (pEl.GetString() ?? "") : "";
             string expected = req.TryGetProperty("expectedSha256", out var sEl) ? (sEl.GetString() ?? "") : "";
-            if (string.IsNullOrWhiteSpace(rawPath) || !Path.IsPathFullyQualified(rawPath) || expected.Length != 64)
-                return new { ok = false, error = "invalid verify-file request" };
-            string full = Path.GetFullPath(rawPath);
-            // Never pin mutable VM overlay disks; only immutable assets/templates/kernels.
-            if (Path.GetFileName(full).Equals("overlay.ext4", StringComparison.OrdinalIgnoreCase))
-                return new { ok = false, error = "mutable overlay disks are not eligible for digest pinning" };
-            if (pipeServer != null)
-            {
-                bool clientCanRead = false;
-                pipeServer.RunAsClient(() =>
-                {
-                    try
-                    {
-                        using var probe = File.Open(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                        clientCanRead = true;
-                    }
-                    catch { clientCanRead = false; }
-                });
-                if (!clientCanRead) return new { ok = false, error = "client lacks read access to target file" };
-            }
-            if (!TryGetOrPinDigest(full, out string actualSha, out bool cached))
-                return new { ok = false, error = "file missing, reparse point, or multi-linked" };
-            bool matched = actualSha.Equals(expected, StringComparison.OrdinalIgnoreCase);
+            if (!TryVerifyFileForClient(rawPath, expected, pipeServer, out bool matched, out bool cached, out string? err))
+                return new { ok = false, error = err };
             return new { ok = true, readOnly = true, matched, cached, pinned = true };
         }
         if (op == "warm")
@@ -478,7 +501,7 @@ internal static class SharedCacheService
                 return new { ok = false, error = "could not identify claiming broker process" };
             if (req.TryGetProperty("brokerPid", out var bpEl) && bpEl.GetUInt32() != clientPid)
                 return new { ok = false, error = "broker PID mismatch" };
-            return warmPool.HandleClaim(clientPid, req);
+            return warmPool.HandleClaim(clientPid, req, pipeServer);
         }
         if (op == "release-warm")
         {
@@ -593,7 +616,7 @@ internal static class SharedCacheService
         string digest, string cmdline, string mode, string epoch,
         nint cin, nint cout, nint req, nint rsp, nint initrd, nint ramSection,
         ulong affinityMask, uint priorityClass, uint cpuRateCapPct, uint ioPriority, uint memPriority, uint flags,
-        string? pipeNameOverride = null, nint netWake = 0)
+        string? pipeNameOverride = null, nint netWake = 0, nint initrdSection = 0, uint initrdSize = 0)
     {
         if (string.Equals(Environment.GetEnvironmentVariable("CHRIX_NO_WARM_POOL"), "1", StringComparison.Ordinal))
             return null;
@@ -617,7 +640,9 @@ internal static class SharedCacheService
                 cout = (ulong)cout,
                 req = (ulong)req,
                 rsp = (ulong)rsp,
-                initrd = (ulong)initrd,
+                initrd = initrdSection != 0 ? 0UL : (ulong)initrd,
+                initrdSection = (ulong)initrdSection,
+                initrdSize = initrdSection != 0 ? initrdSize : 0u,
                 ramSection = (ulong)ramSection,
                 affinityMask,
                 priorityClass,
