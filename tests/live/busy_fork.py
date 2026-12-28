@@ -6,6 +6,7 @@ Uses only a new temporary CHRIX_HOME and guest loopback. No host listeners or ex
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -93,9 +94,18 @@ def run(t, cpus, ram, arch='amd64'):
     result=t.run_json('live','fork',parent,child,timeout=260)
     elapsed=round(1000*(time.monotonic()-start))
     check(result['processState'] and not result.get('guestStopped', False), 'process state missing')
+    if os.environ.get('CHRIX_NO_FORK_SECTIONS') == '1':
+        check(result['diskBackend'] in ('block-clone','copy'), 'file fallback did not run')
+    if os.environ.get('CHRIX_REQUIRE_FORK_SECTIONS') == '1':
+        check(result['diskBackend'] in ('section-clone','section-copy'), 'anonymous transfer did not run')
+        check(not list((t.home/parent/'hot').glob('fork-*')), 'private fork image was retained')
     after=t.run_json('live','status',parent)
     clone=t.run_json('live','status',child)
     check(before['workerPid']==after['workerPid']!=clone['workerPid'] and clone['restored'], 'wrong worker identities')
+    if os.environ.get('CHRIX_REQUIRE_FORK_SECTIONS') == '1':
+        check(clone['anonymousFork'], 'no anonymous restore at the child')
+    if os.environ.get('CHRIX_REQUIRE_LIVE_STANDBY') == '1':
+        check(clone['standby'], 'the intended standby worker was not claimed')
     for name in (parent,child):
         t.live_exec(name,'test ! -e /dev/shm/busy/done && touch /dev/shm/busy/finish')
     a,b=[json.loads(wait_file(t,name,'done')) for name in (parent,child)]
@@ -105,7 +115,8 @@ def run(t, cpus, ram, arch='amd64'):
     for item in (a,b):
         n=item['count']
         check(item['pid']==pid and item['consistent'] and n>512 and item['total']==n*(n+1)*(n+2)//3, 'lost active work or dirty data')
-    summary=dict(architecture=arch,cpus=cpus,ramMiB=ram,requestToReadyMs=elapsed,child=clone,parentBefore=before,parentAfter=after,
+    summary=dict(architecture=arch,cpus=cpus,ramMiB=ram,requestToReadyMs=elapsed,
+        brokerReadyMs=result['readyMs'],diskBackend=result['diskBackend'],child=clone,parentBefore=before,parentAfter=after,
         parentIterations=a['count'],childIterations=b['count'],tcpReset=True,listenerRetained=True,entropyDiverged=True)
     for kind in ('PrivateBytes','WorkingSetBytes'):
         summary['delta'+kind]=memory(after,kind)+memory(clone,kind)-memory(before,kind)

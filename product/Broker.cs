@@ -55,7 +55,8 @@ internal sealed record BootPlan(
     bool ManagedPorts = false,
     WaylandRuntime? Wayland = null,
     AudioRuntime? Audio = null,
-    VirglRuntime? Virgl = null);
+    VirglRuntime? Virgl = null,
+    LiveForkTransfer.Banks? ForkBanks = null);
 
 internal static class Broker
 {
@@ -94,6 +95,10 @@ internal static class Broker
 
     [DllImport("chrix-job", ExactSpelling = true)]
     static extern void chrix_close(nint session);
+    [DllImport("chrix-job", ExactSpelling = true)]
+    static extern nint chrix_live_warm_attach(nint waitHandle, uint workerPid);
+    [DllImport("chrix-job", ExactSpelling = true)]
+    static extern void chrix_live_warm_detach(nint job);
 
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     static extern uint WaitForSingleObject(nint handle, uint milliseconds);
@@ -113,7 +118,7 @@ internal static class Broker
     static bool VerifyImmutableDigest(string path, Stream openedStream, string expectedSha256, out bool fastHit)
     {
         fastHit = false;
-        bool? svc = SharedCacheService.TryFastVerifyFile(path, expectedSha256);
+        bool? svc = SharedCacheService.TryFastVerifyFile(path, expectedSha256, openedFile: openedStream as FileStream);
         if (svc.HasValue)
         {
             fastHit = svc.Value;
@@ -233,7 +238,8 @@ internal static class Broker
 
         string? stageRoot = SharedCacheService.ResolveConfiguredStageRoot();
         string pipeName = SharedCacheService.WarmPipeName;
-        bool warmPipeUp = !userMode && p.Live == null && replay == null && p.KernelPath == null && !gcLargePages &&
+        bool liveChild = p.ForkBanks != null && accelerated;
+        bool warmPipeUp = !userMode && (p.Live == null || liveChild) && replay == null && p.KernelPath == null && !gcLargePages &&
             !string.Equals(Environment.GetEnvironmentVariable("CHRIX_NO_WARM_POOL"), "1", StringComparison.Ordinal) &&
             HostCapabilities.IsNamedPipeReachable(pipeName);
 
@@ -275,7 +281,9 @@ internal static class Broker
             if (p.Upper != null && (Path.GetFileName(p.Upper) != "overlay.ext4" || File.GetAttributes(p.Upper).HasFlag(FileAttributes.ReparsePoint)))
                 throw new InvalidDataException("not an owned upper disk");
             bool playing = replay?.Playing == true;
-            using var rw = p.Upper == null ? null : new FileStream(p.Upper, FileMode.Open,
+            if (p.ForkBanks != null && (p.Upper == null || p.Live?.Origin?.Fork != true || replay != null))
+                throw new InvalidDataException("unexpected live fork disk grant");
+            using var rw = p.Upper == null ? null : p.ForkBanks?.Disk ?? new FileStream(p.Upper, FileMode.Open,
                 playing ? FileAccess.Read : FileAccess.ReadWrite, playing ? FileShare.Read : FileShare.None);
             if (rw != null)
             {
@@ -356,7 +364,7 @@ internal static class Broker
                         init.SafeFileHandle.DangerousGetHandle(),
                         ramSection != null ? ramSection.DangerousGetHandle() : 0,
                         sched.AffinityMask, sched.PriorityClass, sched.CpuRateCapPct, sched.IoPriority, sched.MemPriority, launchFlags, pipeName, workerNetWakeHandle,
-                        initSecHandle, initSecSize);
+                        initSecHandle, initSecSize, liveChild: liveChild);
                 }
                 finally
                 {
@@ -511,6 +519,11 @@ internal static class Broker
                     workerPid = warmClaim.WorkerPid;
                     appliedIoPrio = warmClaim.AppliedIoPriority;
                     wsBoosted = warmClaim.WorkingSetBoosted;
+                    if (liveChild)
+                    {
+                        job = chrix_live_warm_attach(warmClaim.WorkerWaitHandle, workerPid);
+                        if (job == 0) throw new IOException("live standby identity mismatch");
+                    }
                     ramSection?.Dispose();
                 }
                 else
@@ -540,7 +553,7 @@ internal static class Broker
                 Task? mountCheck = null;
                 try
                 {
-                    if (live != null) { live.Attach(job, workerPid); Volatile.Write(ref control!.Live, live); }
+                    if (live != null) { live.Attach(job, workerPid, warmClaim != null); Volatile.Write(ref control!.Live, live); }
                     if (host != null)
                     {
                         host.Gate.Wait();
@@ -646,8 +659,10 @@ internal static class Broker
                         try { host.Ports = null; host.Engine = null; host.IsolatedShares = null; }
                         finally { host.Gate.Release(); }
                     }
+                    live?.Detach(); // Drain outstanding bank operations before closing the worker context.
                     if (warmClaim != null)
                     {
+                        if (job != 0) chrix_live_warm_detach(job);
                         SharedCacheService.TryReleaseWarmWorker(warmClaim.WorkerPid, pipeName);
                         CloseHandle(warmClaim.WorkerWaitHandle);
                         Console.Error.WriteLine($"[worker-retire] transport=warm-pool workerPid={warmClaim.WorkerPid} reason={retireReason} exit={exit}");

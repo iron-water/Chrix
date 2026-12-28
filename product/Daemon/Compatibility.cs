@@ -320,6 +320,13 @@ internal static class Compatibility
             case "run":
             case "live" when args[1] == "exec": return await RunGuestAsync(call, args, ct).ConfigureAwait(false);
             case "live" when args[1] == "cancel": return await CancelLiveAsync(call, args, ct).ConfigureAwait(false);
+            case "live" when args is [_, "fork", var name, var target]:
+            {
+                var source = Catalog.Resolve(name);
+                var result = await Task.Run(() => Branching.HotFork(source.Name, Workspace.Name(target),
+                    expectedId: source.Id, cancellation: ct), ct).ConfigureAwait(false);
+                return await Print(call, JsonSerializer.Serialize(result), ct).ConfigureAwait(false);
+            }
             default: return await RunChildAsync(call, args, boot, ct).ConfigureAwait(false);
         }
     }

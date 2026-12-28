@@ -163,13 +163,14 @@ internal static class Snapshots
         var location = label == null ? null : new Location(SnapshotPath(source, label, kind), kind);
         try
         {
+            using var early = marker == null ? null : Branching.PrepareLiveFork(source, target);
             if (label != null)
             {
                 _ = Capture(source, label, kind);
                 captured = true;
             }
             child = kind == Live
-                ? RestoreHot(call, source, target, label!, marker != null, fork: true)
+                ? RestoreHot(call, source, target, label!, marker != null, fork: true, early: early)
                 : CreateColdChild(source, target, label, Config(source), verify: false);
         }
         catch
@@ -220,10 +221,10 @@ internal static class Snapshots
         return CompleteChild(source, target, configuration.Live, false);
     }
 
-    static Instance RestoreHot(RpcCall call, Instance source, string target, string tag, bool ephemeral, bool fork)
+    static Instance RestoreHot(RpcCall call, Instance source, string target, string tag, bool ephemeral, bool fork, LiveCli.EarlyLaunch? early = null)
     {
         _ = Branching.HotRestore(source.Name, tag, target, source.Id, fork: fork,
-            allocateOnConflict: !fork && call.Str("onPortConflict") == "allocate", cancellation: call.Cancellation);
+            allocateOnConflict: !fork && call.Str("onPortConflict") == "allocate", cancellation: call.Cancellation, early: early);
         return CompleteChild(source, target, true, ephemeral);
     }
 

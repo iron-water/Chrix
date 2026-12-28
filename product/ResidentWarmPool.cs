@@ -90,6 +90,7 @@ internal static partial class SharedCacheService
     static async Task ServeClients(NamedPipeServerStream listener, Func<bool, NamedPipeServerStream> listen,
         string root, WarmWorkerPool? pool, bool resident, CancellationToken stop)
     {
+        using var expiry = new Timer(_ => ExpirePins(Environment.TickCount64), null, 30_000, 30_000);
         var active = new List<Task>();
         try
         {
@@ -123,9 +124,11 @@ internal static partial class SharedCacheService
             {
                 deadline.CancelAfter(TimeSpan.FromSeconds(5));
                 using var request = JsonDocument.Parse(await ReadFrameAsync(pipe, deadline.Token));
+                deadline.CancelAfter(Timeout.Infinite);
                 var req = request.RootElement;
                 string? op = req.GetProperty("op").GetString();
-                reply = !resident || op is "status" or "claim-warm" or "release-warm" or "verify-file"
+                reply = (resident ? op is "status" or "claim-warm" or LiveWarmPeer.Operation or "release-warm" or "verify-file"
+                                  : op != LiveWarmPeer.Operation)
                     ? HandleReadOnlyRequest(root, req, pipe, pool)
                     : new { ok = false, error = "unsupported standby operation" };
             }
@@ -143,7 +146,10 @@ internal static partial class SharedCacheService
                 await pipe.WriteAsync(header, deadline.Token);
                 await pipe.WriteAsync(payload, deadline.Token);
             }
-            catch (Exception ex) when (ex is OperationCanceledException or IOException or InvalidOperationException) { }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or InvalidOperationException)
+            {
+                if (reply is WarmWorkerPool.ClaimReply claim) pool?.Abandon(claim);
+            }
         }
     }
 }

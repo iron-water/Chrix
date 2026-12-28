@@ -33,6 +33,8 @@ internal static class Workspace
     internal static string ExistingDir(string n){string d=Dir(n);if(File.GetAttributes(d).HasFlag(FileAttributes.ReparsePoint))throw new IOException("environment is a link");return d;}
     internal static string OverlayPath(string n)=>Path.Combine(ExistingDir(n),"overlay.ext4");
     internal const string PendingLiveFile=".live-pending";
+    internal static bool UsesForkSections(HotMachineRecord record)
+        =>record.Metadata?.DiskBackend is "section-clone" or "section-copy";
     internal static LiveTicket? PendingLive(string dir){
         string path=Path.Combine(dir,PendingLiveFile);
         try{HotMachineStore.RejectLink(path);}
@@ -182,6 +184,14 @@ internal static class Workspace
             resizeStorage||discardUpper||winTun||adminFirewall||allowNonLoopbackForward||unsafeDiskCache||autoRecover||safeMode))
             throw new InvalidOperationException("live requires registered host grants and a managed boot/network backend");
         LiveRestore? restored=resume==null?null:HotMachineStore.OpenRestore(Get(resume.Parent,resume.ParentId),resume);
+        LiveForkTransfer.Banks? TakeForkBanks(){
+            if(restored==null||!UsesForkSections(restored.Record))return null;
+            var origin=restored.Origin;
+            if(!origin.Fork||origin.AllocateOnConflict||!HotMachineStore.IsPrivate(ExistingDir(origin.Parent),origin.Label)||
+               pending==null||PendingLive(envDir)!=pending||pending.PublishByUtc<=DateTime.UtcNow)
+                throw new InvalidDataException("private live fork changed or expired before transfer");
+            return LiveForkTransfer.Take(x,origin);
+        }
         LiveResources? host=null;
         if(!resizeStorage){
             var g=LiveGrants.OpenForLaunch(x);
@@ -249,7 +259,8 @@ internal static class Workspace
                 if(share!=null&&sel.CmdlineExtra?.Contains("chrix.share=",StringComparison.Ordinal)==true)
                     throw new InvalidDataException("boot slot overrides the registered share mount");
                 string extra=(!root.Erofs&&a.ForeignAbis?" chrix.abi=local":"")+((!Console.IsInputRedirected||Environment.GetEnvironmentVariable("CHRIX_INTERNAL_FOREGROUND_TTY")=="1")&&!resizeStorage?" chrix.tty=1":"")+(safeMode?" chrix.safe=1":"")+(discardUpper?" chrix.overlay=discard":"")+(resizeStorage?" chrix.storage=resize-poweroff":"")+(relay?" chrix.wayland=1":"")+(audioRelay?" chrix.audio=1":"")+(virglRuntime!=null?" chrix.virgl=1":"")+(audit?" chrix.x64-audit=1 chrix.x64-stats=1":"")+(string.IsNullOrEmpty(sel.CmdlineExtra)?"":" "+sel.CmdlineExtra)+grantArgs+(engine==null&&x.DockerIsolated==null?DevCmdline():(engine!=null?" chrix.docker=1":" chrix.isolated=1"));
-                return Broker.Run(new(Program.Runtime,sel.InitrdPath,sel.InitrdSha256,boot+extra,slotRam,mode,root.Path,x.RootSha,Path.Combine(envDir,"overlay.ext4"),resizeStorage?null:share?.HostPath??x.Share,!resizeStorage&&(share==null?x.ShareWrite:share.Reference.Mode=="rw"),!resizeStorage&&x.Network,resizeStorage?[]:x.Forwards,timeout,Arch:x.Architecture,Observe:observe||audit,InstanceId:x.Id,AllowHostCmds:resizeStorage?null:host?.Grants.HostCommands??allowHostCmds,AllowShm:!resizeStorage&&(host?.Grants.AllowShm==true||allowShm),Cpus:resizeStorage?1u:slotCpus,KernelPath:sel.KernelPath,KernelSha256:sel.KernelSha256,AdminOptIn:adminOptIn,LargePages:largePages,CpuAffinity:cpuAffinity,Priority:priority,CpuRateCapPct:cpuRateCapPct,FastNetwork:!resizeStorage&&fastNetwork,AdminFirewall:!resizeStorage&&adminFirewall,EtwDir:etwDir,SharedAotName:sharedAotName,GcLargePages:gcLargePages,WinTun:!resizeStorage&&winTun,UnsafeDiskCache:!resizeStorage&&unsafeDiskCache,AllowNonLoopbackForward:!resizeStorage&&allowNonLoopbackForward,EgressPolicy:effectiveEgress,ComputeBridge:resizeStorage?null:host?.Grants.Compute??computeBridge,Headless:liveOutput!=null,Live:live?new LiveBoot(x,host!):null,HostResources:host,ManagedPorts:!resizeStorage&&liveId!=null,Wayland:waylandRuntime,Audio:audioRuntime,Virgl:virglRuntime),live||liveOutput!=null?Stream.Null:Console.OpenStandardInput(),liveOutput??Console.OpenStandardOutput(),ctl,cts.Token);
+                using var forkBanks=TakeForkBanks();
+                return Broker.Run(new(Program.Runtime,sel.InitrdPath,sel.InitrdSha256,boot+extra,slotRam,mode,root.Path,x.RootSha,Path.Combine(envDir,"overlay.ext4"),resizeStorage?null:share?.HostPath??x.Share,!resizeStorage&&(share==null?x.ShareWrite:share.Reference.Mode=="rw"),!resizeStorage&&x.Network,resizeStorage?[]:x.Forwards,timeout,Arch:x.Architecture,Observe:observe||audit,InstanceId:x.Id,AllowHostCmds:resizeStorage?null:host?.Grants.HostCommands??allowHostCmds,AllowShm:!resizeStorage&&(host?.Grants.AllowShm==true||allowShm),Cpus:resizeStorage?1u:slotCpus,KernelPath:sel.KernelPath,KernelSha256:sel.KernelSha256,AdminOptIn:adminOptIn,LargePages:largePages,CpuAffinity:cpuAffinity,Priority:priority,CpuRateCapPct:cpuRateCapPct,FastNetwork:!resizeStorage&&fastNetwork,AdminFirewall:!resizeStorage&&adminFirewall,EtwDir:etwDir,SharedAotName:sharedAotName,GcLargePages:gcLargePages,WinTun:!resizeStorage&&winTun,UnsafeDiskCache:!resizeStorage&&unsafeDiskCache,AllowNonLoopbackForward:!resizeStorage&&allowNonLoopbackForward,EgressPolicy:effectiveEgress,ComputeBridge:resizeStorage?null:host?.Grants.Compute??computeBridge,Headless:liveOutput!=null,Live:live?new LiveBoot(x,host!):null,HostResources:host,ManagedPorts:!resizeStorage&&liveId!=null,Wayland:waylandRuntime,Audio:audioRuntime,Virgl:virglRuntime,ForkBanks:forkBanks),live||liveOutput!=null?Stream.Null:Console.OpenStandardInput(),liveOutput??Console.OpenStandardOutput(),ctl,cts.Token);
             }
             // Engine/isolated provisioning pins the exact kernel and initramfs; ignore the generic
             // slot/default selection instead of falling back to a non-containers kernel.
@@ -559,7 +570,7 @@ internal static class DiskCopy
             int err=ok?0:Marshal.GetLastWin32Error();
             if(!ok&&err!=234)return false; // 234 = ERROR_MORE_DATA
             int cnt=got/Marshal.SizeOf<FileRange>();
-            if(cnt==0)break;
+            if(cnt==0)return ok; // No progress with ERROR_MORE_DATA requires a full scan.
             for(int i=0;i<cnt;i++){
                 var r=ranges[i];
                 if(r.Offset<pos||r.Length<=0||r.Offset>len-r.Length)return false;
@@ -644,14 +655,13 @@ internal static class DiskCopy
         }
         return 65536;
     }
-    static void CopyRange(FileStream s,FileStream d,long start,long length,byte[] buf,bool skipZeros){
+    static void CopyRange(FileStream s,FileStream d,long start,long length,byte[] buf){
         long off=start,end=start+length;s.Position=off;
         while(off<end){
-            int want=(int)Math.Min(buf.Length,end-off);
-            int got=0;while(got<want){int r=s.Read(buf,got,want-got);if(r==0)break;got+=r;}
-            if(got==0)break;
-            if(!skipZeros||buf.AsSpan(0,got).ContainsAnyExcept((byte)0)){d.Position=off;d.Write(buf,0,got);}
-            off+=got;
+            var span=buf.AsSpan(0,(int)Math.Min(buf.Length,end-off));
+            s.ReadExactly(span);
+            if(span.ContainsAnyExcept((byte)0)){d.Position=off;d.Write(span);}
+            off+=span.Length;
         }
     }
     internal static string Copy(string src,string dst){using var s=new FileStream(src,FileMode.Open,FileAccess.Read,FileShare.Read);using var d=new FileStream(dst,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None);var result=Copy(s,d,QueryClusterSize(dst));d.Flush(true);return result;}
@@ -760,11 +770,30 @@ internal static class DiskCopy
         backend = CopyAndHash(source, destination, out string actual, flush: false, clusterSize: cluster);
         return actual.Equals(expected, StringComparison.OrdinalIgnoreCase);
     }
+    // The caller freezes guest writes and retains the output handle through handoff.
+    // A transferred source may have no path. The clone ioctl enforces same-volume extents.
+    internal static string CloneForFork(FileStream source,FileStream dest){
+        long position=source.Position,len=source.Length;
+        try{
+            var volume=HostCapabilities.InspectPathVolume(dest.Name);
+            // Zero disables the clone attempt and avoids sizing a dense file before sparse copy.
+            long cluster=volume.SupportsBlockClone?volume.ClusterBytes:0;
+            if(source.CanWrite){
+                if(cluster>0&&len>0&&len%cluster==0)source.Flush(true);
+                else source.Flush(false);
+            }
+            string backend=Copy(source,dest,cluster);
+            dest.Flush(false); // Flush managed writes before duplicating the open handle.
+            if(source.Length!=len||dest.Length!=len)throw new IOException("live fork disk length changed");
+            dest.Position=0;
+            return backend=="block-clone"?"section-clone":"section-copy";
+        }finally{source.Position=position;}
+    }
     internal static string Copy(FileStream s,FileStream d,long clusterSize=65536){
         if(d.Length!=0||d.Position!=0)throw new ArgumentException("DiskCopy requires a newly created empty destination file.");
         bool cloned=false;long len=s.Length;
         bool srcSparse=OperatingSystem.IsWindows()&&File.GetAttributes(s.SafeFileHandle).HasFlag(FileAttributes.SparseFile);
-        if(OperatingSystem.IsWindows()&&len>0&&len%clusterSize==0){
+        if(OperatingSystem.IsWindows()&&clusterSize>0&&len>0&&len%clusterSize==0){
             if(srcSparse)DeviceIoControl(d.SafeFileHandle,FsctlSetSparse,0,0,0,0,out _,0);
             d.SetLength(len);cloned=true;
             long chunk=(1L<<30)&~(clusterSize-1);
@@ -779,21 +808,13 @@ internal static class DiskCopy
             d.SetLength(0);d.Position=0;s.Position=0;
             bool sparse=OperatingSystem.IsWindows()&&len>=1024*1024&&DeviceIoControl(d.SafeFileHandle,FsctlSetSparse,0,0,0,0,out _,0);
             if(sparse){
-                d.SetLength(len);byte[] buf=new byte[1<<20];
-                if(srcSparse){
-                    var ranges=new FileRange[256];long pos=0;bool usedRanges=true;
-                    while(pos<len){
-                        var q=new FileRange{Offset=pos,Length=len-pos};
-                        bool ok=DeviceIoControl(s.SafeFileHandle,FsctlQueryAllocatedRanges,ref q,Marshal.SizeOf<FileRange>(),ranges,ranges.Length*Marshal.SizeOf<FileRange>(),out int got,0);
-                        int err=ok?0:Marshal.GetLastWin32Error();
-                        if(!ok&&err!=234){usedRanges=false;break;} // 234 = ERROR_MORE_DATA
-                        int cnt=got/Marshal.SizeOf<FileRange>();
-                        if(cnt==0)break;
-                        for(int i=0;i<cnt;i++){CopyRange(s,d,ranges[i].Offset,ranges[i].Length,buf,true);pos=ranges[i].Offset+ranges[i].Length;}
-                        if(ok)break;
-                    }
-                    if(!usedRanges)CopyRange(s,d,0,len,buf,true);
-                }else CopyRange(s,d,0,len,buf,true);
+                d.SetLength(len);
+                byte[] buf=System.Buffers.ArrayPool<byte>.Shared.Rent(1<<20);
+                try{
+                    if(srcSparse&&TryQueryAllocatedRanges(s,len,out var ranges)){
+                        foreach(var r in ranges)CopyRange(s,d,r.Offset,r.Length,buf);
+                    }else CopyRange(s,d,0,len,buf);
+                }finally{System.Buffers.ArrayPool<byte>.Shared.Return(buf,clearArray:true);}
             }else{
                 try{
                     s.CopyTo(d,1<<20);

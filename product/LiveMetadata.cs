@@ -22,6 +22,9 @@ internal sealed record LiveMetadata(int Version, string Name, string InstanceId,
     internal sealed record Bank(long Bytes, string Sha256);
     internal sealed record BankSet(Bank Disk, Bank Ram, Bank Native, Bank State);
     internal const int Current = 1, MaxBytes = 16 * 1024 * 1024;
+    // Temporary banks are authenticated by a one-shot process-bound transfer.
+    // A sentinel is allowed only in a private envelope, never as a content hash.
+    internal static readonly string SectionSentinel = new('0', 64);
     internal const uint ShareSlot = 4, NetSlot = 5;
     internal const string MountTag = "host";
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -31,6 +34,8 @@ internal sealed record LiveMetadata(int Version, string Name, string InstanceId,
         RespectRequiredConstructorParameters = true, RespectNullableAnnotations = true,
         MaxDepth = 16,
     };
+
+    static LiveMetadata() => Json.MakeReadOnly(populateMissingResolver: true);
 
     internal static bool Digest(string? text) => Hex(text, 64);
     static bool Hex(string? text, int digits) => text?.Length == digits && text.All(c => char.IsAsciiDigit(c) || c is >= 'a' and <= 'f');
@@ -81,10 +86,13 @@ internal sealed record LiveMetadata(int Version, string Name, string InstanceId,
             !DateTime.TryParseExact(CreatedUtc, ["yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'"],
                 CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out _) ||
             Runtime.StateFormatVersion != HotSnapshot.FormatVersion || !Digest(Runtime.RootSha256) || !Digest(Runtime.InitrdSha256) ||
-            !Digest(Runtime.KernelSha256) || !Digest(Runtime.ShimSha256) || DiskBackend is not ("block-clone" or "copy") ||
+            !Digest(Runtime.KernelSha256) || !Digest(Runtime.ShimSha256) || DiskBackend is not ("block-clone" or "copy" or "section-clone" or "section-copy") ||
             !BankOk(Banks.Disk, 512, Workspace.MaxDiskBytes, 512) || !BankOk(Banks.Ram, 4096, ((long)RamMiB << 20) - 4096, 4096) ||
             !BankOk(Banks.Native, LiveWire.KernelBytes, LiveWire.KernelBytes) || !BankOk(Banks.State, 1, LiveWire.MaxSnapshotBytes) ||
             Shares.Length > 1 || Ports.Length > 256 || Grants.Length > LiveGrants.MaxPermissions) throw Invalid();
+        bool sections = DiskBackend is "section-clone" or "section-copy";
+        if ((Banks.Disk.Sha256 == SectionSentinel) != sections || (Banks.Ram.Sha256 == SectionSentinel) != sections ||
+            (Banks.Native.Sha256 == SectionSentinel) != sections || Banks.State.Sha256 == SectionSentinel) throw Invalid();
         foreach (var share in Shares) _ = ShareRef(share); // NinePShare.RestoreLive validates the full FID/QID graph before use.
         var keys = new HashSet<(string, string, int)>();
         foreach (var p in Ports)

@@ -11,6 +11,7 @@
 #include <vector>
 
 bool chrix_try_fast_boot(int argc, wchar_t **argv, int *outExitCode);
+bool chrix_try_fast_fork(const wchar_t *source, const wchar_t *target, int *outExitCode) noexcept;
 
 extern "C" __declspec(dllimport) int chrix_runtime_owner_ex2(
     const wchar_t *runtime,
@@ -152,6 +153,8 @@ int wmain(int argc, wchar_t **argv) {
     }
 
     int fastRc = 1;
+    if (argc == 5 && wcscmp(argv[1], L"live") == 0 && wcscmp(argv[2], L"fork") == 0 &&
+        chrix_try_fast_fork(argv[3], argv[4], &fastRc)) return fastRc;
     // Allow direct native fast-boot for offline initrd boots unless a daemon
     // pipe is explicitly configured (CHRIX_PIPE) or fast-boot is disabled.
     std::wstring daemonPipe;

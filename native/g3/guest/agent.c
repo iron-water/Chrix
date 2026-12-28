@@ -79,14 +79,14 @@ static int command(char *s,int seconds,int *n,int sock,uint32_t id){int pipes[2]
     if(reason){kill(-child,SIGKILL);if(!done)waitpid(child,&status,0);}close(pipes[0]);return reason?reason:WIFEXITED(status)?WEXITSTATUS(status):128+WTERMSIG(status);}
 /* The accounting session services only bounded EXA1 operations. A long ARG1
  * command or file transfer on either ordinary session cannot consume its lease. */
-static int work(int f,int accounting){uint64_t agent_id;if(getrandom(&agent_id,sizeof(agent_id),0)!=sizeof(agent_id))return -1;int tagged=1;long long last_active=clockms();
+static int work(int f,int accounting,int *live){uint64_t agent_id;if(getrandom(&agent_id,sizeof(agent_id),0)!=sizeof(agent_id))return -1;int tagged=1;long long last_active=clockms();
     for(int i=0;i<XFER_SLOTS;i++)if(slots[i].active)xfer_close(&slots[i]);
     pty_expire(1);stream_expire(1);
     for(;;){xfer_expire();pty_expire(0);stream_expire(0);process_reap();req[0]=1;memcpy(req+1,&agent_id,8);req[9]=1;int n=frame(f,req,accounting?10:tagged?9:1);if(n<1)return -1;
         /* Older brokers do not recognize the tagged poll. Only negotiate polling:
          * never emulate run with a shell, or replay a rejected file transfer. */
         if(tagged&&n==4&&!memcmp(reply,"DENY",4)){if(accounting)return 1;tagged=0;continue;}
-        if(reply[0]==0){long long idle=clockms()-last_active;unsigned wait_us=idle<100?200u:(idle<2000?1000u:(idle<10000?5000u:(idle<30000?25000u:50000u)));usleep(wait_us);continue;}
+        if(reply[0]==0){*live=1;long long idle=clockms()-last_active;unsigned wait_us=idle<100?200u:(idle<2000?1000u:(idle<10000?5000u:(idle<30000?25000u:50000u)));usleep(wait_us);continue;}
         last_active=clockms();if(n<13)return -1;unsigned op=reply[0],deadline=reply[5];uint32_t id,len;uint16_t plen;memcpy(&id,reply+1,4);memcpy(&plen,reply+6,2);memcpy(&len,reply+8,4);
         if(plen>4096||len>LIMIT||n!=12+plen+(int)len||!plen||memchr(reply+12,0,plen))return -1;char path[4097];memcpy(path,reply+12,plen);path[plen]=0;int rc=0,used=0;
         if(accounting&&(op<20||op>22))rc=EOPNOTSUPP;
@@ -100,19 +100,24 @@ static int work(int f,int accounting){uint64_t agent_id;if(getrandom(&agent_id,s
         else if(op==3&&path[0]=='/'){int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);struct stat st;if(fd<0)rc=errno;else{if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size<0||st.st_size>LIMIT)rc=27;else if(stream(fd,result,(size_t)st.st_size,0))rc=EIO;else used=st.st_size;close(fd);}}
         else if(op==4&&path[0]=='/'){/* Never implicitly overwrite a guest file. */int fd=open(path,O_CREAT|O_EXCL|O_NOFOLLOW|O_WRONLY,0600);if(fd<0)rc=errno;else{if(stream(fd,reply+12+plen,len,1)||fsync(fd))rc=EIO;close(fd);if(rc)unlink(path);}}
         else if(op==7&&!strcmp(path,"poweroff")&&len==0)rc=kill(1,0)?errno:0;
-        else rc=EINVAL;req[0]=5;memcpy(req+1,&id,4);memcpy(req+5,&rc,4);memcpy(req+9,result,used);if(frame(f,req,9+used)<1)return -1;
+        else rc=EINVAL;req[0]=5;memcpy(req+1,&id,4);memcpy(req+5,&rc,4);memcpy(req+9,result,used);if(frame(f,req,9+used)<1)return -1;*live=1;
         /* PID 1 is Ubuntu's systemd. Signal 38 is Linux/glibc SIGRTMIN+4, documented
          * by systemd as starting poweroff.target. musl reserves a different SIGRTMIN. */
         if(op==7&&!rc){if(kill(1,38))return -1;pause();}}}
 static int agent_loop(int accounting){
+    unsigned wait_ms=0;
     for(;;){
-        int f=socket(AF_VSOCK,SOCK_STREAM|SOCK_CLOEXEC,0);
+        int f=socket(AF_VSOCK,SOCK_STREAM|SOCK_CLOEXEC,0),live=0;
         if(f>=0){
             struct sockaddr_vm a={.svm_family=AF_VSOCK,.svm_cid=VMADDR_CID_HOST,.svm_port=4040};
-            if(!connect(f,(struct sockaddr*)&a,sizeof(a))&&work(f,accounting)==1){close(f);return 0;}
-            close(f);
+            int r=-1;if(!connect(f,(struct sockaddr*)&a,sizeof(a)))r=work(f,accounting,&live);
+            close(f);if(r==1)return 0;
         }
-        sleep(1);
+        /* Reconnect at once after a live session resets; consecutive failures
+         * back off exponentially from 10 ms up to a 1 s cap; live resets it. */
+        if(live)wait_ms=0;
+        else{wait_ms=wait_ms<10?10:wait_ms*2;if(wait_ms>1000)wait_ms=1000;}
+        if(wait_ms)usleep(wait_ms*1000);
     }
 }
 int main(void){

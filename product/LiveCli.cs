@@ -6,7 +6,7 @@ using System.Text.Json;
 
 namespace Chrix.Product;
 
-internal static class LiveCli
+internal static partial class LiveCli
 {
     internal static JsonElement Request(Instance x,string op,string arg,int timeout=5){
         var r=Workspace.Call(x.Name,new Operation(op,arg,Timeout:timeout),default,x.Id);
@@ -39,12 +39,16 @@ internal static class LiveCli
     [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]static extern bool GetExitCodeProcess(SafeProcessHandle handle,out uint exitCode);
     [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]static extern bool TerminateProcess(SafeProcessHandle handle,uint exitCode);
 
-    static SafeProcessHandle Launch(string exe,Instance x,out uint pid){
+    internal static StringBuilder BrokerCommand(string exe,Instance x){
         if(!LiveGrants.ValidId(x.Id))throw new InvalidDataException("invalid instance ID");
         var args=new StringBuilder().Append('"').Append(exe).Append('"');
         if(Path.GetFileNameWithoutExtension(exe).Equals("dotnet",StringComparison.OrdinalIgnoreCase))
             args.Append(" \"").Append(Path.Combine(AppContext.BaseDirectory,"chrix.dll")).Append('"');
         args.Append(" --internal-app live --serve ").Append(Workspace.Name(x.Name)).Append(' ').Append(x.Id);
+        return args;
+    }
+    static SafeProcessHandle Launch(string exe,Instance x,out uint pid){
+        var args=BrokerCommand(exe,x);
         StartupInfo si=new(){Size=(uint)Marshal.SizeOf<StartupInfo>()};
         if(!CreateProcessW(exe,args,0,0,false,0x08000000,0,null,ref si,out var info))
             throw new IOException("cannot launch live broker",new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()));
@@ -54,13 +58,21 @@ internal static class LiveCli
     static bool Alive(SafeProcessHandle process)=>WaitForSingleObject(process,0) switch{
         0=>false,258=>true,_=>throw new IOException("cannot wait for owned live broker")};
 
-    internal static JsonElement StartDetached(Instance x,LiveOrigin? origin,CancellationToken cancellation=default,Action? publish=null){
+    static void Retire(SafeProcessHandle child){
+        // Only the exact CreateProcess handle can be terminated. Its runtime job owns the worker/helper lifetime.
+        if(Alive(child)&&((!TerminateProcess(child,1)&&Alive(child))||WaitForSingleObject(child,5000)!=0))
+            throw new IOException("cannot retire failed live broker");
+    }
+
+    internal static JsonElement StartDetached(Instance x,LiveOrigin? origin,CancellationToken cancellation=default,Action? publish=null,bool sectionFork=false,EarlyLaunch? early=null){
         if(!Workspace.IsIdle(x.Name))throw new IOException("destination is busy");
         cancellation.ThrowIfCancellationRequested();
-        using var child=Launch(Environment.ProcessPath??throw new IOException("missing CLI executable"),x,out uint pid);
         using var budget=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         budget.CancelAfter(TimeSpan.FromSeconds(x.Architecture=="arm64" ? 270 : 120));
         string pipe=Workspace.Pipe(x);
+        uint pid;
+        using var child=early==null?Launch(Environment.ProcessPath??throw new IOException("missing CLI executable"),x,out pid)
+            :early.Take(x,out pid);
         Outcome Probe(Operation operation, int ms){
             using var timeout=CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
             timeout.CancelAfter(ms);
@@ -68,6 +80,8 @@ internal static class LiveCli
             return Control.Request(pipe,operation,timeout.Token,pid).GetAwaiter().GetResult();
         }
         try{
+            early?.Release(x,origin,budget.Token);
+            if(sectionFork)LiveForkTransfer.Register(x,origin??throw new InvalidDataException("missing fork origin"),pid,child,budget.Token);
             int pollMs=10;
             while(Alive(child)&&!budget.IsCancellationRequested){
                 JsonElement? verified=null;
@@ -96,17 +110,23 @@ internal static class LiveCli
             Console.Error.WriteLine($"[live] phase={(expired?"readiness-deadline":"early-exit")} arch={x.Architecture} restored={origin!=null}{reason}");
             throw new IOException(expired?"live guest did not become ready":"live broker exited before guest readiness");
         }catch{
-            // Only the exact CreateProcess handle can be terminated. Its runtime job owns the worker/helper lifetime.
-            if(Alive(child)&&((!TerminateProcess(child,1)&&Alive(child))||WaitForSingleObject(child,5000)!=0))
-                throw new IOException("cannot retire failed live broker");
+            Retire(child);
             throw;
         }
     }
     static int Serve(string[] a){
         if(!LiveGrants.ValidId(a[2]))throw new ArgumentException("invalid live broker instance ID");
-        var x=Workspace.Get(a[1],a[2]);
+        LiveTicket? expected=null;
+        Instance x;
+        try{x=Workspace.Get(a[1],a[2]);}
+        catch(Exception e)when((e is FileNotFoundException or DirectoryNotFoundException)&&!Directory.Exists(Workspace.Dir(a[1]))){
+            expected=WaitForStage(a[1],a[2]);
+            x=Workspace.Get(a[1],a[2]);
+        }
         string dir=Workspace.ExistingDir(x.Name);
-        var origin=Workspace.PendingLive(dir)?.Origin;
+        var pending=Workspace.PendingLive(dir);
+        if(expected!=null&&pending!=expected)throw new InvalidDataException("early live ticket changed");
+        var origin=pending?.Origin;
         if(origin!=null){
             string branch=Path.Combine(dir,"branch.json");
             HotMachineStore.RejectLink(branch);
@@ -123,7 +143,7 @@ internal static class LiveCli
         try{
             Console.SetError(output);
             return Workspace.Start(x.Name,"jit",0,86400,live:true,resume:origin,liveId:x.Id,liveOutput:guest);
-        }catch(Exception e){output.WriteLine("[live] broker launch failed: "+e.GetType().Name);throw;}
+        }catch(Exception e){output.WriteLine("[live] broker launch failed: "+e.GetType().Name+" at "+e.TargetSite?.Name);throw;}
         finally{Console.SetError(original);}
     }
     internal static int Run(string[] a){

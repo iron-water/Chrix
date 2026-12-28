@@ -56,6 +56,19 @@ internal static partial class SharedCacheService
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     static extern bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandleFileInfo info);
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct FileIdentity
+    {
+        internal ulong Volume, Low, High;
+        internal readonly string Key => $"{Volume:x16}{Low:x16}{High:x16}";
+    }
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int kind, out FileIdentity identity, uint size);
+
+    static string? FileKey(SafeFileHandle handle) =>
+        GetFileInformationByHandleEx(handle, 18 /* FileIdInfo */, out var id, 24) && id.Volume != 0 && (id.Low | id.High) != 0 ? id.Key : null;
+
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint clientPid);
 
@@ -76,13 +89,15 @@ internal static partial class SharedCacheService
         internal readonly SafeFileHandle PinHandle;
         internal readonly ByHandleFileInfo Info;
         internal readonly string Sha256;
+        internal readonly string FileId;
         internal long LastHitTicks;
 
-        internal PinnedDigestEntry(SafeFileHandle h, ByHandleFileInfo info, string sha256)
+        internal PinnedDigestEntry(SafeFileHandle h, ByHandleFileInfo info, string sha256, string fileId)
         {
             PinHandle = h;
             Info = info;
             Sha256 = sha256;
+            FileId = fileId;
             LastHitTicks = Environment.TickCount64;
         }
 
@@ -108,104 +123,108 @@ internal static partial class SharedCacheService
     static readonly object PinGate = new();
     static long s_pinHits, s_pinMisses;
 
-    static bool TryProbeFileInfo(string fullPath, out ByHandleFileInfo info)
+    // Only catalogued immutable files may keep a write-denying handle across
+    // client calls. Ad-hoc verify-file requests still get a real SHA-256 check.
+    static bool KnownAsset(string path, string expected)
     {
-        info = default;
-        const uint fileReadAttributes = 0x80u;
-        const uint shareAll = 0x7u; // FILE_SHARE_READ | WRITE | DELETE
-        const uint openExisting = 3u;
-        const uint openReparse = 0x00200000u;
-        using var h = CreateFileW(fullPath, fileReadAttributes, shareAll, 0, openExisting, openReparse, 0);
-        if (h.IsInvalid) return false;
-        if (!GetFileInformationByHandle(h, out info)) return false;
-        if ((info.Attributes & (uint)FileAttributes.ReparsePoint) != 0) return false;
-        if ((info.Attributes & (uint)FileAttributes.Directory) != 0) return false;
-        return info.NumberOfLinks == 1;
+        foreach (string arch in new[] { "amd64", "arm64" })
+        {
+            try
+            {
+                var assets = Workspace.ReadAssets(arch);
+                bool Matches(string file, string hash) => expected.Equals(hash, StringComparison.OrdinalIgnoreCase)
+                    && Workspace.Asset(assets, file).Equals(path, StringComparison.OrdinalIgnoreCase);
+                if (Matches(assets.Root, assets.RootSha) || Matches(assets.Initrd, assets.InitrdSha)
+                    || Matches(assets.Blank, assets.BlankSha)) return true;
+            }
+            catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or JsonException or ArgumentException) { }
+        }
+        return false;
     }
 
-    // Kernel-enforced immutable digest check: holds an open handle with FILE_SHARE_READ | FILE_SHARE_DELETE
-    // (explicitly denying FILE_SHARE_WRITE!) so file bytes cannot be mutated while pinned, while still allowing
-    // external deletion/cleanup. Every lookup re-checks FileId/CreationTime/WriteTime/Size in O(1).
-    static bool TryGetOrPinDigest(string fullPath, out string sha256, out bool cacheHit)
+    static void ExpirePins(long now)
+    {
+        lock (PinGate)
+            foreach (var kv in PinnedDigests)
+                if (now - kv.Value.LastHitTicks >= 120_000 && PinnedDigests.TryRemove(kv.Key, out var entry))
+                    entry.Dispose();
+    }
+
+    // The same open file object supplies access control, identity and bytes.
+    // A pin denies writes, permits deletion, and is never indexed by path alone.
+    static bool TryGetOrPinDigest(string fullPath, string expected, out string sha256, out bool cacheHit,
+        out bool pinned, out string? fileId, NamedPipeServerStream? pipe = null, bool published = false)
     {
         sha256 = "";
-        cacheHit = false;
+        cacheHit = pinned = false;
+        fileId = null;
         if (!OperatingSystem.IsWindows())
         {
             if (!File.Exists(fullPath)) return false;
             sha256 = Program.Hash(fullPath);
             return true;
         }
-        if (!TryProbeFileInfo(fullPath, out var curInfo)) return false;
-        if (PinnedDigests.TryGetValue(fullPath, out var existing) && existing.Matches(in curInfo))
-        {
-            Volatile.Write(ref existing.LastHitTicks, Environment.TickCount64);
-            Interlocked.Increment(ref s_pinHits);
-            sha256 = existing.Sha256;
-            cacheHit = true;
-            return true;
-        }
-
-        const uint genericRead = 0x80000000u;
-        const uint fileReadAttributes = 0x80u;
-        const uint shareReadDelete = 0x5u; // FILE_SHARE_READ | FILE_SHARE_DELETE (NO FILE_SHARE_WRITE!)
-        const uint openExisting = 3u;
-        const uint openReparseSeq = 0x00200000u | 0x08000000u; // OPEN_REPARSE_POINT | SEQUENTIAL_SCAN
-        var pin = CreateFileW(fullPath, genericRead | fileReadAttributes, shareReadDelete, 0, openExisting, openReparseSeq, 0);
-        if (pin.IsInvalid)
-        {
-            pin.Dispose();
-            // If another process currently holds a writer handle, do not pin; verify cleanly via non-pinned hash.
-            if (!File.Exists(fullPath) || File.GetAttributes(fullPath).HasFlag(FileAttributes.ReparsePoint)) return false;
-            sha256 = Program.Hash(fullPath);
-            Interlocked.Increment(ref s_pinMisses);
-            return true;
-        }
+        SafeFileHandle? pin = null;
         try
         {
-            if (!GetFileInformationByHandle(pin, out var pinInfo)
-                || (pinInfo.Attributes & (uint)FileAttributes.ReparsePoint) != 0
-                || (pinInfo.Attributes & (uint)FileAttributes.Directory) != 0
-                || pinInfo.NumberOfLinks != 1)
-            {
-                pin.Dispose();
-                return false;
-            }
-            long len = ((long)pinInfo.SizeHigh << 32) | pinInfo.SizeLow;
-            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            byte[] buf = new byte[1 << 20];
-            long off = 0;
-            while (off < len)
-            {
-                int want = (int)Math.Min(buf.Length, len - off);
-                int got = RandomAccess.Read(pin, buf.AsSpan(0, want), off);
-                if (got <= 0) break;
-                hasher.AppendData(buf, 0, got);
-                off += got;
-            }
-            if (off != len) { pin.Dispose(); return false; }
-            sha256 = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
-            Interlocked.Increment(ref s_pinMisses);
-
-            var entry = new PinnedDigestEntry(pin, pinInfo, sha256);
+            void Open() => pin = CreateFileW(fullPath, 0x80000000u /* GENERIC_READ */, 5 /* share read/delete */,
+                0, 3 /* existing */, 0x00200000u | 0x08000000u /* no follow, sequential */, 0);
+            if (pipe == null) Open(); else pipe.RunAsClient(Open);
+            if (pin == null || pin.IsInvalid || !GetFileInformationByHandle(pin, out var info)
+                || (info.Attributes & (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) != 0
+                || info.NumberOfLinks != 1) return false;
+            fileId = FileKey(pin);
             lock (PinGate)
             {
+                if (PinnedDigests.TryGetValue(fullPath, out var existing))
+                {
+                    if (existing.FileId == fileId && existing.Matches(in info))
+                    {
+                        sha256 = existing.Sha256;
+                        if (sha256.Equals(expected, StringComparison.OrdinalIgnoreCase))
+                        {
+                            existing.LastHitTicks = Environment.TickCount64;
+                            pinned = true;
+                        }
+                        Interlocked.Increment(ref s_pinHits);
+                        cacheHit = true;
+                        return true;
+                    }
+                    if (PinnedDigests.TryRemove(fullPath, out var replaced)) replaced.Dispose();
+                }
+            }
+            long length = ((long)info.SizeHigh << 32) | info.SizeLow;
+            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            byte[] buffer = new byte[1 << 20];
+            for (long offset = 0; offset < length; )
+            {
+                int read = RandomAccess.Read(pin, buffer.AsSpan(0, (int)Math.Min(buffer.Length, length - offset)), offset);
+                if (read == 0) return false;
+                hasher.AppendData(buffer, 0, read);
+                offset += read;
+            }
+            sha256 = Convert.ToHexStringLower(hasher.GetHashAndReset());
+            Interlocked.Increment(ref s_pinMisses);
+            if (fileId == null || !sha256.Equals(expected, StringComparison.OrdinalIgnoreCase)
+                || !(published || KnownAsset(fullPath, expected))) return true;
+
+            var entry = new PinnedDigestEntry(pin, info, sha256, fileId);
+            lock (PinGate)
+            {
+                if (PinnedDigests.TryRemove(fullPath, out var prev)) prev.Dispose();
                 if (PinnedDigests.Count >= MaxPinnedEntries)
                 {
-                    var oldest = PinnedDigests.OrderBy(kv => Volatile.Read(ref kv.Value.LastHitTicks)).FirstOrDefault();
-                    if (oldest.Key != null && PinnedDigests.TryRemove(oldest.Key, out var evicted))
-                        evicted.Dispose();
+                    var oldest = PinnedDigests.MinBy(kv => kv.Value.LastHitTicks);
+                    if (PinnedDigests.TryRemove(oldest.Key, out var evicted)) evicted.Dispose();
                 }
-                if (PinnedDigests.TryRemove(fullPath, out var prev)) prev.Dispose();
                 PinnedDigests[fullPath] = entry;
+                pin = null; // ownership transferred under PinGate
             }
+            pinned = true;
             return true;
         }
-        catch
-        {
-            pin.Dispose();
-            return false;
-        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException) { return false; }
+        finally { pin?.Dispose(); }
     }
 
     internal static void ClearPins()
@@ -231,7 +250,7 @@ internal static partial class SharedCacheService
             if (!string.IsNullOrWhiteSpace(nameFilter) && !a.Name.Equals(nameFilter, StringComparison.OrdinalIgnoreCase)) continue;
             string full = Path.GetFullPath(Path.Combine(root, a.RelativePath.Replace('/', Path.DirectorySeparatorChar)));
             if (!full.StartsWith(Path.GetFullPath(root) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;
-            if (!TryGetOrPinDigest(full, out string sha, out _) || !sha.Equals(a.Sha256, StringComparison.OrdinalIgnoreCase)) continue;
+            if (!TryGetOrPinDigest(full, a.Sha256, out string sha, out _, out _, out _, published: true) || !sha.Equals(a.Sha256, StringComparison.OrdinalIgnoreCase)) continue;
             if (!OperatingSystem.IsWindows()) continue;
             try
             {
@@ -386,12 +405,15 @@ internal static partial class SharedCacheService
         s.Flush();
     }
 
-    internal static bool TryVerifyFileForClient(string rawPath, string expected, NamedPipeServerStream? pipeServer, out bool matched, out bool cached, out string? error)
+    internal static bool TryVerifyFileForClient(string rawPath, string expected, NamedPipeServerStream? pipeServer,
+        out bool matched, out bool cached, out bool pinned, out string? fileId, out string? error)
     {
-        matched = false;
-        cached = false;
-        error = null;
-        if (string.IsNullOrWhiteSpace(rawPath) || !Path.IsPathFullyQualified(rawPath) || expected.Length != 64)
+        matched = cached = pinned = false;
+        error = fileId = null;
+        if (string.IsNullOrWhiteSpace(rawPath) || !Path.IsPathFullyQualified(rawPath)
+            || expected.Length != 64 || !expected.All(char.IsAsciiHexDigit)
+            || (OperatingSystem.IsWindows() && (rawPath.Length < 3 || !char.IsAsciiLetter(rawPath[0])
+                || rawPath[1] != ':' || rawPath.AsSpan(2).Contains(':'))))
         {
             error = "invalid verify-file request";
             return false;
@@ -403,25 +425,7 @@ internal static partial class SharedCacheService
             error = "mutable overlay disks are not eligible for digest pinning";
             return false;
         }
-        if (pipeServer != null)
-        {
-            bool clientCanRead = false;
-            pipeServer.RunAsClient(() =>
-            {
-                try
-                {
-                    using var probe = File.Open(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                    clientCanRead = true;
-                }
-                catch { clientCanRead = false; }
-            });
-            if (!clientCanRead)
-            {
-                error = "client lacks read access to target file";
-                return false;
-            }
-        }
-        if (!TryGetOrPinDigest(full, out string actualSha, out cached))
+        if (!TryGetOrPinDigest(full, expected, out string actualSha, out cached, out pinned, out fileId, pipeServer))
         {
             error = "file missing, reparse point, or multi-linked";
             return false;
@@ -454,6 +458,7 @@ internal static partial class SharedCacheService
                 warmPoolReady = warmPool?.ReadyCount ?? 0,
                 warmPoolActive = warmPool?.ActiveClaimedCount ?? 0,
                 warmPoolTotalClaimed = warmPool?.TotalClaimed ?? 0,
+                warmPoolLiveClaimed = warmPool?.LiveClaimed ?? 0,
                 warmPoolTotalSpawned = warmPool?.TotalSpawned ?? 0,
                 warmPoolSpawnFailures = warmPool?.SpawnFailures ?? 0,
                 warmPoolRetirement = warmPool?.RetirementStatus(),
@@ -480,7 +485,7 @@ internal static partial class SharedCacheService
             if (!File.Exists(full) || File.GetAttributes(full).HasFlag(FileAttributes.ReparsePoint))
                 return new { ok = false, error = "artifact missing or reparse point" };
             // Verify on-disk integrity using kernel-pinned write-denied handle (O(1) on repeat calls, zero rehash).
-            if (!TryGetOrPinDigest(full, out string actualSha, out bool cached) || !actualSha.Equals(hit.Sha256, StringComparison.OrdinalIgnoreCase))
+            if (!TryGetOrPinDigest(full, hit.Sha256, out string actualSha, out bool cached, out _, out _, published: true) || !actualSha.Equals(hit.Sha256, StringComparison.OrdinalIgnoreCase))
                 return new { ok = false, error = "artifact digest mismatch on disk" };
             return new { ok = true, readOnly = true, cached, artifact = hit, fullPath = full };
         }
@@ -488,9 +493,9 @@ internal static partial class SharedCacheService
         {
             string rawPath = req.TryGetProperty("path", out var pEl) ? (pEl.GetString() ?? "") : "";
             string expected = req.TryGetProperty("expectedSha256", out var sEl) ? (sEl.GetString() ?? "") : "";
-            if (!TryVerifyFileForClient(rawPath, expected, pipeServer, out bool matched, out bool cached, out string? err))
-                return new { ok = false, error = err };
-            return new { ok = true, readOnly = true, matched, cached, pinned = true };
+            if (!TryVerifyFileForClient(rawPath, expected, pipeServer, out bool matched, out bool cached,
+                out bool pinned, out string? fileId, out string? err)) return new { ok = false, error = err };
+            return new { ok = true, readOnly = true, matched, cached, pinned, fileId };
         }
         if (op == "warm")
         {
@@ -498,7 +503,7 @@ internal static partial class SharedCacheService
             string? name = req.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String ? nEl.GetString() : null;
             return WarmPublishedArtifacts(root, kind, name);
         }
-        if (op is "claim-warm" or "release-warm")
+        if (op is "claim-warm" or LiveWarmPeer.Operation or "release-warm")
         {
             if (warmPool == null || pipeServer == null)
                 return new { ok = false, error = "warm standby pool not active" };
@@ -506,7 +511,7 @@ internal static partial class SharedCacheService
                 return new { ok = false, error = "could not identify claiming broker process" };
             if (req.TryGetProperty("brokerPid", out var bpEl) && bpEl.GetUInt32() != clientPid)
                 return new { ok = false, error = "broker PID mismatch" };
-            return op == "claim-warm"
+            return op is "claim-warm" or LiveWarmPeer.Operation
                 ? warmPool.HandleClaim(clientPid, req, pipeServer)
                 : warmPool.HandleRelease(req.GetProperty("workerPid").GetUInt32(), clientPid);
         }
@@ -573,16 +578,24 @@ internal static partial class SharedCacheService
 
     // Returns true if the resident cache service confirmed an exact match (cache hit or newly pinned);
     // returns false if digest mismatched (throws InvalidDataException) or null if service is unreachable.
-    internal static bool? TryFastVerifyFile(string path, string expectedSha256, string? pipeNameOverride = null)
+    internal static bool? TryFastVerifyFile(string path, string expectedSha256, string? pipeNameOverride = null,
+        FileStream? openedFile = null)
     {
         if (string.Equals(Environment.GetEnvironmentVariable("CHRIX_VERIFY_STRICT"), "1", StringComparison.Ordinal))
             return null;
         try
         {
-            string pipe = pipeNameOverride ?? Environment.GetEnvironmentVariable("CHRIX_CACHE_PIPE") ??
-                (!WarmPoolDisabled && HostCapabilities.IsNamedPipeReachable(ResidentPipe) ? ResidentPipe : HostCapabilities.DefaultCachePipeName);
+            string? configured = pipeNameOverride ?? Environment.GetEnvironmentVariable("CHRIX_CACHE_PIPE");
+            string pipe = !string.IsNullOrEmpty(configured) ? configured :
+                !WarmPoolDisabled && HostCapabilities.IsNamedPipeReachable(ResidentPipe) ? ResidentPipe : HostCapabilities.DefaultCachePipeName;
             if (!HostCapabilities.IsNamedPipeReachable(pipe)) return null;
-            var rep = RequestPipe(new { op = "verify-file", path = Path.GetFullPath(path), expectedSha256 }, pipe, 15000);
+            var rep = RequestPipe(new { op = "verify-file", path = Path.GetFullPath(path), expectedSha256 }, pipe, 15000,
+                requirePeer: openedFile != null || !string.IsNullOrEmpty(configured));
+            // An asset path can be atomically replaced while the broker serves
+            // its already-open lower disk. Old peers lack a 128-bit file ID, so
+            // the caller hashes its own stream for those and on object mismatch.
+            if (openedFile != null && (!rep.TryGetProperty("fileId", out var id) || id.GetString() is not string key
+                || FileKey(openedFile.SafeFileHandle) != key)) return null;
             if (rep.TryGetProperty("ok", out var ok) && ok.GetBoolean() && rep.TryGetProperty("matched", out var m))
                 return m.GetBoolean();
         }
@@ -595,16 +608,17 @@ internal static partial class SharedCacheService
         string digest, string cmdline, string mode, string epoch,
         nint cin, nint cout, nint req, nint rsp, nint initrd, nint ramSection,
         ulong affinityMask, uint priorityClass, uint cpuRateCapPct, uint ioPriority, uint memPriority, uint flags,
-        string? pipeNameOverride = null, nint netWake = 0, nint initrdSection = 0, uint initrdSize = 0)
+        string? pipeNameOverride = null, nint netWake = 0, nint initrdSection = 0, uint initrdSize = 0, bool liveChild = false)
     {
         if (WarmPoolDisabled) return null;
+        bool liveSent = false;
         try
         {
             string pipe = pipeNameOverride ?? WarmPipeName;
             if (!HostCapabilities.IsNamedPipeReachable(pipe)) return null;
             var rep = RequestPipe(new
             {
-                op = "claim-warm",
+                op = liveChild ? LiveWarmPeer.Operation : "claim-warm",
                 brokerPid = (uint)Environment.ProcessId,
                 runtime = Path.GetFullPath(runtimeDir),
                 aotPath = string.IsNullOrWhiteSpace(aotPath) ? null : Path.GetFullPath(aotPath),
@@ -629,18 +643,31 @@ internal static partial class SharedCacheService
                 memPriority,
                 flags,
                 netWake = (ulong)netWake
-            }, pipe, 1500, requirePeer: true);
+            }, pipe, 1500, requirePeer: true, liveConnected: liveChild ? () => liveSent = true : null);
+            if (liveChild && rep.TryGetProperty("activated", out var activated) && activated.GetBoolean())
+                throw new IOException("live standby transfer aborted");
             if (rep.TryGetProperty("ok", out var ok) && ok.GetBoolean() && rep.TryGetProperty("claimed", out var cl) && cl.GetBoolean())
             {
-                return new WarmClaimResult(
-                    WorkerWaitHandle: (nint)rep.GetProperty("workerWaitHandle").GetUInt64(),
+                nint raw = (nint)rep.GetProperty("workerWaitHandle").GetUInt64();
+                using var received = new SafeProcessHandle(raw, ownsHandle: true);
+                var result = new WarmClaimResult(
+                    WorkerWaitHandle: raw,
                     WorkerPid: rep.GetProperty("workerPid").GetUInt32(),
                     AppliedAffinity: rep.GetProperty("appliedAffinity").GetUInt64(),
                     AppliedPriority: rep.GetProperty("appliedPriority").GetUInt32(),
                     WorkerElevated: rep.GetProperty("workerElevated").GetUInt32(),
                     AppliedIoPriority: rep.GetProperty("appliedIoPriority").GetUInt32(),
                     WorkingSetBoosted: rep.GetProperty("workingSetBoosted").GetUInt32());
+                if (liveChild && (!rep.GetProperty("liveChild").GetBoolean() || rep.GetProperty("leaseEpoch").GetString() != epoch
+                    || result.WorkerElevated != 0 || !LiveWarmPeer.Matches(received, result.WorkerPid)))
+                    throw new IOException("live standby identity mismatch");
+                received.SetHandleAsInvalid(); // sole owner becomes Broker.Run
+                return result;
             }
+        }
+        catch (Exception ex) when (liveSent)
+        {
+            throw new IOException("live standby response lost after dispatch", ex);
         }
         catch { }
         return null;
@@ -666,15 +693,18 @@ internal static partial class SharedCacheService
         return new { transport = "local", root, reply = WarmPublishedArtifacts(root, kind, name) };
     }
 
-    internal static JsonElement RequestPipe(object request, string? pipeNameOverride = null, int timeoutMs = 2000, bool requirePeer = false)
+    internal static JsonElement RequestPipe(object request, string? pipeNameOverride = null, int timeoutMs = 2000, bool requirePeer = false, Action? liveConnected = null)
     {
         string pipe = pipeNameOverride ?? Environment.GetEnvironmentVariable("CHRIX_CACHE_PIPE") ?? HostCapabilities.DefaultCachePipeName;
         requirePeer |= pipe.Equals(ResidentPipe, StringComparison.OrdinalIgnoreCase);
         using var client = new NamedPipeClientStream(".", pipe, PipeDirection.InOut,
             requirePeer ? Chrix.Sdk.LocalPipePeer.Options : PipeOptions.Asynchronous);
         client.Connect(timeoutMs);
-        if (requirePeer) Chrix.Sdk.LocalPipePeer.Verify(client);
-        WriteFrame(client, JsonSerializer.SerializeToUtf8Bytes(request));
+        using var liveServer = liveConnected == null ? null : LiveWarmPeer.VerifyPool(client);
+        if (requirePeer && liveServer == null) Chrix.Sdk.LocalPipePeer.Verify(client);
+        byte[] frame = JsonSerializer.SerializeToUtf8Bytes(request);
+        liveConnected?.Invoke();
+        WriteFrame(client, frame);
         // Do not time out an in-flight activation and launch a second guest
         // after ownership may have transferred. Broken pipes still signal EOF.
         byte[] reply = ReadFrameAsync(client, CancellationToken.None).AsTask().GetAwaiter().GetResult();

@@ -827,7 +827,7 @@ internal static class Catalog
         var env = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var key in new[] { "SystemRoot", "SystemDrive", "windir", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
             "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "USERNAME", "USERDOMAIN", "CHRIX_NO_LARGE_PAGES",
-            "CHRIX_USER_MODE", "CHRIX_NO_WARM_POOL", "CHRIX_NO_WINTUN",
+            "CHRIX_USER_MODE", "CHRIX_NO_WARM_POOL", "CHRIX_NO_WINTUN", "CHRIX_NO_FORK_SECTIONS",
             "CHRIX_VERIFY_STRICT", "CHRIX_DEV_CMDLINE", "CHRIX_CACHE_PIPE", "CHRIX_COLD_SPACE_BUDGET_BYTES", "CHRIX_BLK_STATS", "CHRIX_9P_STATS" })
             if (Environment.GetEnvironmentVariable(key) is { Length: > 0 } value) env[key] = value;
         env["PATH"] = Environment.SystemDirectory;

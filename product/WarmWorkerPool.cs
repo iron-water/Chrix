@@ -49,6 +49,16 @@ internal sealed class WarmWorkerPool : IDisposable
         out nuint outChildCin, out nuint outChildCout, out nuint outChildReq, out nuint outChildRsp, out nuint outChildInitrd, out nuint outChildRamSec,
         out nuint outBrokerWaitHandle, out nuint outLocalBrokerWaitHandle, out nuint outChildNetWake);
 
+    // The separate entrypoint is required: no opt-in flag or fallback through
+    // the ordinary activation API can ever grant live process access.
+    [DllImport("chrix-job", ExactSpelling = true)]
+    static extern int chrix_activate_live_standby(
+        nint handle, SafePipeHandle pipe, uint ram,
+        nint brokerCin, nint brokerCout, nint brokerReq, nint brokerRsp, nint brokerInitrd, nint brokerRamSec,
+        in ChrixLaunchOpts opts,
+        out nuint outChildCin, out nuint outChildCout, out nuint outChildReq, out nuint outChildRsp, out nuint outChildInitrd, out nuint outChildRamSec,
+        out nuint outBrokerWaitHandle, out nuint outLocalBrokerWaitHandle, out nuint outChildNetWake);
+
     [DllImport("chrix-job", ExactSpelling = true)]
     static extern int chrix_query_worker_metrics_ex(nint session, out ulong affinityOut, out uint priorityOut, out uint elevatedOut, out uint pidOut, out uint ioPrioOut, out uint wsBoostOut);
 
@@ -112,7 +122,7 @@ internal sealed class WarmWorkerPool : IDisposable
     readonly CancellationTokenSource stopCts = new();
     readonly SemaphoreSlim refillSignal = new(0, 1);
     readonly Task refillTask;
-    int totalSpawned, totalClaimed, totalRetired, spawnFailures;
+    int totalSpawned, totalClaimed, liveClaimed, totalRetired, spawnFailures;
     volatile bool disposed;
     bool accepting = true;
 
@@ -132,6 +142,7 @@ internal sealed class WarmWorkerPool : IDisposable
     internal int SpawnFailures => Volatile.Read(ref spawnFailures);
     internal int TargetSize => targetSize;
     internal int TotalSpawned => Volatile.Read(ref totalSpawned);
+    internal int LiveClaimed => Volatile.Read(ref liveClaimed);
     internal int TotalClaimed => Volatile.Read(ref totalClaimed);
     internal int TotalRetired => Volatile.Read(ref totalRetired);
 
@@ -277,14 +288,27 @@ internal sealed class WarmWorkerPool : IDisposable
         }
         catch (Exception ex)
         {
+            // Closing the Job first wakes a pending synchronous banner read.
+            try { if (session != 0) chrix_close(session); } catch { }
             try { actIn?.Dispose(); } catch { }
             try { actOut?.Dispose(); } catch { }
-            try { if (session != 0) chrix_close(session); } catch { }
             try { owner?.Dispose(); } catch { }
             if (!quiet && !stopCts.IsCancellationRequested)
                 Console.Error.WriteLine($"[warm-pool] spawn failed: {ex.GetBaseException().Message}");
             return null;
         }
+    }
+
+    // A typed success reply lets the transport abandon an undelivered claim
+    // without parsing JSON or affecting a previous lease from the same broker.
+    internal sealed record ClaimReply(bool fastVerify, ulong workerWaitHandle, uint workerPid, string leaseEpoch,
+        ulong appliedAffinity, uint appliedPriority, uint workerElevated, uint appliedIoPriority,
+        uint workingSetBoosted, int retiredTotal)
+    {
+        public bool ok => true;
+        public bool claimed => true;
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+        public bool liveChild { get; init; }
     }
 
     internal object HandleClaim(uint verifiedClientPid, JsonElement req, NamedPipeServerStream? pipeServer = null)
@@ -298,13 +322,19 @@ internal sealed class WarmWorkerPool : IDisposable
             || !string.Equals(reqAot ?? "", aotPath ?? "", StringComparison.OrdinalIgnoreCase))
             return new { ok = false, error = "warm pool configuration mismatch" };
 
+        bool live = req.GetProperty("op").GetString() == LiveWarmPeer.Operation;
+        if (live && (pipeServer == null || !allowElevated || machine != 62 || reqAot != null || req.TryGetProperty("initrdPath", out _)
+            || !req.TryGetProperty("brokerPid", out var pid) || pid.GetUInt32() != verifiedClientPid))
+            return new { ok = false, error = "live standby unavailable" };
+        using var broker = live ? LiveWarmPeer.VerifyBroker(verifiedClientPid) : null;
+
         // Optional inline pinned-digest verification (1-RPC fast path): verified BEFORE dequeuing any standby slot.
         bool inlineVerified = false;
         if (req.TryGetProperty("initrdPath", out var ipEl) && ipEl.ValueKind == JsonValueKind.String)
         {
             string initrdPath = ipEl.GetString() ?? "";
             string reqDigest = req.TryGetProperty("digest", out var dgEl) ? (dgEl.GetString() ?? "") : "";
-            if (!SharedCacheService.TryVerifyFileForClient(initrdPath, reqDigest, pipeServer, out bool matched, out _, out string? vErr))
+            if (!SharedCacheService.TryVerifyFileForClient(initrdPath, reqDigest, pipeServer, out bool matched, out _, out _, out _, out string? vErr))
                 return new { ok = false, verifyFallback = true, error = vErr ?? "verify fallback" };
             if (!matched)
                 return new { ok = false, digestMismatch = true, error = "initrd sha256 mismatch" };
@@ -335,6 +365,8 @@ internal sealed class WarmWorkerPool : IDisposable
             return new { ok = false, error = "warm pool missing broker handles" };
         nint brokerRamSec = req.TryGetProperty("ramSection", out var rsEl) ? (nint)rsEl.GetUInt64() : 0;
         nint brokerNetWake = req.TryGetProperty("netWake", out var nwEl) ? (nint)nwEl.GetUInt64() : 0;
+        if (live && (mode != "jit" || brokerRamSec != 0))
+            return new { ok = false, error = "incompatible live worker configuration" };
 
         var opts = new ChrixLaunchOpts
         {
@@ -362,7 +394,7 @@ internal sealed class WarmWorkerPool : IDisposable
             if (refillSignal.CurrentCount == 0) refillSignal.Release();
         }
 
-        bool handedOff = false;
+        bool handedOff = false, liveActivated = false;
         var failure = WorkerRetirementReason.ActivationRefused;
         try
         {
@@ -371,13 +403,20 @@ internal sealed class WarmWorkerPool : IDisposable
                 failure = WorkerRetirementReason.StandbyExpired;
                 return new { ok = false, error = "standby slot expired" };
             }
-            if (chrix_activate_standby(
-                slot.SessionHandle, verifiedClientPid, ram,
-                brokerCin, brokerCout, brokerReq, brokerRsp, brokerInitrd, brokerRamSec,
-                in opts,
-                out nuint cIn, out nuint cOut, out nuint cReq, out nuint cRsp, out nuint cInitrd, out nuint cRam,
-                out nuint brokerWait, out slot.BrokerWait, out nuint cNetWake) == 0)
-                return new { ok = false, error = "standby activation refused" };
+            nuint cIn, cOut, cReq, cRsp, cInitrd, cRam, brokerWait, cNetWake;
+            if (broker != null && !LiveWarmPeer.Matches(broker, verifiedClientPid))
+                return new { ok = false, error = "live broker exited" };
+            int activated = live
+                ? chrix_activate_live_standby(slot.SessionHandle, pipeServer!.SafePipeHandle, ram,
+                    brokerCin, brokerCout, brokerReq, brokerRsp, brokerInitrd, brokerRamSec, in opts,
+                    out cIn, out cOut, out cReq, out cRsp, out cInitrd, out cRam,
+                    out brokerWait, out slot.BrokerWait, out cNetWake)
+                : chrix_activate_standby(slot.SessionHandle, verifiedClientPid, ram,
+                    brokerCin, brokerCout, brokerReq, brokerRsp, brokerInitrd, brokerRamSec, in opts,
+                    out cIn, out cOut, out cReq, out cRsp, out cInitrd, out cRam,
+                    out brokerWait, out slot.BrokerWait, out cNetWake);
+            if (activated == 0) return new { ok = false, error = "standby activation refused" };
+            liveActivated = live;
 
             string payload = JsonSerializer.Serialize(new
             {
@@ -403,41 +442,39 @@ internal sealed class WarmWorkerPool : IDisposable
 
             if (chrix_query_worker_metrics_ex(slot.SessionHandle, out ulong appliedAff, out uint appliedPrio, out uint workerElev,
                 out uint workerPid, out uint appliedIo, out uint wsBoost) == 0 || workerPid != slot.WorkerPid || workerElev != 0)
-                return new { ok = false, error = "standby activation refused" };
+                throw new IOException("standby activation refused");
 
             lock (gate)
             {
-                if (disposed) return new { ok = false, error = "warm pool shutting down" };
+                if (disposed) throw new IOException("warm pool shutting down");
                 activeClaimed.Add(workerPid, slot);
                 _ = Task.Run(() => ReapClaimedSlot(slot));
                 handedOff = true;
                 Interlocked.Increment(ref totalClaimed);
+                if (live) Interlocked.Increment(ref liveClaimed);
             }
 
-            return new
-            {
-                ok = true,
-                claimed = true,
-                fastVerify = inlineVerified,
-                workerWaitHandle = (ulong)brokerWait,
-                workerPid,
-                leaseEpoch = epoch,
-                appliedAffinity = appliedAff,
-                appliedPriority = appliedPrio,
-                workerElevated = workerElev,
-                appliedIoPriority = appliedIo,
-                workingSetBoosted = wsBoost,
-                retiredTotal = TotalRetired
-            };
+            return new ClaimReply(inlineVerified, (ulong)brokerWait, workerPid, epoch, appliedAff, appliedPrio,
+                workerElev, appliedIo, wsBoost, TotalRetired) { liveChild = live };
         }
         catch (Exception ex)
         {
+            // After a live transfer the dedicated broker must terminate on
+            // failure. It owns the remote handle even if no reply was read.
+            if (liveActivated) return new { ok = false, activated = true, error = "live activation aborted" };
             return new { ok = false, error = ex.GetBaseException().Message };
         }
         finally
         {
             if (!handedOff) RetireSlot(slot, failure);
         }
+    }
+
+    internal void Abandon(ClaimReply reply)
+    {
+        lock (gate)
+            if (activeClaimed.TryGetValue(reply.workerPid, out var slot) && slot.Epoch == reply.leaseEpoch)
+                slot.ReleaseRequested = true;
     }
 
     internal object HandleRelease(uint workerPid, uint verifiedClientPid)

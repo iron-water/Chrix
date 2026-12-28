@@ -53,6 +53,7 @@ struct Session {
     unsigned long long appliedAffinity=0;
     unsigned appliedPriority=0,workerElevated=0,workerPid=0;
     unsigned appliedIoPriority=0,workingSetBoosted=0;
+    LONG standbyAvailable=0; // Pool-owned activation is single-use, including on failure.
     unsigned machine=0; /* 62 = amd64, 183 = arm64; recorded by the trusted launch path */
     chrix_jc::PreparedCache jc{};
     chrix_jc::BackgroundState jcBg{};
@@ -487,51 +488,149 @@ extern "C" __declspec(dllexport) HANDLE chrix_live_read_view(void *job,HANDLE se
     if(!s||!s->child.v||!section||!DuplicateHandle(GetCurrentProcess(),section,s->child.v,&remote,SECTION_QUERY|SECTION_MAP_READ,FALSE,0))return nullptr;
     return remote;
 }
-/* Direct Broker-side live bank capture: reads frozen guest RAM and kernel banks in parallel
- * straight from the Broker's owned child handle (s->child.v) via VirtualQueryEx + ReadProcessMemory,
- * skips uncommitted sparse holes and Linux buddy-free pages identically to g3_live_chunk, writes
- * only non-zero 1 MiB chunks, and computes SHA-NI/CNG SHA-256 digests in the same pass. */
-extern "C" __declspec(dllexport) int chrix_live_capture_banks(
-    void *job,
-    uint64_t heapOrigin,
-    uint64_t ramBase,
-    uint64_t ramBytes,
-    uint64_t kernelBase,
-    uint64_t kernelBytes,
-    uint64_t freeMapVa,
-    uint64_t freeBits,
-    HANDLE ramFile,
-    HANDLE kernelFile,
-    uint8_t *outRamSha32,
-    uint8_t *outKernelSha32){
-    static constexpr uint64_t kLiveRam=0x300000000000ULL;
-    static constexpr uint64_t kLiveBase=0x301000000000ULL;
-    static constexpr uint64_t kLiveKernelBytes=64ULL<<20;
-    static constexpr size_t kChunk=1u<<20;
-    auto s=static_cast<Session *>(job);
-    if(!s||!s->child.v||!ramFile||ramFile==INVALID_HANDLE_VALUE||!kernelFile||kernelFile==INVALID_HANDLE_VALUE||
-       !outRamSha32||!outKernelSha32)return 0;
-    if(ramBase!=kLiveRam||kernelBase!=kLiveBase||kernelBytes!=kLiveKernelBytes)return 0;
-    if(!ramBytes||ramBytes>(8192ULL<<20)||(ramBytes&4095ULL)!=0ULL)return 0;
-    if(heapOrigin>ramBase||((ramBase-heapOrigin)&4095ULL)!=0ULL)return 0;
-    try{
-        std::vector<uint64_t> freeMap;
-        if(freeMapVa!=0ULL||freeBits!=0ULL){
-            uint64_t maxPfn=(ramBase-heapOrigin+ramBytes)>>12;
-            if(!freeMapVa||!freeBits||freeBits>maxPfn||(freeMapVa&7ULL)!=0ULL||
-               freeMapVa<ramBase||freeMapVa>=ramBase+ramBytes)return 0;
-            uint64_t words=(freeBits+63ULL)>>6;
-            uint64_t mapBytes=words*8ULL;
-            if(mapBytes>(ramBase+ramBytes)-freeMapVa)return 0;
-            freeMap.resize(static_cast<size_t>(words));
-            SIZE_T got=0;
-            if(!ReadProcessMemory(s->child.v,reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(freeMapVa)),
-                                  freeMap.data(),static_cast<SIZE_T>(mapBytes),&got)||got!=static_cast<SIZE_T>(mapBytes))
-                return 0;
+
+namespace chrix_live {
+static constexpr size_t kChunk=1u<<20;
+static constexpr size_t kWordBytes=64*kChunk;
+
+struct FileBank {
+    HANDLE file;
+    uint8_t *digest;
+    chrix_sha256::Hasher hash{};
+    bool begin(uint64_t){return hash.init();}
+    bool hole(size_t n){return hash.update_zeros(n);}
+    bool write(uint64_t off,const uint8_t *data,size_t n){
+        if(!hash.update(data,n))return false;
+        LARGE_INTEGER li{};li.QuadPart=static_cast<LONGLONG>(off);
+        if(!SetFilePointerEx(file,li,nullptr,FILE_BEGIN))return false;
+        DWORD written=0;
+        return WriteFile(file,data,static_cast<DWORD>(n),&written,nullptr)&&written==static_cast<DWORD>(n);
+    }
+    bool finish(){return hash.finish(digest);}
+};
+
+// The caller supplies fresh zero-filled, committed sections. Only the Broker
+// maps a shared writer, and both views must be gone before publication.
+struct SectionBank {
+    HANDLE section;
+    uint64_t *bitmap;
+    uint8_t *view=nullptr;
+    struct Range {uint64_t first,end;};
+    std::vector<Range> committed{};
+    ~SectionBank(){if(view)UnmapViewOfFile(view);}
+    bool begin(HANDLE child,uint64_t base,uint64_t size){
+        view=static_cast<uint8_t *>(MapViewOfFile(section,FILE_MAP_WRITE,0,0,static_cast<SIZE_T>(size)));
+        if(!view)return false;
+        // Query each contiguous region once under the existing freeze barrier.
+        // Cache only validated bank-relative extents, even across word boundaries.
+        for(uint64_t off=0;off<size;){
+            MEMORY_BASIC_INFORMATION m{};
+            const uint64_t p=base+off;
+            if(VirtualQueryEx(child,reinterpret_cast<LPCVOID>(p),&m,sizeof(m))!=sizeof(m))return false;
+            const auto ab=reinterpret_cast<uintptr_t>(m.AllocationBase);
+            const auto start=reinterpret_cast<uintptr_t>(m.BaseAddress);
+            if(ab<base||ab>start||start>p||p-start>=m.RegionSize)return false;
+            const uint64_t n=(std::min<uint64_t>)(size-off,m.RegionSize-(p-start));
+            if(n&4095ULL)return false;
+            if(m.State==MEM_COMMIT){
+                if(m.Protect!=PAGE_NOACCESS)committed.push_back({off,off+n});
+            }else if(m.State!=MEM_RESERVE)return false;
+            off+=n;
         }
-        auto captureOne=[&](unsigned bank,uint64_t base,uint64_t size,HANDLE outFile,uint8_t *outSha)->bool{
-            chrix_sha256::Hasher h;
-            if(!h.init())return false;
+        return true;
+    }
+    bool finish(){
+        if(!UnmapViewOfFile(view))return false;
+        view=nullptr;
+        return true;
+    }
+};
+
+// The Worker keeps all vCPUs parked and DMA drained for this synchronous call.
+// The cached regions, scratch buffers and helper threads never outlive it.
+struct FrozenBanks {
+    Session *s;
+    uint64_t heapOrigin,ramBase,ramBytes,kernelBase,kernelBytes,freeBits;
+    const std::vector<uint64_t> &freeMap;
+
+    bool copyWord(const SectionBank &out,bool isRam,unsigned word,uint8_t *scratch) const {
+        const uint64_t base=isRam?ramBase:kernelBase;
+        const uint64_t first=word*kWordBytes,limit=first+kWordBytes;
+        auto it=std::upper_bound(out.committed.begin(),out.committed.end(),first,
+            [](uint64_t off,const SectionBank::Range &range){return off<range.end;});
+        uint64_t bits=0;
+        for(;it!=out.committed.end()&&it->first<limit;++it){
+            const uint64_t end=(std::min)(it->end,limit);
+            for(uint64_t off=(std::max)(it->first,first);off<end;){
+                const uint64_t next=(std::min)(end,(off/kChunk+1)*kChunk);
+                const uint64_t bit=1ULL<<((off-first)/kChunk);
+                // Scratch contains only the run just read. Uncommitted and buddy-free
+                // pages stay zero in the fresh section without clearing or scanning them.
+                auto copyRun=[&](uint64_t from,uint64_t to){
+                    SIZE_T got=0;
+                    const SIZE_T len=to-from;
+                    if(!ReadProcessMemory(s->child.v,reinterpret_cast<LPCVOID>(base+from),scratch,len,&got)||got!=len)return false;
+                    if((bits&bit)||chrix_sha256::has_nonzero(scratch,len)){
+                        std::memcpy(out.view+from,scratch,len);
+                        bits|=bit;
+                    }
+                    return true;
+                };
+                uint64_t run=off;
+                if(isRam&&freeBits){
+                    uint64_t pfn=(base+off-heapOrigin)>>12;
+                    // PFNs beyond the reported bitmap are unknown, so read the tail.
+                    for(uint64_t i=off;i<next&&pfn<freeBits;i+=4096u,++pfn){
+                        if(!(freeMap[pfn>>6]&(1ULL<<(pfn&63u))))continue;
+                        if(i>run&&!copyRun(run,i))return false;
+                        run=i+4096u;
+                    }
+                }
+                if(run<next&&!copyRun(run,next))return false;
+                off=next;
+            }
+        }
+        out.bitmap[word]=bits;
+        return true;
+    }
+
+    bool copy(SectionBank &ram,SectionBank &kernel) const {
+        if(!ram.begin(s->child.v,ramBase,ramBytes)||!kernel.begin(s->child.v,kernelBase,kernelBytes))return false;
+        // One task per bitmap word, including the single kernel word. The caller
+        // participates in the same bounded queue as the helpers.
+        const unsigned tasks=1u+static_cast<unsigned>((ramBytes-1)/kWordBytes+1);
+        constexpr unsigned maxThreads=4;
+        const unsigned count=(std::min)({tasks,maxThreads,(std::max)(1u,std::thread::hardware_concurrency())});
+        volatile LONG nextTask=-1,failed=0;
+        auto work=[&]() noexcept {
+            try{
+                std::unique_ptr<uint8_t[]> scratch(new uint8_t[kChunk]);
+                while(!InterlockedCompareExchange(&failed,0,0)){
+                    const auto task=static_cast<unsigned>(InterlockedIncrement(&nextTask));
+                    if(task>=tasks)return;
+                    if(!copyWord(task?ram:kernel,task!=0,task?task-1:0,scratch.get())){
+                        InterlockedExchange(&failed,1);
+                        return;
+                    }
+                }
+            }catch(...){InterlockedExchange(&failed,1);}
+        };
+        {
+            std::jthread helpers[maxThreads-1];
+            for(unsigned i=1;i<count;++i){
+                try{helpers[i-1]=std::jthread(work);}
+                catch(...){break;} // The remaining threads drain the queue.
+            }
+            work();
+        } // Join every helper before unmapping either writer, including on failure.
+        if(failed)return false;
+        const bool ramOk=ram.finish(),kernelOk=kernel.finish();
+        return ramOk&&kernelOk;
+    }
+
+    bool copy(FileBank &ram,FileBank &kernel) const {
+        auto captureOne=[&](unsigned bank,uint64_t base,uint64_t size,FileBank &out)->bool{
+            if(!out.begin(size))return false;
             std::vector<uint8_t> chunk(kChunk);
             for(uint64_t off=0;off<size;off+=kChunk){
                 size_t n=static_cast<size_t>((std::min<uint64_t>)(kChunk,size-off));
@@ -570,29 +669,81 @@ extern "C" __declspec(dllexport) int chrix_live_capture_banks(
                     }
                     i+=len;
                 }
-                if(!anyCommitted){
-                    if(!h.update_zeros(n))return false;
-                    continue;
-                }
-                if(!chrix_sha256::has_nonzero(chunk.data(),n)){
-                    if(!h.update_zeros(n))return false;
-                    continue;
-                }
-                if(!h.update(chunk.data(),n))return false;
-                LARGE_INTEGER li{};li.QuadPart=static_cast<LONGLONG>(off);
-                if(!SetFilePointerEx(outFile,li,nullptr,FILE_BEGIN))return false;
-                DWORD written=0;
-                if(!WriteFile(outFile,chunk.data(),static_cast<DWORD>(n),&written,nullptr)||written!=static_cast<DWORD>(n))return false;
+                if(!anyCommitted||!chrix_sha256::has_nonzero(chunk.data(),n)){
+                    if(!out.hole(n))return false;
+                }else if(!out.write(off,chunk.data(),n))return false;
             }
-            return h.finish(outSha);
+            return out.finish();
         };
         bool kernOk=false;
-        std::thread kernThread([&](){try{kernOk=captureOne(1u,kernelBase,kernelBytes,kernelFile,outKernelSha32);}catch(...){kernOk=false;}});
-        bool ramOk=captureOne(0u,ramBase,ramBytes,ramFile,outRamSha32);
+        // Join even if allocating the RAM scratch buffer throws.
+        std::jthread kernThread([&](){try{kernOk=captureOne(1u,kernelBase,kernelBytes,kernel);}catch(...){kernOk=false;}});
+        bool ramOk=captureOne(0u,ramBase,ramBytes,ram);
         kernThread.join();
-        return (ramOk&&kernOk)?1:0;
+        return ramOk&&kernOk;
+    }
+};
+
+// Both outputs share the same child, bank and free-map validation.
+template<class Bank>
+static int capture(void *job,uint64_t heapOrigin,uint64_t ramBase,uint64_t ramBytes,
+                   uint64_t kernelBase,uint64_t kernelBytes,uint64_t freeMapVa,uint64_t freeBits,
+                   Bank &ram,Bank &kernel){
+    static constexpr uint64_t kLiveRam=0x300000000000ULL;
+    static constexpr uint64_t kLiveBase=0x301000000000ULL;
+    static constexpr uint64_t kLiveKernelBytes=64ULL<<20;
+    static_assert(kLiveKernelBytes==64*kChunk);
+    auto s=static_cast<Session *>(job);
+    if(!s||!s->child.v)return 0;
+    if(ramBase!=kLiveRam||kernelBase!=kLiveBase||kernelBytes!=kLiveKernelBytes)return 0;
+    if(!ramBytes||ramBytes>CHRIX_RAM_MAX_MIB*kChunk||(ramBytes&4095ULL)!=0ULL)return 0;
+    if(heapOrigin>ramBase||((ramBase-heapOrigin)&4095ULL)!=0ULL)return 0;
+    try{
+        std::vector<uint64_t> freeMap;
+        if(freeMapVa!=0ULL||freeBits!=0ULL){
+            uint64_t maxPfn=(ramBase-heapOrigin+ramBytes)>>12;
+            if(!freeMapVa||!freeBits||freeBits>maxPfn||(freeMapVa&7ULL)!=0ULL||
+               freeMapVa<ramBase||freeMapVa>=ramBase+ramBytes)return 0;
+            uint64_t words=(freeBits+63ULL)>>6;
+            uint64_t mapBytes=words*8ULL;
+            if(mapBytes>(ramBase+ramBytes)-freeMapVa)return 0;
+            freeMap.resize(static_cast<size_t>(words));
+            SIZE_T got=0;
+            if(!ReadProcessMemory(s->child.v,reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(freeMapVa)),
+                                  freeMap.data(),static_cast<SIZE_T>(mapBytes),&got)||got!=static_cast<SIZE_T>(mapBytes))
+                return 0;
+        }
+        const FrozenBanks frozen{s,heapOrigin,ramBase,ramBytes,kernelBase,kernelBytes,freeBits,freeMap};
+        return frozen.copy(ram,kernel)?1:0;
     }catch(...){return 0;}
 }
+} // namespace chrix_live
+
+extern "C" __declspec(dllexport) int chrix_live_capture_banks(
+    void *job,uint64_t heapOrigin,uint64_t ramBase,uint64_t ramBytes,
+    uint64_t kernelBase,uint64_t kernelBytes,uint64_t freeMapVa,uint64_t freeBits,
+    HANDLE ramFile,HANDLE kernelFile,uint8_t *outRamSha32,uint8_t *outKernelSha32){
+    if(!ramFile||ramFile==INVALID_HANDLE_VALUE||!kernelFile||kernelFile==INVALID_HANDLE_VALUE||
+       !outRamSha32||!outKernelSha32)return 0;
+    chrix_live::FileBank ram{ramFile,outRamSha32},kernel{kernelFile,outKernelSha32};
+    return chrix_live::capture(job,heapOrigin,ramBase,ramBytes,kernelBase,kernelBytes,freeMapVa,freeBits,ram,kernel);
+}
+
+extern "C" __declspec(dllexport) int chrix_live_capture_sections(
+    void *job,uint64_t heapOrigin,uint64_t ramBase,uint64_t ramBytes,
+    uint64_t kernelBase,uint64_t kernelBytes,uint64_t freeMapVa,uint64_t freeBits,
+    HANDLE ramSection,HANDLE kernelSection,uint64_t *ramWords,uint32_t wordCount,uint64_t *kernelBitmap){
+    if(!ramSection||ramSection==INVALID_HANDLE_VALUE||!kernelSection||kernelSection==INVALID_HANDLE_VALUE||
+       ramSection==kernelSection||!ramWords||!kernelBitmap||!ramBytes||
+       wordCount!=(ramBytes-1)/(64*chrix_live::kChunk)+1)return 0;
+    uint64_t bits[(CHRIX_RAM_MAX_MIB+63u)/64u]{},kernelBits=0;
+    chrix_live::SectionBank ram{ramSection,bits},kernel{kernelSection,&kernelBits};
+    if(!chrix_live::capture(job,heapOrigin,ramBase,ramBytes,kernelBase,kernelBytes,freeMapVa,freeBits,ram,kernel))return 0;
+    std::memcpy(ramWords,bits,wordCount*sizeof(uint64_t));
+    *kernelBitmap=kernelBits;
+    return 1;
+}
+
 extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HANDLE guardian,uintptr_t ownerJob,const wchar_t *arguments,unsigned ram,unsigned machine,HANDLE in,HANDLE out,HANDLE req,HANDLE rsp,const ChrixLaunchOpts *opts){
     auto s=std::make_unique<Session>();try{
         if(!id||!arguments||wcslen(arguments)>1500||wcschr(arguments,L'\n')||(machine!=62&&machine!=183)||ram<CHRIX_RAM_MIN_MIB||ram>chrix_ram_max_mib(machine))return nullptr;
@@ -603,6 +754,7 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
         const bool allowElevated=opts&&(opts->flags&1u)!=0;
         const bool gcLargePages=opts&&(opts->flags&2u)!=0;
         const bool standbyMode=opts&&(opts->flags&16u)!=0;
+        s->standbyAvailable=standbyMode?1:0;
         H token;check(!!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token.v),"broker token");
         auto elevation=info(token.v,TokenElevation);
         const bool brokerElevated=((TOKEN_ELEVATION*)elevation.data())->TokenIsElevated!=0;
@@ -740,21 +892,25 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
         check(ResumeThread(th.v)!=DWORD(-1),"resume");jc_bg_start(s.get());return s.release();
     }catch(const std::exception &e){fprintf(stderr,"[broker] launch: %s\n",e.what());return nullptr;}
 }
-extern "C" __declspec(dllexport) int chrix_activate_standby(
-    void *handle,unsigned brokerPid,unsigned ram,
+// Only the pool can select a Session. The two entry points below supply an
+// already pinned broker process and a fixed access mask, never a mask from IPC.
+static int chrix_activate_standby_impl(
+    void *handle,const H &brokerProc,DWORD workerAccess,unsigned ram,
     HANDLE brokerCin,HANDLE brokerCout,HANDLE brokerReq,HANDLE brokerRsp,HANDLE brokerInitrd,HANDLE brokerRamSec,
     const ChrixLaunchOpts *opts,
     uintptr_t *outChildCin,uintptr_t *outChildCout,uintptr_t *outChildReq,uintptr_t *outChildRsp,uintptr_t *outChildInitrd,uintptr_t *outChildRamSec,
     uintptr_t *outBrokerWaitHandle,uintptr_t *outLocalBrokerWaitHandle,uintptr_t *outChildNetWake){
     auto s=(Session*)handle;
-    if(!s||!s->child.v||!brokerPid||ram<CHRIX_RAM_MIN_MIB||ram>chrix_ram_max_mib(s->machine)||!outChildCin||!outChildCout||!outChildReq||!outChildRsp||!outChildInitrd||!outChildRamSec||!outBrokerWaitHandle||!outLocalBrokerWaitHandle)return 0;
+    if(!s||!s->child.v||!brokerProc.v||ram<CHRIX_RAM_MIN_MIB||ram>chrix_ram_max_mib(s->machine)||!outChildCin||!outChildCout||!outChildReq||!outChildRsp||!outChildInitrd||!outChildRamSec||!outBrokerWaitHandle||!outLocalBrokerWaitHandle)return 0;
     try{
+        if(InterlockedExchange(&s->standbyAvailable,0)!=1)return 0;
+        BOOL inJob=FALSE;
+        if(!s->job.v||!s->sid||s->workerElevated||!s->workerPid||GetProcessId(s->child.v)!=s->workerPid||
+           !IsProcessInJob(s->child.v,s->job.v,&inJob)||!inJob||WaitForSingleObject(s->child.v,0)!=WAIT_TIMEOUT)return 0;
         // Strict same-user SID check before duplicating any handles into a pre-warmed AppContainer worker.
-        H selfTok,brokerProc,brokerTok;
+        H selfTok,brokerTok;
         check(!!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&selfTok.v),"pool token");
         auto selfUser=info(selfTok.v,TokenUser);
-        brokerProc.v=OpenProcess(PROCESS_DUP_HANDLE|PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,brokerPid);
-        check(brokerProc.v!=nullptr,"open broker for standby handoff");
         check(!!OpenProcessToken(brokerProc.v,TOKEN_QUERY,&brokerTok.v),"broker token");
         auto brokerUser=info(brokerTok.v,TokenUser);
         check(EqualSid(((TOKEN_USER*)selfUser.data())->User.Sid,((TOKEN_USER*)brokerUser.data())->User.Sid),"cross-user standby claim refused");
@@ -766,7 +922,8 @@ extern "C" __declspec(dllexport) int chrix_activate_standby(
         lim.ProcessMemoryLimit=((SIZE_T)ram+768u)<<20; /* 64-bit MiB->bytes: 8192 MiB = 0x2_0000_0000 */
         check(!!SetInformationJobObject(s->job.v,JobObjectExtendedLimitInformation,&lim,sizeof(lim)),"tighten standby job memory");
 
-        HANDLE cIn=nullptr,cOut=nullptr,cReq=nullptr,cRsp=nullptr,cInitrd=nullptr,cRam=nullptr,cNetWake=nullptr,bWait=nullptr,lWait=nullptr;
+        HANDLE cIn=nullptr,cOut=nullptr,cReq=nullptr,cRsp=nullptr,cInitrd=nullptr,cRam=nullptr,cNetWake=nullptr,bWait=nullptr;
+        H localWait;
         check(!!DuplicateHandle(brokerProc.v,brokerCin,s->child.v,&cIn,0,FALSE,DUPLICATE_SAME_ACCESS),"dup cin");
         check(!!DuplicateHandle(brokerProc.v,brokerCout,s->child.v,&cOut,0,FALSE,DUPLICATE_SAME_ACCESS),"dup cout");
         check(!!DuplicateHandle(brokerProc.v,brokerReq,s->child.v,&cReq,0,FALSE,DUPLICATE_SAME_ACCESS),"dup req");
@@ -784,12 +941,14 @@ extern "C" __declspec(dllexport) int chrix_activate_standby(
         const bool hasNetWake=opts&&opts->size==sizeof(ChrixLaunchOpts);
         if(hasNetWake&&opts->netWakeEvent&&opts->netWakeEvent!=INVALID_HANDLE_VALUE)
             check(!!DuplicateHandle(brokerProc.v,opts->netWakeEvent,s->child.v,&cNetWake,SYNCHRONIZE,FALSE,0),"dup net wake");
-        check(!!DuplicateHandle(GetCurrentProcess(),s->child.v,brokerProc.v,&bWait,SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,0),"dup worker wait handle");
-        check(!!DuplicateHandle(GetCurrentProcess(),brokerProc.v,GetCurrentProcess(),&lWait,SYNCHRONIZE,FALSE,0),"dup local broker wait");
+        check(!!DuplicateHandle(GetCurrentProcess(),brokerProc.v,GetCurrentProcess(),&localWait.v,SYNCHRONIZE,FALSE,0),"dup local broker wait");
 
         if(opts&&(opts->size==sizeof(ChrixLaunchOpts)||opts->size==sizeof(ChrixLaunchOpts)-8||opts->size==sizeof(ChrixLaunchOpts)-24))
             apply_worker_scheduling(brokerProc.v,brokerTok.v,ram,cRam!=nullptr,opts,s);
 
+        // Publish the sole remote handle last. Failure before handoff leaves
+        // only local or Worker-owned handles for the pool to retire.
+        check(!!DuplicateHandle(GetCurrentProcess(),s->child.v,brokerProc.v,&bWait,workerAccess,FALSE,0),"dup worker wait handle");
         *outChildCin=(uintptr_t)cIn;
         *outChildCout=(uintptr_t)cOut;
         *outChildReq=(uintptr_t)cReq;
@@ -797,11 +956,14 @@ extern "C" __declspec(dllexport) int chrix_activate_standby(
         *outChildInitrd=(uintptr_t)cInitrd;
         *outChildRamSec=(uintptr_t)cRam;
         *outBrokerWaitHandle=(uintptr_t)bWait;
-        *outLocalBrokerWaitHandle=(uintptr_t)lWait;
+        *outLocalBrokerWaitHandle=(uintptr_t)localWait.v;
+        localWait.v=nullptr;
         if(outChildNetWake)*outChildNetWake=(uintptr_t)cNetWake;
         return 1;
     }catch(const std::exception &e){fprintf(stderr,"[pool] activate: %s\n",e.what());return 0;}
 }
+#include "live-warm.hpp"
+
 extern "C" __declspec(dllexport) int chrix_query_worker_metrics_ex(void *handle,unsigned long long *affinityOut,unsigned *priorityOut,unsigned *elevatedOut,unsigned *pidOut,unsigned *ioPrioOut,unsigned *wsBoostOut){
     auto s=(Session*)handle;if(!s)return 0;
     if(affinityOut)*affinityOut=s->appliedAffinity;

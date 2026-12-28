@@ -947,6 +947,8 @@ static bool try_warm_pool_boot(
 
 } // namespace
 
+#include "fast-fork.hpp"
+
 bool chrix_try_fast_boot(int argc, wchar_t **argv, int *outExitCode) {
     FastBootArgs args{};
     if (!parse_fast_boot(argc, argv, args)) return false;
