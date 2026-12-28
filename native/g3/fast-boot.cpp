@@ -970,7 +970,8 @@ bool chrix_try_fast_boot(int argc, wchar_t **argv, int *outExitCode) {
 
     maybe_apply_configured_stage_root();
 
-    if (!args.userMode && args.machine == 62 && !env_equals(L"CHRIX_NO_WARM_POOL", L"1")) {
+    if (!args.userMode && args.machine == 62 && !GetEnvironmentVariableW(L"CHRIX_JITCACHE_DIR", nullptr, 0) &&
+        !env_equals(L"CHRIX_NO_WARM_POOL", L"1")) {
         std::wstring pipeName;
         if (!get_env(L"CHRIX_CACHE_PIPE", pipeName) || pipeName.empty()) {
             pipeName = ResidentPipe;

@@ -524,12 +524,25 @@ def main():
             "CHRIX_RUNTIME": str(worker),
             "CHRIX_ASSETS": str(args.assets.resolve()),
             "CHRIX_NO_JITCACHE": "1",
+            "CHRIX_NO_WARM_POOL": "1",
+            "CHRIX_DAEMON_IDLE_SECONDS": "1",
         }
         run_cli(cli, env, "create", "p44diff", "restricted", "--arch", "amd64", "--offline", "--cache", str(share_dir))
         run_cli(cli, env, "slot", "stage", "p44diff", "--cmdline", "chrix.x64-stats=1", "--label", "p44-stats")
         run_cli(cli, env, "slot", "commit", "p44diff")
 
         gst, stats = run_in_guest(cli, env, "p44diff", share_dir, elf.name, td / "boot.log")
+        # Do not race a detached daemon's exclusive home lease at rmtree.
+        lock = td / 'home' / '.chrixd.lock'
+        deadline = time.monotonic() + 10
+        while lock.exists():
+            try:
+                with lock.open('rb'):
+                    break
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.1)
         if gst != nat:
             raise RuntimeError(f"BIT-EXACT MISMATCH!\nNATIVE:\n{nat}\nCHRIX:\n{gst}")
         print(f"PASS P4.4 Live DynJIT Differential Gate: ALL 7 suites (ZERO, WIDTHS/MULTISLICE, OVERLAP, DF1, SMC_REP, FAULT, CALLFOLD) 100% bit-identical to native x86-64! aot={stats.get('aot')}/{stats.get('steps')} aotFb={stats.get('aotFb')} aotPosFb={stats.get('aotPosFb')}")

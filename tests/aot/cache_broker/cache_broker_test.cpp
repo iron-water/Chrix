@@ -22,8 +22,8 @@
  *                          version and a manifest digest stay a strict pair and an unproven
  *                          header can never adopt a proof-bearing record.
  *
- * The test only reads the shared broker header and the two prebuilt DLLs; all outputs go to
- * <exeDir>/<scenario> which is .work/p60/broker when launched through run.ps1.
+ * Each scenario uses its own cache directory under <exeDir>. The Broker also uses
+ * its per-user, integrity-specific DPAPI entropy file in LocalAppData.
  */
 
 #define NOMINMAX
@@ -730,14 +730,15 @@ static void scenario3_identity(Ctx &c) {
     set_cache_dir(dirPlant);
     chrix_jc::PreparedCache pp{};
     chrix_jc::prepare(c.exe, c.onDll, pp);
-    check(pp.seq == 1 && pp.roChildSec != nullptr && pp.roBytes == static_cast<uint32_t>(foreign.size()),
-          "3b prepare exposes structurally valid foreign-identity blob as RO section");
+    check(pp.seq == 1 && !pp.roChildSec && !pp.picChildSec && !pp.roBytes &&
+              pp.prepareReason == chrix_jc::JITC_R_DISCARD_SEAL,
+          "3b structurally valid foreign-identity blob lacks provenance");
     check(fill_miss(pp, {c.pageB}, {{0u, 0u, 0u}}), "3b miss filled (pageB, off 0)");
     TeleSnap idSnap0 = tele_snap();
     chrix_jc::commit(pp);
     TeleSnap idSnap1 = tele_snap();
-    check(tele_delta(idSnap0, idSnap1, chrix_jc::JITC_R_DISCARD_IDENTITY) == 1,
-          "3b commit telemetry: foreign-identity header recorded discard_identity");
+    check(tele_delta(idSnap0, idSnap1, chrix_jc::JITC_R_DISCARD_SEAL) == 1 && pp.carried == 0,
+          "3b merge rejects unsealed foreign header before using its identity");
     names = list_names(dirPlant);
     check(names.size() == 1 && names[0] == cache_name(c.onTag, 2), "3b commit wrote <onTag>-2.bin and GC'd planted -1.bin");
     std::vector<uint8_t> merged;
@@ -778,6 +779,8 @@ static void scenario3_identity(Ctx &c) {
     set_cache_dir(dirRec);
     chrix_jc::PreparedCache pr{};
     chrix_jc::prepare(c.exe, c.onDll, pr);
+    check(!pr.roChildSec && !pr.picChildSec && pr.prepareReason == chrix_jc::JITC_R_DISCARD_SEAL,
+          "3c no section for unsealed foreign record");
     check(fill_miss(pr, {c.pageB}, {{0u, 0u, 0u}}), "3c miss filled (pageB, off 0)");
     chrix_jc::commit(pr);
     std::vector<uint8_t> blob3c;
@@ -886,7 +889,7 @@ static void scenario5_truncated(Ctx &c) {
     }
 
     auto run_case = [&](const wchar_t *sub, const char *label, const std::vector<uint8_t> &planted,
-                        bool expectPrepareAccept) {
+                        uint32_t expectedReason) {
         fs::path dir = c.rundir / sub;
         check(fresh_dir(dir), std::string("5 ") + label + ": fresh dir");
         check(write_all(dir / cache_name(c.onTag, 1), planted.data(), planted.size()),
@@ -894,8 +897,8 @@ static void scenario5_truncated(Ctx &c) {
         set_cache_dir(dir);
         chrix_jc::PreparedCache pc{};
         chrix_jc::prepare(c.exe, c.onDll, pc);
-        check((pc.roChildSec != nullptr) == expectPrepareAccept, std::string("5 ") + label + ": prepare RO-section expectation");
-        if (pc.roChildSec == nullptr) check(pc.roBytes == 0, std::string("5 ") + label + ": roBytes == 0 when rejected");
+        check(!pc.roChildSec && !pc.picChildSec && pc.roBytes == 0, std::string("5 ") + label + ": no cache sections");
+        check(pc.prepareReason == expectedReason, std::string("5 ") + label + ": discard reason");
         check(fill_miss(pc, {c.pageB}, {{0u, 0u, 0u}}), std::string("5 ") + label + ": miss filled");
         chrix_jc::commit(pc);
         auto names = list_names(dir);
@@ -916,7 +919,7 @@ static void scenario5_truncated(Ctx &c) {
 
     // 5a: shorter than JitCacheHdr
     std::vector<uint8_t> t1(valid.begin(), valid.begin() + 40);
-    run_case(L"s5a_hdr_short", "5a <header", t1, false);
+    run_case(L"s5a_hdr_short", "5a <header", t1, chrix_jc::JITC_R_DISCARD_SIZE);
 
     // 5b: truncated in record area, header total_bytes still claims the original size
     std::vector<uint8_t> t2(valid.begin(), valid.end() - 64);
@@ -926,7 +929,7 @@ static void scenario5_truncated(Ctx &c) {
         check(h2.total_bytes != static_cast<uint32_t>(t2.size()), "5b header total_bytes still claims full size");
         check(!chrix_jc::is_valid_cache_blob(t2, c.onTag, h2), "5b header/file-size mismatch rejected by validator");
     }
-    run_case(L"s5b_total_mismatch", "5b header total mismatch", t2, false);
+    run_case(L"s5b_total_mismatch", "5b header total mismatch", t2, chrix_jc::JITC_R_DISCARD_SIZE);
 
     // 5c: record cut, header total_bytes patched to be self-consistent
     std::vector<uint8_t> t3(valid.begin(), valid.end() - 8);
@@ -941,7 +944,7 @@ static void scenario5_truncated(Ctx &c) {
         check(recOff != 0 && jitcache_validate_tpl(t3.data(), h3.recs_off, h3.total_bytes, recOff) == nullptr,
               "5c cut record rejected by jitcache_validate_tpl");
     }
-    run_case(L"s5c_cut_record", "5c cut record", t3, true);
+    run_case(L"s5c_cut_record", "5c cut record", t3, chrix_jc::JITC_R_DISCARD_SEAL);
 }
 
 // ---------------------------------------------------------------- S6 corrupted records
@@ -951,7 +954,7 @@ static void scenario6_bad_records(Ctx &c) {
     uint64_t hA[4];
     std::memcpy(hA, c.shaA, 32);
 
-    auto run_mutation = [&](const wchar_t *sub, const char *label, bool expectPrepareAccept, bool expectHeaderValid,
+    auto run_mutation = [&](const wchar_t *sub, const char *label, bool expectHeaderValid,
                             const std::function<void(std::vector<uint8_t> &, uint32_t, int)> &mutate) {
         fs::path dir = c.rundir / sub;
         check(fresh_dir(dir), std::string("6 ") + label + ": fresh dir");
@@ -980,7 +983,9 @@ static void scenario6_bad_records(Ctx &c) {
         set_cache_dir(dir);
         chrix_jc::PreparedCache pc{};
         chrix_jc::prepare(c.exe, c.onDll, pc);
-        check((pc.roChildSec != nullptr) == expectPrepareAccept, std::string("6 ") + label + ": prepare RO-section expectation");
+        check(!pc.roChildSec && !pc.picChildSec && !pc.roBytes &&
+                  pc.prepareReason == (expectHeaderValid ? chrix_jc::JITC_R_DISCARD_SEAL : chrix_jc::JITC_R_DISCARD_LAYOUT),
+              std::string("6 ") + label + ": no sections and specific discard reason");
         check(fill_miss(pc, {c.pageB}, {{0u, 0u, 0u}}), std::string("6 ") + label + ": miss filled");
         chrix_jc::commit(pc);
         auto names = list_names(dir);
@@ -1000,13 +1005,13 @@ static void scenario6_bad_records(Ctx &c) {
     };
 
     // 6a: stale checksum after a payload byte flip (inside the record, after JitTplHdr)
-    run_mutation(L"s6a_bad_checksum", "6a bad checksum", true, true,
+    run_mutation(L"s6a_bad_checksum", "6a bad checksum", true,
                  [](std::vector<uint8_t> &b, uint32_t recOff, int) {
                      b[recOff + static_cast<uint32_t>(sizeof(JitTplHdr))] ^= 0xFFu;
                  });
 
     // 6b: record page_sha does not match the slot key (checksum recomputed)
-    run_mutation(L"s6b_key_sha", "6b page_sha mismatch", true, true,
+    run_mutation(L"s6b_key_sha", "6b page_sha mismatch", true,
                  [](std::vector<uint8_t> &b, uint32_t recOff, int) {
                      auto *th = reinterpret_cast<JitTplHdr *>(b.data() + recOff);
                      th->page_sha[0] ^= 1ULL;
@@ -1014,7 +1019,7 @@ static void scenario6_bad_records(Ctx &c) {
                  });
 
     // 6c: first entry start_off does not match the slot offset (checksum recomputed)
-    run_mutation(L"s6c_entry_off", "6c entry start_off mismatch", true, true,
+    run_mutation(L"s6c_entry_off", "6c entry start_off mismatch", true,
                  [](std::vector<uint8_t> &b, uint32_t recOff, int) {
                      auto *th = reinterpret_cast<JitTplHdr *>(b.data() + recOff);
                      auto *ents = reinterpret_cast<JitTplEntry *>(th + 1);
@@ -1023,7 +1028,7 @@ static void scenario6_bad_records(Ctx &c) {
                  });
 
     // 6d: record key_flags does not match the slot flags (checksum recomputed)
-    run_mutation(L"s6d_key_flags", "6d key_flags mismatch", true, true,
+    run_mutation(L"s6d_key_flags", "6d key_flags mismatch", true,
                  [](std::vector<uint8_t> &b, uint32_t recOff, int) {
                      auto *th = reinterpret_cast<JitTplHdr *>(b.data() + recOff);
                      th->key_flags = 1;
@@ -1031,7 +1036,7 @@ static void scenario6_bad_records(Ctx &c) {
                  });
 
     // 6e: record carries a foreign rule identity (checksum recomputed)
-    run_mutation(L"s6e_rec_identity", "6e record identity mismatch", true, true,
+    run_mutation(L"s6e_rec_identity", "6e record identity mismatch", true,
                  [&c](std::vector<uint8_t> &b, uint32_t recOff, int) {
                      auto *th = reinterpret_cast<JitTplHdr *>(b.data() + recOff);
                      th->identity = c.offId;
@@ -1039,14 +1044,14 @@ static void scenario6_bad_records(Ctx &c) {
                  });
 
     // 6f: slot rec_off misaligned
-    run_mutation(L"s6f_slot_misaligned", "6f slot rec_off misaligned", true, true,
+    run_mutation(L"s6f_slot_misaligned", "6f slot rec_off misaligned", true,
                  [](std::vector<uint8_t> &b, uint32_t, int slotIdx) {
                      auto *slots = reinterpret_cast<JitCacheSlot *>(b.data() + sizeof(JitCacheHdr));
                      slots[slotIdx].rec_off += 4u;
                  });
 
     // 6g: slot rec_off out of range
-    run_mutation(L"s6g_slot_oob", "6g slot rec_off out of range", true, true,
+    run_mutation(L"s6g_slot_oob", "6g slot rec_off out of range", true,
                  [](std::vector<uint8_t> &b, uint32_t, int slotIdx) {
                      JitCacheHdr h{};
                      std::memcpy(&h, b.data(), sizeof(h));
@@ -1055,21 +1060,21 @@ static void scenario6_bad_records(Ctx &c) {
                  });
 
     // 6h: forged header n_records > n_slots
-    run_mutation(L"s6h_hdr_nrecords", "6h forged header n_records", false, false,
+    run_mutation(L"s6h_hdr_nrecords", "6h forged header n_records", false,
                  [](std::vector<uint8_t> &b, uint32_t, int) {
                      auto *hdr = reinterpret_cast<JitCacheHdr *>(b.data());
                      hdr->n_records = hdr->n_slots + 1u;
                  });
 
     // 6i: forged header recs_off unaligned
-    run_mutation(L"s6i_hdr_recs_off", "6i forged header recs_off", false, false,
+    run_mutation(L"s6i_hdr_recs_off", "6i forged header recs_off", false,
                  [](std::vector<uint8_t> &b, uint32_t, int) {
                      auto *hdr = reinterpret_cast<JitCacheHdr *>(b.data());
                      hdr->recs_off += 4u;
                  });
 
     // 6j: slot flags carry unknown ISA capability bits
-    run_mutation(L"s6j_slot_flags", "6j slot flags out of range", true, true,
+    run_mutation(L"s6j_slot_flags", "6j slot flags out of range", true,
                  [](std::vector<uint8_t> &b, uint32_t, int slotIdx) {
                      auto *slots = reinterpret_cast<JitCacheSlot *>(b.data() + sizeof(JitCacheHdr));
                      slots[slotIdx].flags = 0x10;
@@ -1172,6 +1177,14 @@ static void scenario7_vcpu(Ctx &c) {
               tele_delta(s6, s7, chrix_jc::JITC_R_HIT_CACHE) == 0,
           "1-vCPU prepare records cold_no_cache for foreign-vCPU dir");
     SetEnvironmentVariableW(L"CHRIX_JITCACHE_VCPUS", L"2");
+    chrix_jc::PreparedCache incomplete{};
+    chrix_jc::prepare(c.exe, c.onDll, incomplete);
+    check(!incomplete.roChildSec && !incomplete.picChildSec && incomplete.prepareReason == chrix_jc::JITC_R_DISCARD_SEAL,
+          "7b matching vCPU and bin alone cannot establish provenance");
+    chrix_jc::commit(incomplete);
+    const chrix_jc::Sidecars src(dir / cache_name(tags[2], 1)), dst(dir2 / cache_name(tags[2], 1));
+    check(fs::create_directory(dst.dir) && fs::copy_file(src.seal, dst.seal) &&
+              (!fs::exists(src.pic) || fs::copy_file(src.pic, dst.pic)), "7b transfer authenticated generation");
     TeleSnap s8 = tele_snap();
     chrix_jc::PreparedCache p4{};
     chrix_jc::prepare(c.exe, c.onDll, p4);
@@ -1327,7 +1340,7 @@ static void scenario9_reasons(Ctx &c) {
     uint64_t hA[4];
     std::memcpy(hA, c.shaA, 32);
 
-    // 9a: old slot with an out-of-range page offset is discarded with discard_slot
+    // 9a: test the broken slot directly, then require rejection before merge.
     {
         fs::path dir = c.rundir / L"s9a_slot_off";
         check(fresh_dir(dir), "9a fresh dir");
@@ -1346,15 +1359,20 @@ static void scenario9_reasons(Ctx &c) {
             set_cache_dir(dir);
             chrix_jc::PreparedCache pc{};
             chrix_jc::prepare(c.exe, c.onDll, pc);
-            check(pc.roChildSec != nullptr, "9a header-valid blob exposed RO (slot checked at merge)");
+            unsigned status = JITC_OK;
+            check(!jitcache_lookup_checked(blob.data(), static_cast<uint32_t>(blob.size()), c.onTag, c.shaA, 0, 0, &status) &&
+                      status == JITC_KEY_MISS, "9a out-of-range slot cannot match the original key");
+            check(!pc.roChildSec && !pc.picChildSec && pc.prepareReason == chrix_jc::JITC_R_DISCARD_SEAL,
+                  "9a unsealed slot table rejected");
             check(fill_miss(pc, {c.pageB}, {{0u, 0u, 0u}}), "9a miss filled (pageB, off 0)");
             TeleSnap t0 = tele_snap();
             chrix_jc::commit(pc);
             TeleSnap t1 = tele_snap();
-            check(tele_delta(t0, t1, chrix_jc::JITC_R_DISCARD_SLOT) == 1,
-                  "9a commit telemetry: out-of-range slot recorded discard_slot");
-            check(pc.discarded == 1 && pc.compiled == 1 && pc.carried == 0,
-                  "9a session counters: 1 discarded, 1 compiled");
+            check(tele_delta(t0, t1, chrix_jc::JITC_R_DISCARD_SEAL) == 1 &&
+                      tele_delta(t0, t1, chrix_jc::JITC_R_DISCARD_SLOT) == 0,
+                  "9a merge rejects the seal before scanning slots");
+            check(pc.discarded == 0 && pc.compiled == 1 && pc.carried == 0,
+                  "9a untrusted slots never enter record counters");
             std::vector<uint8_t> merged;
             check(read_all(dir / cache_name(c.onTag, 2), merged), "9a merged blob written as <onTag>-2.bin");
             JitCacheHdr mh{};
@@ -1425,7 +1443,7 @@ static void scenario9_reasons(Ctx &c) {
               "9d merged blob holds exactly one record for the duplicated key");
     }
 
-    // 9e: record whose key does not match its slot is discarded with discard_record_key
+    // 9e: validate a key mismatch separately from the Broker provenance gate.
     {
         fs::path dir = c.rundir / L"s9e_rec_key";
         check(fresh_dir(dir), "9e fresh dir");
@@ -1438,16 +1456,22 @@ static void scenario9_reasons(Ctx &c) {
         th->page_sha[0] ^= 1ULL;
         th->checksum = jitc_checksum(th);
         std::vector<uint8_t> blob = build_blob(c.onTag, c.onId, std::vector<RecSpec>{rs}, CHRIX_JITCACHE_VER);
+        unsigned status = JITC_OK;
+        check(!jitcache_lookup_checked(blob.data(), static_cast<uint32_t>(blob.size()), c.onTag, c.shaA, 0, 0, &status) &&
+                  status == JITC_RECORD, "9e valid checksum cannot hide a record key mismatch");
         check(write_all(dir / cache_name(c.onTag, 1), blob.data(), blob.size()), "9e plant <onTag>-1.bin");
         set_cache_dir(dir);
         chrix_jc::PreparedCache pc{};
         chrix_jc::prepare(c.exe, c.onDll, pc);
+        check(!pc.roChildSec && !pc.picChildSec && pc.prepareReason == chrix_jc::JITC_R_DISCARD_SEAL,
+              "9e unsealed key mismatch rejected");
         check(fill_miss(pc, {c.pageB}, {{0u, 0u, 0u}}), "9e miss filled (pageB, off 0)");
         TeleSnap t0 = tele_snap();
         chrix_jc::commit(pc);
         TeleSnap t1 = tele_snap();
-        check(tele_delta(t0, t1, chrix_jc::JITC_R_DISCARD_RECORD_KEY) == 1,
-              "9e telemetry: key-mismatched record recorded discard_record_key");
+        check(tele_delta(t0, t1, chrix_jc::JITC_R_DISCARD_SEAL) == 1 &&
+                  tele_delta(t0, t1, chrix_jc::JITC_R_DISCARD_RECORD_KEY) == 0 && !pc.carried,
+              "9e merge rejects unsealed bytes before record key checks");
         std::vector<uint8_t> merged;
         check(read_all(dir / cache_name(c.onTag, 2), merged), "9e merged blob written");
         JitCacheHdr mh{};

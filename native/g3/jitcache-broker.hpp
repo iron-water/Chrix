@@ -2,6 +2,16 @@
 #pragma once
 
 #include <windows.h>
+#include <aclapi.h>
+#include <bcrypt.h>
+#include <dpapi.h>
+#include <sddl.h>
+#include <shlobj.h>
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "shell32.lib")
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -52,6 +62,8 @@ enum JitcReason : uint32_t {
     JITC_R_NO_CHANGE,           /* commit: miss entries yielded no new record */
     JITC_R_WRITE_OK,            /* commit: merged blob written and old seq GC'd */
     JITC_R_WRITE_FAILED,        /* commit: mutex/write/rename failed */
+    JITC_R_DISCARD_SEAL,        /* no authenticated template bytes for this broker */
+    JITC_R_DISCARD_PIC,         /* private materialization remains available */
     JITC_R_COUNT
 };
 
@@ -82,6 +94,8 @@ static inline const char *jitc_reason_name(uint32_t reason) {
         case JITC_R_NO_CHANGE: return "no_change";
         case JITC_R_WRITE_OK: return "write_ok";
         case JITC_R_WRITE_FAILED: return "write_failed";
+        case JITC_R_DISCARD_SEAL: return "discard_seal";
+        case JITC_R_DISCARD_PIC: return "discard_pic";
         default: return "none";
     }
 }
@@ -143,6 +157,8 @@ struct KeyHash {
 struct PreparedCache {
     HANDLE roChildSec = nullptr; /* inherited SECTION_MAP_READ only */
     uint32_t roBytes  = 0;
+    HANDLE picChildSec = nullptr; /* inherited SECTION_MAP_EXECUTE | SECTION_MAP_READ | SECTION_QUERY */
+    HANDLE roPin = nullptr, picPin = nullptr; /* Broker-only, deny writers until Worker exits */
     HANDLE missSec    = nullptr; /* inherited RW miss buffer */
     void  *missView   = nullptr; /* Broker RW view of missSec */
     uint64_t buildTag = 0;       /* expected tag = f(AOT bytes, trusted vCPU count) */
@@ -153,6 +169,7 @@ struct PreparedCache {
     /* vCPU isolation + per-session decision telemetry (never part of the cache ABI). */
     uint32_t vcpus = 0;
     uint64_t aotTag = 0;
+    uint8_t aotSha[32]{}; /* bind the seal to the complete staged compiler image */
     uint32_t prepareReason = JITC_R_NONE;
     uint32_t commitReason = JITC_R_NONE;
     uint64_t carried = 0;
@@ -168,21 +185,61 @@ static inline std::wstring hex64(uint64_t v) {
     return s;
 }
 
-static inline uint64_t compute_aot_build_tag(const std::filesystem::path &aotPath) {
-    HANDLE h = CreateFileW(aotPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-    uint64_t fnv = 0xCBF29CE484222325ULL ^ static_cast<uint64_t>(CHRIX_JITCACHE_VER);
-    std::vector<uint8_t> buf(65536);
-    DWORD got = 0;
-    while (ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr) && got > 0) {
-        const uint8_t *p = buf.data();
-        for (DWORD i = 0; i < got; ++i) {
-            fnv ^= p[i];
-            fnv *= 0x100000001B3ULL;
-        }
+struct CacheHandle {
+    HANDLE h = nullptr;
+    CacheHandle() = default;
+    CacheHandle(const CacheHandle &) = delete;
+    CacheHandle &operator=(const CacheHandle &) = delete;
+    ~CacheHandle() { close(); }
+    HANDLE release() { HANDLE v = h; h = nullptr; return v; }
+    void close() { if (h && h != INVALID_HANDLE_VALUE) CloseHandle(release()); }
+};
+
+static inline bool sha256(const uint8_t *data, uint32_t bytes, uint8_t (&digest)[32]) {
+    return BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, const_cast<PUCHAR>(data), bytes, digest, 32) >= 0;
+}
+
+/* All cache inputs are ordinary single-link files. Deny writers throughout the hash,
+ * section creation and use. DELETE sharing lets a later generation retire the name
+ * while the original file object remains pinned by the live session. */
+struct MappedRo {
+    CacheHandle file, mapping;
+    const uint8_t *view = nullptr;
+    uint32_t size = 0;
+    void unmap() {
+        if (view) { UnmapViewOfFile(view); view = nullptr; }
+        mapping.close();
     }
-    CloseHandle(h);
+    void close() { unmap(); file.close(); }
+    ~MappedRo() { close(); }
+    uint32_t open(const std::wstring &path, DWORD access = GENERIC_READ,
+                  uint32_t minBytes = sizeof(JitCacheHdr), uint32_t maxBytes = CHRIX_JITCACHE_MAX_BYTES,
+                  bool compiler = false) {
+        file.h = CreateFileW(path.c_str(), access, compiler ? FILE_SHARE_READ : FILE_SHARE_READ | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (file.h == INVALID_HANDLE_VALUE || GetFileType(file.h) != FILE_TYPE_DISK ||
+            !GetFileInformationByHandle(file.h, &info) || (!compiler && info.nNumberOfLinks != 1) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return JITC_R_DISCARD_IO;
+        size = info.nFileSizeLow;
+        if (info.nFileSizeHigh || size < minBytes || size > maxBytes) return JITC_R_DISCARD_SIZE;
+        mapping.h = CreateFileMappingW(file.h, nullptr, PAGE_READONLY, 0, size, nullptr);
+        if (!mapping.h) return JITC_R_DISCARD_IO;
+        view = static_cast<const uint8_t *>(MapViewOfFile(mapping.h, FILE_MAP_READ, 0, 0, size));
+        return view ? JITC_R_NONE : JITC_R_DISCARD_IO;
+    }
+    bool matches(const uint8_t (&expected)[32]) const {
+        uint8_t digest[32];
+        return sha256(view, size, digest) && std::memcmp(expected, digest, sizeof(digest)) == 0;
+    }
+};
+
+static inline uint64_t compute_aot_build_tag(const std::filesystem::path &aotPath, uint8_t (*digest)[32] = nullptr) {
+    MappedRo image;
+    if (image.open(aotPath.wstring(), GENERIC_READ, 1, UINT32_MAX, true) != JITC_R_NONE ||
+        (digest && !sha256(image.view, image.size, *digest))) return 0;
+    uint64_t fnv = 0xCBF29CE484222325ULL ^ static_cast<uint64_t>(CHRIX_JITCACHE_VER);
+    for (uint32_t i = 0; i < image.size; ++i) fnv = (fnv ^ image.view[i]) * 0x100000001B3ULL;
     return fnv ? fnv : 1ULL;
 }
 
@@ -252,30 +309,6 @@ static inline std::filesystem::path resolve_jitcache_dir() {
     return {};
 }
 
-static inline bool read_file_bounded(const std::wstring &path, std::vector<uint8_t> &out, uint32_t maxBytes) {
-    out.clear();
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER sz{};
-    bool ok = GetFileSizeEx(h, &sz) && sz.QuadPart >= static_cast<LONGLONG>(sizeof(JitCacheHdr)) &&
-              sz.QuadPart <= static_cast<LONGLONG>(maxBytes);
-    if (ok) {
-        out.resize(static_cast<size_t>(sz.QuadPart));
-        size_t off = 0;
-        while (off < out.size()) {
-            DWORD want = static_cast<DWORD>((std::min<size_t>)(1u << 20, out.size() - off));
-            DWORD got = 0;
-            if (!ReadFile(h, out.data() + off, want, &got, nullptr) || got == 0) { ok = false; break; }
-            off += got;
-        }
-        if (off != out.size()) ok = false;
-    }
-    CloseHandle(h);
-    if (!ok) out.clear();
-    return ok;
-}
-
 static inline bool is_valid_cache_hdr(const JitCacheHdr &hdr, uint64_t fileSize, uint64_t expectedTag) {
     return jitc_check_header(&hdr, fileSize, expectedTag) == JITC_OK;
 }
@@ -324,6 +357,150 @@ static inline void find_latest_cache(const std::filesystem::path &dir, uint64_t 
     }
 }
 
+/* One authenticated generation, leaving the v2 .bin ABI intact. The .bin rename is
+ * the publication point. A missing/damaged .pic cannot affect private templates. */
+struct Sidecars {
+    std::filesystem::path dir, pic, seal;
+    explicit Sidecars(const std::filesystem::path &bin) : dir(bin.parent_path() / L"sealed"),
+        pic(dir / (bin.stem().wstring() + L".pic")), seal(dir / (bin.stem().wstring() + L".seal")) {}
+};
+
+struct CacheSeal {
+    uint32_t magic = 0x53434a43u, format = 2, version = CHRIX_JITCACHE_VER, vcpus = 0;
+    uint64_t tag = 0, seq = 0;
+    uint32_t bytes = 0, picBytes = 0;
+    uint64_t sealBytes = 0;
+    uint8_t aotSha[32]{}, binSha[32]{}, picSha[32]{};
+};
+static_assert(sizeof(CacheSeal) == 144);
+
+/* DPAPI alone scopes protection to the account. An AppContainer and an elevated
+ * broker may share that account. Mix in a 256-bit Broker secret from a fixed local
+ * known folder, independent of the configurable cache directory and Worker stage.
+ * Check the owner, protected one-principal DACL and mandatory no-read/write-up label
+ * on the opened object before using any bytes. Never adopt a weaker key or ACL. */
+struct SealSecret {
+    BYTE bytes[32]{};
+    ~SealSecret() { SecureZeroMemory(bytes, sizeof(bytes)); }
+
+    static bool same_ace(PACL actual, PACL expected) {
+        void *a = nullptr, *b = nullptr;
+        if (!actual || !expected || actual->AceCount != 1 || expected->AceCount != 1 ||
+            !GetAce(actual, 0, &a) || !GetAce(expected, 0, &b)) return false;
+        const auto size = static_cast<ACE_HEADER *>(b)->AceSize;
+        return static_cast<ACE_HEADER *>(a)->AceSize == size && std::memcmp(a, b, size) == 0;
+    }
+    static bool secure_file(HANDLE file, PSECURITY_DESCRIPTOR expected) {
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (GetFileType(file) != FILE_TYPE_DISK || !GetFileInformationByHandle(file, &info) ||
+            info.nNumberOfLinks != 1 || info.nFileSizeHigh || info.nFileSizeLow != 32 ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
+        PSID owner = nullptr, want = nullptr;
+        PACL dacl = nullptr, label = nullptr, wantDacl = nullptr, wantLabel = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+                            LABEL_SECURITY_INFORMATION, &owner, nullptr, &dacl, &label, &sd) != ERROR_SUCCESS) return false;
+        SECURITY_DESCRIPTOR_CONTROL control{};
+        DWORD revision = 0;
+        BOOL present = FALSE, def = FALSE;
+        bool ok = GetSecurityDescriptorControl(sd, &control, &revision) && (control & SE_DACL_PROTECTED) &&
+            GetSecurityDescriptorOwner(expected, &want, &def) && owner && want && EqualSid(owner, want) &&
+            GetSecurityDescriptorDacl(expected, &present, &wantDacl, &def) && same_ace(dacl, wantDacl) &&
+            GetSecurityDescriptorSacl(expected, &present, &wantLabel, &def) && same_ace(label, wantLabel);
+        LocalFree(sd);
+        return ok;
+    }
+    bool load(bool create) {
+        CacheHandle token;
+        TOKEN_ELEVATION elevation{};
+        DWORD n = 0;
+        alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token.h) ||
+            !GetTokenInformation(token.h, TokenElevation, &elevation, sizeof(elevation), &n) ||
+            !GetTokenInformation(token.h, TokenUser, user, sizeof(user), &n)) return false;
+        const bool high = elevation.TokenIsElevated != 0;
+        LPWSTR sid = nullptr;
+        if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER *>(user)->User.Sid, &sid)) return false;
+        std::wstring principal = high ? L"BA" : sid;
+        LocalFree(sid);
+        std::wstring spec = L"O:" + principal + L"D:P(A;;FA;;;" + principal + L")S:(ML;;NWNR;;;" + (high ? L"HI)" : L"ME)");
+        PWSTR base = nullptr;
+        if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base))) return false;
+        const auto dir = std::filesystem::path(base) / L"Chrix";
+        CoTaskMemFree(base);
+        const auto path = dir / (high ? L"jitcache-high-v1.key" : L"jitcache-medium-v1.key");
+        if (GetDriveTypeW(dir.root_path().c_str()) != DRIVE_FIXED) return false;
+        if (create && !CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
+        if (GetFileAttributesW(dir.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) return false;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(spec.c_str(), SDDL_REVISION_1, &sd, nullptr)) return false;
+        SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+        CacheHandle file;
+        auto open = [&]() {
+            return CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        };
+        file.h = open();
+        if (file.h == INVALID_HANDLE_VALUE && create && GetLastError() == ERROR_FILE_NOT_FOUND) {
+            CacheHandle writer;
+            writer.h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, &sa, CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (writer.h != INVALID_HANDLE_VALUE) {
+                if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0 ||
+                    !WriteFile(writer.h, bytes, sizeof(bytes), &n, nullptr) || n != sizeof(bytes) || !FlushFileBuffers(writer.h)) {
+                    LocalFree(sd);
+                    return false;
+                }
+                writer.close();
+            }
+            file.h = open();
+        }
+        bool ok = file.h != INVALID_HANDLE_VALUE && secure_file(file.h, sd) &&
+                  ReadFile(file.h, bytes, sizeof(bytes), &n, nullptr) && n == sizeof(bytes);
+        LocalFree(sd);
+        return ok;
+    }
+};
+
+static inline bool read_seal(const std::filesystem::path &path, CacheSeal &seal) {
+    MappedRo blob;
+    SealSecret secret;
+    if (blob.open(path.wstring(), GENERIC_READ, 1, 4096) != JITC_R_NONE || !secret.load(false)) return false;
+    DATA_BLOB cipher{blob.size, const_cast<BYTE *>(blob.view)}, plain{}, entropy{sizeof(secret.bytes), secret.bytes};
+    if (!CryptUnprotectData(&cipher, nullptr, &entropy, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &plain)) return false;
+    bool ok = plain.cbData == sizeof(seal);
+    if (ok) std::memcpy(&seal, plain.pbData, sizeof(seal));
+    LocalFree(plain.pbData);
+    return ok && seal.sealBytes == blob.size;
+}
+
+static inline uint32_t open_authenticated(const std::wstring &path, const PreparedCache &jc, uint64_t seq,
+                                          MappedRo &bin, JitCacheHdr &hdr, CacheSeal &seal) {
+    const uint32_t reason = bin.open(path);
+    if (reason != JITC_R_NONE) return reason;
+    std::memcpy(&hdr, bin.view, sizeof(hdr));
+    unsigned rc = jitc_check_header(&hdr, bin.size, jc.buildTag);
+    if (rc != JITC_OK) return jitc_reason_for_status(rc);
+    if (!read_seal(Sidecars(path).seal, seal) || seal.magic != CacheSeal{}.magic || seal.format != CacheSeal{}.format ||
+        seal.version != hdr.version || seal.tag != jc.buildTag || seal.vcpus != jc.vcpus || seal.seq != seq ||
+        seal.bytes != hdr.total_bytes || (seal.picBytes && seal.picBytes != seal.bytes) ||
+        std::memcmp(seal.aotSha, jc.aotSha, sizeof(seal.aotSha)) != 0 || !bin.matches(seal.binSha)) return JITC_R_DISCARD_SEAL;
+    return JITC_R_NONE;
+}
+
+static inline bool attach_pic(const std::filesystem::path &path, const CacheSeal &seal, PreparedCache &jc) {
+    MappedRo pic;
+    if (pic.open(path.wstring(), GENERIC_READ | GENERIC_EXECUTE, seal.picBytes, seal.picBytes) != JITC_R_NONE ||
+        !pic.matches(seal.picSha)) return false;
+    pic.unmap(); /* End verification view before creating the sole RX section on the pinned file. */
+    CacheHandle rx, child;
+    rx.h = CreateFileMappingW(pic.file.h, nullptr, PAGE_EXECUTE_READ, 0, seal.picBytes, nullptr);
+    if (!rx.h || !DuplicateHandle(GetCurrentProcess(), rx.h, GetCurrentProcess(), &child.h,
+                                  SECTION_MAP_EXECUTE | SECTION_MAP_READ | SECTION_QUERY, TRUE, 0)) return false;
+    jc.picChildSec = child.release();
+    jc.picPin = pic.file.release();
+    return true;
+}
+
 static inline void gc_old_caches(const std::filesystem::path &dir, uint64_t tag, uint64_t keepSeq) {
     std::wstring prefix = hex64(tag) + L"-";
     std::error_code ec;
@@ -335,9 +512,121 @@ static inline void gc_old_caches(const std::filesystem::path &dir, uint64_t tag,
         if (fn.compare(fn.size() - 4, 4, L".bin") != 0) continue;
         std::wstring numStr = fn.substr(prefix.size(), fn.size() - prefix.size() - 4);
         uint64_t seq = 0;
-        if (!jitcache_parse_seq(numStr, seq) || seq == keepSeq) continue;
-        DeleteFileW(ent.path().c_str()); /* Fails harmlessly if still file-mapped by an active VM. */
+        if (!jitcache_parse_seq(numStr, seq) || seq >= keepSeq) continue;
+        if (DeleteFileW(ent.path().c_str())) {
+            Sidecars side(ent.path());
+            DeleteFileW(side.seal.c_str());
+            DeleteFileW(side.pic.c_str());
+        }
     }
+}
+
+struct StagedFile {
+    std::wstring name;
+    MappedRo pin;
+    ~StagedFile() { if (!name.empty()) DeleteFileW(name.c_str()); }
+    bool write(const std::filesystem::path &dest, const std::wstring &suffix, const BYTE *data, DWORD size) {
+        std::wstring tmp = dest.wstring() + suffix;
+        CacheHandle writer;
+        writer.h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (writer.h == INVALID_HANDLE_VALUE) return false;
+        name.swap(tmp);
+        DWORD written = 0;
+        return WriteFile(writer.h, data, size, &written, nullptr) && written == size && FlushFileBuffers(writer.h);
+    }
+    bool stage(const std::filesystem::path &dest, const std::wstring &suffix, const std::vector<uint8_t> &bytes,
+               uint8_t (&trustedSha)[32]) {
+        /* Only seal hashes of Broker memory. The writer closes before we check the
+         * disk object and deny further writes through publication. */
+        const DWORD count = static_cast<DWORD>(bytes.size());
+        return sha256(bytes.data(), count, trustedSha) && write(dest, suffix, bytes.data(), count) &&
+               pin.open(name, GENERIC_READ, count, count) == JITC_R_NONE && pin.matches(trustedSha);
+    }
+    bool publish(const std::filesystem::path &dest, DWORD flags) {
+        if (!MoveFileExW(name.c_str(), dest.c_str(), flags)) return false;
+        name.clear();
+        return true;
+    }
+};
+
+/* Reuse the already serialized private buffer for the separate code-only image.
+ * Records are packed consecutively by the Broker. Keep only zero-relocation code
+ * at its original offset. Neither slot keys nor page rings are executable. */
+static inline bool extract_pic(std::vector<uint8_t> &blob, bool &any) {
+    const JitCacheHdr hdr = *reinterpret_cast<const JitCacheHdr *>(blob.data());
+    uint32_t pos = hdr.recs_off;
+    std::memset(blob.data(), 0xcc, pos);
+    any = false;
+    for (uint32_t i = 0; i < hdr.n_records; ++i) {
+        const JitTplHdr *th = jitcache_validate_tpl(blob.data(), hdr.recs_off, hdr.total_bytes, pos);
+        if (!th || !jitc_identity_equal(&th->identity, &hdr.identity)) return false;
+        const uint32_t end = pos + th->rec_bytes;
+        if (!th->n_relocs) {
+            const uint32_t start = pos + static_cast<uint32_t>(sizeof(*th) + th->n_entries * sizeof(JitTplEntry));
+            const uint32_t stop = start + th->code_len;
+            std::memset(blob.data() + pos, 0xcc, start - pos);
+            std::memset(blob.data() + stop, 0xcc, end - stop);
+            any = true;
+        } else {
+            std::memset(blob.data() + pos, 0xcc, end - pos);
+        }
+        pos = end;
+    }
+    return pos == blob.size();
+}
+
+static inline bool publish_generation(const PreparedCache &jc, uint64_t seq, std::vector<uint8_t> &blob) {
+    if (!seq || seq > 9999999999999999999ULL) return false;
+    const auto bin = std::filesystem::path(jc.cacheDir) / (hex64(jc.buildTag) + L"-" + std::to_wstring(seq) + L".bin");
+    const Sidecars side(bin);
+    if (!CreateDirectoryW(side.dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
+    CacheHandle folder, claim;
+    folder.h = CreateFileW(side.dir.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (folder.h == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(folder.h, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != FILE_ATTRIBUTE_DIRECTORY) return false;
+    /* The named mutex is session-local. Exclude competing sessions publishing
+     * the same sequence and never replace a committed generation. */
+    claim.h = CreateFileW((side.seal.wstring() + L".lock").c_str(), DELETE, 0, nullptr, CREATE_NEW,
+                          FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (claim.h == INVALID_HANDLE_VALUE || GetFileAttributesW(bin.c_str()) != INVALID_FILE_ATTRIBUTES ||
+        GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+    SealSecret secret;
+    uint64_t nonce = 0;
+    if (!secret.load(true) || BCryptGenRandom(nullptr, reinterpret_cast<BYTE *>(&nonce), sizeof(nonce),
+                                             BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return false;
+    const auto suffix = L".tmp." + hex64(nonce);
+    CacheSeal seal{};
+    seal.tag = jc.buildTag;
+    seal.vcpus = jc.vcpus;
+    seal.seq = seq;
+    seal.bytes = static_cast<uint32_t>(blob.size());
+    std::memcpy(seal.aotSha, jc.aotSha, sizeof(seal.aotSha));
+    StagedFile data, pic, proof;
+    bool any = false;
+    if (!data.stage(bin, suffix, blob, seal.binSha) || !extract_pic(blob, any)) return false;
+    if (any) {
+        if (!pic.stage(side.pic, suffix, blob, seal.picSha)) return false;
+        seal.picBytes = seal.bytes;
+    }
+    DATA_BLOB plain{sizeof(seal), reinterpret_cast<BYTE *>(&seal)}, entropy{sizeof(secret.bytes), secret.bytes}, cipher{};
+    // DPAPI accepts a complete envelope with trailing garbage. Measure once and
+    // authenticate the exact envelope length inside the final protected payload.
+    auto protect = [&]() {
+        return CryptProtectData(&plain, L"Chrix jitcache", &entropy, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &cipher);
+    };
+    if (!protect()) return false;
+    seal.sealBytes = cipher.cbData;
+    LocalFree(cipher.pbData);
+    cipher = {};
+    if (!seal.sealBytes || seal.sealBytes > 4096 || !protect()) return false;
+    bool ok = cipher.cbData == seal.sealBytes && proof.write(side.seal, suffix, cipher.pbData, cipher.cbData);
+    LocalFree(cipher.pbData);
+    if (!ok || (any && !pic.publish(side.pic, MOVEFILE_REPLACE_EXISTING)) ||
+        !proof.publish(side.seal, MOVEFILE_REPLACE_EXISTING) || !data.publish(bin, 0)) return false;
+    gc_old_caches(jc.cacheDir, jc.buildTag, seq);
+    return true;
 }
 
 /* vcpus == 0 resolves the trusted broker configuration (CHRIX_JITCACHE_VCPUS, default 1);
@@ -376,7 +665,7 @@ static inline void prepare(const std::filesystem::path &workerExe, const std::fi
         jitc_note(JITC_R_DISCARD_AOT);
         return;
     }
-    uint64_t aotTag = compute_aot_build_tag(aot);
+    uint64_t aotTag = compute_aot_build_tag(aot, &out.aotSha);
     if (aotTag == 0) {
         out.prepareReason = JITC_R_DISCARD_AOT;
         jitc_note(JITC_R_DISCARD_AOT);
@@ -403,56 +692,30 @@ static inline void prepare(const std::filesystem::path &workerExe, const std::fi
     out.aotPath = aot.wstring();
     find_latest_cache(dir, tag, out.cachePath, out.seq);
 
-    /* Zero-copy PAGE_READONLY file section (demand-paged directly from Windows page cache, duplicated SECTION_MAP_READ for Worker). */
     if (out.cachePath.empty()) {
         out.prepareReason = JITC_R_COLD_NO_CACHE;
-        jitc_note(JITC_R_COLD_NO_CACHE);
     } else {
-        bool accepted = false;
-        uint32_t discardReason = JITC_R_DISCARD_IO;
-        HANDLE hf = CreateFileW(out.cachePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
-                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (hf != INVALID_HANDLE_VALUE) {
-            LARGE_INTEGER sz{};
-            JitCacheHdr hdr{};
-            DWORD got = 0;
-            if (!GetFileSizeEx(hf, &sz)) {
-                discardReason = JITC_R_DISCARD_IO;
-            } else if (sz.QuadPart < static_cast<LONGLONG>(sizeof(JitCacheHdr)) ||
-                       sz.QuadPart > static_cast<LONGLONG>(CHRIX_JITCACHE_MAX_BYTES)) {
-                discardReason = JITC_R_DISCARD_SIZE;
-            } else if (!ReadFile(hf, &hdr, sizeof(hdr), &got, nullptr) || got != sizeof(hdr)) {
-                discardReason = JITC_R_DISCARD_IO;
+        MappedRo bin;
+        JitCacheHdr hdr{};
+        CacheSeal seal{};
+        out.prepareReason = open_authenticated(out.cachePath, out, out.seq, bin, hdr, seal);
+        if (out.prepareReason == JITC_R_NONE) {
+            CacheHandle child;
+            if (!DuplicateHandle(GetCurrentProcess(), bin.mapping.h, GetCurrentProcess(), &child.h,
+                                 SECTION_MAP_READ | SECTION_QUERY, TRUE, 0)) {
+                out.prepareReason = JITC_R_DISCARD_IO;
             } else {
-                unsigned rc = jitc_check_header(&hdr, static_cast<uint64_t>(sz.QuadPart), tag);
-                if (rc != JITC_OK) {
-                    discardReason = jitc_reason_for_status(rc);
-                } else if (!jitc_identity_valid(&hdr.identity)) {
-                    discardReason = JITC_R_DISCARD_IDENTITY;
-                } else {
-                    HANDLE hMap = CreateFileMappingW(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
-                    if (hMap) {
-                        HANDLE hRoChild = nullptr;
-                        if (DuplicateHandle(GetCurrentProcess(), hMap, GetCurrentProcess(), &hRoChild,
-                                            SECTION_MAP_READ | SECTION_QUERY, TRUE, 0)) {
-                            out.roChildSec = hRoChild;
-                            out.roBytes = static_cast<uint32_t>(sz.QuadPart);
-                            accepted = true;
-                        }
-                        CloseHandle(hMap);
-                    }
-                }
+                out.roChildSec = child.release();
+                out.roPin = bin.file.release();
+                out.roBytes = hdr.total_bytes;
+                out.prepareReason = JITC_R_HIT_CACHE;
+                dn = GetEnvironmentVariableW(L"CHRIX_NO_SHARED_PIC", dis, 16);
+                if (seal.picBytes && !(dn == 1 && dis[0] == L'1') &&
+                    !attach_pic(Sidecars(out.cachePath).pic, seal, out)) jitc_note(JITC_R_DISCARD_PIC);
             }
-            CloseHandle(hf);
-        }
-        if (accepted) {
-            out.prepareReason = JITC_R_HIT_CACHE;
-            jitc_note(JITC_R_HIT_CACHE);
-        } else {
-            out.prepareReason = discardReason;
-            jitc_note(discardReason);
         }
     }
+    jitc_note(out.prepareReason);
 
     /* Create inheritable 16 MiB miss feedback section mapped RW in Broker + Worker. */
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
@@ -478,6 +741,9 @@ static inline void cleanup_handles(PreparedCache &jc) {
     if (jc.missView) { UnmapViewOfFile(jc.missView); jc.missView = nullptr; }
     if (jc.missSec) { CloseHandle(jc.missSec); jc.missSec = nullptr; }
     if (jc.roChildSec) { CloseHandle(jc.roChildSec); jc.roChildSec = nullptr; }
+    if (jc.picChildSec) { CloseHandle(jc.picChildSec); jc.picChildSec = nullptr; }
+    if (jc.roPin) { CloseHandle(jc.roPin); jc.roPin = nullptr; }
+    if (jc.picPin) { CloseHandle(jc.picPin); jc.picPin = nullptr; }
     jc.roBytes = 0;
 }
 
@@ -632,11 +898,16 @@ static inline bool consume_misses(PreparedCache &jc, BackgroundState &bg, bool f
     }
 
     bool progressed = false;
-    HMODULE hAot = LoadLibraryExW(jc.aotPath.c_str(), nullptr,
-                                  LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    /* Pin and authenticate the owner-staged compiler before loading its entry points. */
+    MappedRo compiler;
+    const bool pinned = compiler.open(jc.aotPath, GENERIC_READ, 1, UINT32_MAX, true) == JITC_R_NONE;
+    const bool trustedImage = pinned && compiler.matches(jc.aotSha);
+    HMODULE hAot = trustedImage
+        ? LoadLibraryExW(jc.aotPath.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+        : nullptr;
     if (!hAot) {
-        jc.commitReason = JITC_R_DISCARD_AOT;
-        jitc_note(JITC_R_DISCARD_AOT);
+        jc.commitReason = pinned && !trustedImage ? JITC_R_DISCARD_BUILD_TAG : JITC_R_DISCARD_AOT;
+        jitc_note(jc.commitReason);
         if (!final) bg.disabled = true;
     }
     if (hAot) {
@@ -647,10 +918,10 @@ static inline bool consume_misses(PreparedCache &jc, BackgroundState &bg, bool f
             std::vector<wchar_t> modPath(32768u);
             DWORD mn = GetModuleFileNameW(hAot, modPath.data(), static_cast<DWORD>(modPath.size()));
             if (mn > 0 && mn < static_cast<DWORD>(modPath.size())) {
-                std::error_code tec;
-                std::filesystem::path mp(modPath.data());
-                if (std::filesystem::exists(mp, tec) &&
-                    compute_expected_build_tag(mp, jc.vcpus) == jc.buildTag) tagOk = true;
+                uint8_t actual[32];
+                const uint64_t aotTag = compute_aot_build_tag(modPath.data(), &actual);
+                tagOk = aotTag && compute_vcpu_build_tag(aotTag, jc.vcpus) == jc.buildTag &&
+                        std::memcmp(actual, jc.aotSha, sizeof(actual)) == 0;
             }
         }
         using pfn_sha256_4k = void (*)(const uint8_t *, uint8_t *);
@@ -686,54 +957,21 @@ static inline bool consume_misses(PreparedCache &jc, BackgroundState &bg, bool f
             uint64_t curSeq = 0;
             find_latest_cache(dirPath, jc.buildTag, curLatest, curSeq);
 
-            /* Map the existing cache blob read-only instead of copying up to 192 MiB into private heap. */
-            struct MappedRo {
-                HANDLE hf = INVALID_HANDLE_VALUE;
-                HANDLE hm = nullptr;
-                const uint8_t *view = nullptr;
-                size_t size = 0;
-                void close() {
-                    if (view) { UnmapViewOfFile(view); view = nullptr; }
-                    if (hm) { CloseHandle(hm); hm = nullptr; }
-                    if (hf != INVALID_HANDLE_VALUE) { CloseHandle(hf); hf = INVALID_HANDLE_VALUE; }
-                    size = 0;
-                }
-                ~MappedRo() { close(); }
-                bool open(const std::wstring &p, uint32_t maxBytes) {
-                    hf = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                     nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-                    if (hf == INVALID_HANDLE_VALUE) return false;
-                    LARGE_INTEGER sz{};
-                    if (!GetFileSizeEx(hf, &sz) || sz.QuadPart < static_cast<LONGLONG>(sizeof(JitCacheHdr)) ||
-                        sz.QuadPart > static_cast<LONGLONG>(maxBytes)) return false;
-                    hm = CreateFileMappingW(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
-                    if (!hm) return false;
-                    view = static_cast<const uint8_t *>(MapViewOfFile(hm, FILE_MAP_READ, 0, 0, static_cast<SIZE_T>(sz.QuadPart)));
-                    if (!view) return false;
-                    size = static_cast<size_t>(sz.QuadPart);
-                    return true;
-                }
-            } oldMap;
-
+            /* Always authenticate the current generation under the writer mutex, even
+             * for the duplicate-only fast path. Never import code from a sidecar. */
+            MappedRo oldMap;
             JitCacheHdr oldHdr{};
+            CacheSeal oldSeal{};
             bool oldOk = false;
             if (!curLatest.empty()) {
-                if (!oldMap.open(curLatest, CHRIX_JITCACHE_MAX_BYTES)) {
-                    jitc_note(JITC_R_DISCARD_IO);
+                uint32_t reason = open_authenticated(curLatest, jc, curSeq, oldMap, oldHdr, oldSeal);
+                if (reason != JITC_R_NONE) {
+                    jitc_note(reason);
+                    oldMap.close();
+                } else if (!jitc_identity_equal(&oldHdr.identity, &curIdentity)) {
+                    jitc_note(JITC_R_DISCARD_IDENTITY);
                 } else {
-                    unsigned orc = JITC_SIZE;
-                    if (oldMap.size >= sizeof(JitCacheHdr)) {
-                        std::memcpy(&oldHdr, oldMap.view, sizeof(oldHdr));
-                        orc = jitc_check_header(&oldHdr, oldMap.size, jc.buildTag);
-                    }
-                    if (orc != JITC_OK) {
-                        jitc_note(jitc_reason_for_status(orc));
-                    } else if (!jitc_identity_valid(&oldHdr.identity) ||
-                               !jitc_identity_equal(&oldHdr.identity, &curIdentity)) {
-                        jitc_note(JITC_R_DISCARD_IDENTITY);
-                    } else {
-                        oldOk = true;
-                    }
+                    oldOk = true;
                 }
             }
 
@@ -1088,29 +1326,7 @@ static inline bool consume_misses(PreparedCache &jc, BackgroundState &bg, bool f
                         }
                     }
 
-                    uint64_t nextSeq = curSeq + 1ULL;
-                    std::wstring nextPath = (dirPath / (hex64(jc.buildTag) + L"-" + std::to_wstring(nextSeq) + L".bin")).wstring();
-                    std::wstring tmpPath = nextPath + L".tmp." + std::to_wstring(GetCurrentProcessId());
-                    HANDLE hw = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                    if (hw != INVALID_HANDLE_VALUE) {
-                        size_t off = 0;
-                        bool wok = true;
-                        while (off < outBlob.size()) {
-                            DWORD chunk = static_cast<DWORD>((std::min<size_t>)(1u << 20, outBlob.size() - off));
-                            DWORD written = 0;
-                            if (!WriteFile(hw, outBlob.data() + off, chunk, &written, nullptr) || written != chunk) {
-                                wok = false; break;
-                            }
-                            off += written;
-                        }
-                        CloseHandle(hw);
-                        if (wok && MoveFileExW(tmpPath.c_str(), nextPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-                            gc_old_caches(dirPath, jc.buildTag, nextSeq);
-                            wroteOk = true;
-                        } else {
-                            DeleteFileW(tmpPath.c_str());
-                        }
-                    }
+                    wroteOk = publish_generation(jc, curSeq + 1ULL, outBlob);
                     if (wroteOk) {
                         jc.commitReason = JITC_R_WRITE_OK;
                         jitc_note(JITC_R_WRITE_OK);

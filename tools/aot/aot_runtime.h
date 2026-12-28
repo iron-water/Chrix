@@ -33,6 +33,9 @@
 #define AOT_TLB_MASK           (AOT_TLB_SIZE - 1u)
 #define AOT_PMD_SIZE           1024u
 #define AOT_PMD_MASK           (AOT_PMD_SIZE - 1u)
+#ifndef CHRIX_PMD_TLB
+#define CHRIX_PMD_TLB 1
+#endif
 #define AOT_PC_CACHE_SZ        65536u
 #define AOT_PC_CACHE_MK        (AOT_PC_CACHE_SZ - 1u)
 #define AOT_PC_SET_MASK        ((AOT_PC_CACHE_SZ >> 1) - 1u)
@@ -229,8 +232,8 @@ typedef struct __attribute__((aligned(128))) AotCtx {
     uint32_t    call_depth;
     uint16_t    exec_gen16;
     uint16_t    pad16;
-    /* 512-entry L1d PMD cache (va >> 21 -> L0 page table frame) cuts 4-level Sv48 walk to 1 load */
-    uint64_t    pmd_tag[AOT_PMD_SIZE];   /* 4 KiB */
+    /* Each of the 1024 PMD slots names an L0 table of 512 ordinary 4 KiB leaves. */
+    uint64_t    pmd_tag[AOT_PMD_SIZE];
     uint64_t    pmd_page[AOT_PMD_SIZE];
     /* Verified module base & page epochs for direct intra-module calls */
     uint64_t    mod_base[AOT_MAX_MODS];
@@ -283,6 +286,12 @@ typedef struct __attribute__((aligned(128))) AotCtx {
     const volatile uint64_t *hint_log;
     uint64_t hint_seq, hint_dropped, hint_stats[5];
     uint64_t rsb_epoch;
+    /* Immutable after initialising this vCPU. Shared code never contains a
+     * process address, including addresses of the private Slab-0 helpers. */
+    const void *pic_stubs[36];
+    /* Shared validity with pmd_tag, including precise flushes and ASID rollover.
+     * UINT64_MAX = untested, 0 = ineligible, otherwise the first raw leaf PTE. */
+    uint64_t pmd_leaf0[AOT_PMD_SIZE];
 } AotCtx;
 
 #define AOT_CTX_RBX_BIAS      ((int32_t)offsetof(AotCtx, read_tlb))
@@ -749,8 +758,9 @@ static void aot_sync_context(AotState *st, AotCtx *ctx, int force_recheck) {
         else ctx->prof_diff_pgd++;
         if (ctx->asid_active < AOT_ASID_CAP && ctx->asids[ctx->asid_active].valid) {
             AotAsid *cur = &ctx->asids[ctx->asid_active];
-            if (st->pgd == old_pgd) {
-                /* Same PGD failed range flush -> its cached soft-TLB is stale; drop this slot so it cannot self-match! */
+            if (st->pgd == old_pgd || global_changed) {
+                /* Never re-stamp the outgoing ASID with a new global epoch, even
+                 * when the shootdown coincides with switching to another PGD. */
                 cur->valid = 0u;
             } else {
                 cur->exec_gen = ctx->exec_gen;
@@ -1445,7 +1455,7 @@ void *memset(void *dst, int c, size_t n) {
     return dst;
 }
 
-/* Checked Sv48 page table walk with L1d 512-entry PMD cache — exact match with Memory.cs Mmu.TryWalk */
+/* Checked Sv48 page table walk. Like Mmu.TryWalk, reject all leaves above L0. */
 static __forceinline int aot_walk_inline_ex(AotState *st, AotCtx *ctx, uint64_t va, uint32_t access, uint64_t *out_frame, uint8_t *out_ro, uint64_t *out_pte) {
     st->tlb_walks++;
     const uint8_t *ram = (const uint8_t *)(uintptr_t)st->ram_origin;
@@ -1477,8 +1487,11 @@ static __forceinline int aot_walk_inline_ex(AotState *st, AotCtx *ctx, uint64_t 
             if ((e & 14u) == 0) {
                 if (shift == 12) break;
                 if (shift == 21 && p >= first && p + 4096u <= end && (p & 4095u) == 0) {
-                    ctx->pmd_tag[pmd_idx] = pmd_key;
                     ctx->pmd_page[pmd_idx] = p;
+#if CHRIX_PMD_TLB
+                    ctx->pmd_leaf0[pmd_idx] = UINT64_MAX;
+#endif
+                    ctx->pmd_tag[pmd_idx] = pmd_key;
                 }
                 continue;
             }
@@ -1507,6 +1520,51 @@ int aot_walk_fast(AotState *st, AotCtx *ctx, uint64_t va, uint32_t access, uint6
     return aot_walk_inline(st, ctx, va, access, out_frame);
 }
 
+#if CHRIX_PMD_TLB
+/* Probe only on reuse of an L0 table. Reject sparse runs at the endpoints
+ * before scanning the interior. The PFNs need not start on a 2 MiB boundary.
+ * Exact equality also requires identical flags, including V/R/U/A, W and D. */
+static __attribute__((noinline)) uint64_t aot_pmd_scan(const AotState *st, const uint64_t *table) {
+    uint64_t e0 = __atomic_load_n(table, __ATOMIC_ACQUIRE);
+    uint64_t base = ((e0 >> 10) & 0xfffffffffffULL) << 12;
+    if ((e0 & 0x53u) != 0x53u || base < st->ram_first || base + (1u << 21) > st->ram_end ||
+        st->ram_zero - base < (1u << 21) ||
+        __atomic_load_n(table + 511, __ATOMIC_ACQUIRE) != e0 + (511u << 10)) return 0;
+    for (uint32_t i = 1; i < 511u; ++i)
+        if (__atomic_load_n(table + i, __ATOMIC_ACQUIRE) != e0 + (i << 10)) return 0;
+    return e0;
+}
+#endif
+
+/* A 4 KiB data TLB miss can reuse the run's checked translation. A scan is
+ * not an atomic SMP snapshot, so compare the demanded leaf again before use.
+ * Only the caller fills the individual 4 KiB slot, with its normal code-frame
+ * check. No executable, code-generation or writable-frame decision is cached
+ * here. tlb_walks counts entries into the regular walker, excluding run hits. */
+static __forceinline int aot_data_leaf(AotState *st, AotCtx *ctx, uint64_t va, uint32_t wr,
+                                        uint64_t *frame, uint64_t *pte) {
+#if CHRIX_PMD_TLB
+    uint32_t idx = (uint32_t)(va >> 21) & AOT_PMD_MASK;
+    uint64_t e0 = ctx->pmd_leaf0[idx];
+    if (e0 && ctx->pmd_tag[idx] == ((va >> 21) | ctx->gen_shift) &&
+        !(va >> 48) && !(st->ram_origin & 7u)) {
+        const uint64_t *table = (const uint64_t *)(uintptr_t)(st->ram_origin + ctx->pmd_page[idx]);
+        if (__builtin_expect(e0 == UINT64_MAX, 0))
+            ctx->pmd_leaf0[idx] = e0 = aot_pmd_scan(st, table);
+        uint32_t i = (uint32_t)(va >> 12) & 511u;
+        uint64_t e = e0 + (i << 10);
+        uint64_t p = ((e >> 10) & 0xfffffffffffULL) << 12;
+        if (e0 && (!wr || (e0 & 0x84u) == 0x84u) && p >= st->ram_first && p + 4096 <= st->ram_end &&
+            __atomic_load_n(table + i, __ATOMIC_ACQUIRE) == e) {
+            *frame = p;
+            *pte = e;
+            return 1;
+        }
+    }
+#endif
+    return aot_walk_inline_ex(st, ctx, va, wr, frame, NULL, pte);
+}
+
 static __forceinline int aot_translate_read(AotState *st, AotCtx *ctx, uint64_t va, uint64_t *out_paddr) {
     uint64_t key = (va >> 12) | ctx->gen_shift;
     uint32_t idx = (uint32_t)key & AOT_TLB_MASK;
@@ -1516,7 +1574,7 @@ static __forceinline int aot_translate_read(AotState *st, AotCtx *ctx, uint64_t 
     }
     uint64_t f;
     uint64_t pte = 0ULL;
-    if (!aot_walk_inline_ex(st, ctx, va, 0u, &f, NULL, &pte)) return 0;
+    if (!aot_data_leaf(st, ctx, va, 0u, &f, &pte)) return 0;
     const uint8_t *pg_ptr = (f == st->ram_zero) ? g_aot_zero_page : (((const uint8_t *)(uintptr_t)st->ram_origin) + f);
     uintptr_t delta = (uintptr_t)pg_ptr - (uintptr_t)(va & ~4095ULL);
     ctx->read_tlb[idx].tag = key;
@@ -1541,7 +1599,7 @@ int aot_translate_write(AotState *st, AotCtx *ctx, uint64_t va, uint64_t *out_pa
     }
     uint64_t f;
     uint64_t pte = 0ULL;
-    if (!aot_walk_inline_ex(st, ctx, va, 1u, &f, NULL, &pte)) return 0;
+    if (!aot_data_leaf(st, ctx, va, 1u, &f, &pte)) return 0;
     uintptr_t delta = (uintptr_t)(((uint8_t *)(uintptr_t)st->ram_origin) + f) - (uintptr_t)(va & ~4095ULL);
     /* Co-populate read_tlb from the exact same verified leaf PTE when R+A+U! */
     if ((pte & 0x52ULL) == 0x52ULL) {

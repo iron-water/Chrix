@@ -766,9 +766,9 @@ static int g_jc_miss_attached = 0;
 /* CHRIX_JIT_CACHE is exactly five decimal fields produced by the Broker:
  * ro_handle,ro_bytes,miss_handle,miss_bytes,build_tag. Any other shape is rejected
  * as a layout error instead of being partially consumed. */
-static int chrix_parse_jc_fields(const wchar_t *s, DWORD n, uint64_t out[5]) {
+static int chrix_parse_jc_tuple(const wchar_t *s, DWORD n, uint64_t *out, unsigned count) {
     DWORD i = 0;
-    for (unsigned f = 0; f < 5u; f++) {
+    for (unsigned f = 0; f < count; f++) {
         if (i >= n) return 0;
         uint64_t v = 0;
         unsigned digits = 0;
@@ -781,12 +781,40 @@ static int chrix_parse_jc_fields(const wchar_t *s, DWORD n, uint64_t out[5]) {
         }
         if (digits == 0u) return 0;
         out[f] = v;
-        if (f < 4u) {
+        if (f + 1u < count) {
             if (i >= n || s[i] != L',') return 0;
             i++;
         }
     }
     return i == n;
+}
+static int chrix_parse_jc_fields(const wchar_t *s, DWORD n, uint64_t out[5]) {
+    return chrix_parse_jc_tuple(s, n, out, 5u);
+}
+typedef int (*pfn_jc_bind_pic_t)(const void *, const void *, uint32_t, uint64_t);
+typedef uint64_t (*pfn_jc_pic_hits_t)(void);
+static pfn_jc_pic_hits_t g_jc_pic_hits;
+static void chrix_attach_pic(HMODULE mod, const void *index, uint32_t bytes, uint64_t tag) {
+    /* Only a separately authenticated, code-only file is executable. Never
+     * cast the RO template image or the writable feedback section to RX. */
+    wchar_t text[128];
+    uint64_t fields[3];
+    DWORD n = GetEnvironmentVariableW(L"CHRIX_JIT_PIC", text, 128);
+    if (!n || n >= 128 || !chrix_parse_jc_tuple(text, n, fields, 3u) ||
+        !fields[0] || fields[1] != 0 || fields[2] != bytes) return;
+    pfn_jc_bind_pic_t bind = (pfn_jc_bind_pic_t)(void *)GetProcAddress(mod, "chrix_aot_bind_pic");
+    pfn_jc_pic_hits_t hits = (pfn_jc_pic_hits_t)(void *)GetProcAddress(mod, "chrix_aot_pic_hits");
+    if (!bind || !hits) return;
+    const void *code = MapViewOfFile((HANDLE)(uintptr_t)fields[0], FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, bytes);
+    if (!code) return;
+    MEMORY_BASIC_INFORMATION info;
+    if (VirtualQuery(code, &info, sizeof(info)) != sizeof(info) || info.RegionSize < bytes ||
+        info.BaseAddress != code || info.Protect != PAGE_EXECUTE_READ || info.Type != MEM_MAPPED ||
+        !bind(index, code, bytes, tag)) {
+        UnmapViewOfFile(code);
+        return;
+    }
+    g_jc_pic_hits = hits;
 }
 static void chrix_attach_jitcache_once(HMODULE mod) {
     if (InterlockedCompareExchange(&g_jc_attached, 1, 0) != 0) return;
@@ -812,6 +840,7 @@ static void chrix_attach_jitcache_once(HMODULE mod) {
         g_jc_ro_bytes = (status || !roView) ? 0u : (uint32_t)f[1];
         g_jc_miss_attached = missView ? 1 : 0;
         if (roView && status) UnmapViewOfFile(roView);
+        else if (roView) chrix_attach_pic(mod, roView, g_jc_ro_bytes, g_jc_tag);
     }
 }
 /* Existing [waits]/[chrix] stderr telemetry channel: dump worker-side jitcache hit/miss/discard
@@ -830,6 +859,8 @@ static void chrix_jc_dump(void) {
         (unsigned long long)st[0], (unsigned long long)st[1], (unsigned long long)st[2], (unsigned long long)st[3],
         (unsigned long long)st[4], (unsigned long long)st[5], (unsigned long long)st[6], (unsigned long long)st[7],
         (unsigned long long)st[8], (unsigned long long)st[9]);
+    if (g_jc_pic_hits) fprintf(stderr, "[jitcache-pic] protection=rx bytes=%u hits=%llu\n",
+        g_jc_ro_bytes, (unsigned long long)g_jc_pic_hits());
     fflush(stderr);
 }
 

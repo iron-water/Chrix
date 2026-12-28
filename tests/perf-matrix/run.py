@@ -562,6 +562,9 @@ def run_chrix_single_boot(
         env["CHRIX_PIPE"] = 'chrix-pm-' + os.urandom(12).hex()
         env["CHRIX_DAEMON_IDLE_SECONDS"] = '1'
         env["CHRIX_RUNTIME"] = str(rt_worker)
+        # Standby is created before the per-boot cache grant and CPU topology
+        # are known. Measure both cache states with identical fresh workers.
+        env["CHRIX_NO_WARM_POOL"] = "1"
         if jitcache_mode == "cold":
             env["CHRIX_NO_JITCACHE"] = "1"
         else:
@@ -642,7 +645,7 @@ def run_chrix_single_boot(
             res["logTail"] = combined.splitlines()[-25:]
             res.update(stdout=p.stdout, stderr=p.stderr)
         elif KEEP_LOG:
-            res["logTail"] = [l for l in combined.splitlines() if l.startswith(("[devices]", "[broker]"))]
+            res["logTail"] = [l for l in combined.splitlines() if l.startswith(("[devices]", "[broker]", "[jitcache]", "[jitcache-pic]", "[jitcache-worker]"))]
         return res
 
 

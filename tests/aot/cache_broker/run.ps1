@@ -19,6 +19,8 @@ if (-not $NoBuild) {
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
     $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
     if (-not $vs) { throw 'Missing VS x64 tools' }
+    # Keep VsDevCmd's cmd.exe environment expansion under its line length limit.
+    $env:Path = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem;$PSHOME"
     & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
     & cl.exe /nologo /std:c++20 /W4 /WX /O2 /MT /EHsc /guard:cf "/I$root\tools\aot" $src "/Fe:$exe" "/Fo:$out\cache_broker_test.obj"
     if ($LASTEXITCODE) { throw "cl failed ($LASTEXITCODE)" }

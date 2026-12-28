@@ -793,7 +793,8 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
             std::error_code aec;
             if(fs::exists(app/L"chrix-aot.dll",aec))aotPath=app/L"chrix-aot.dll";
         }
-        HANDLE handles[9]={in,out,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr};DWORD handleCount=2;
+        // Four pipes, optional RAM/initrd/net handles and the three jitcache sections.
+        HANDLE handles[10]={in,out};DWORD handleCount=2;
         HANDLE ramSec=(!standbyMode&&opts&&opts->ramSection&&opts->ramSection!=INVALID_HANDLE_VALUE)?opts->ramSection:nullptr;
         HANDLE initSec=(!standbyMode&&hasInitSec&&opts->initrdSection&&opts->initrdSection!=INVALID_HANDLE_VALUE&&opts->initrdSize>0)?opts->initrdSection:nullptr;
         H netWakeDup;
@@ -822,8 +823,9 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
                 }
             }
             chrix_jc::prepare(exe,aotPath,s->jc,trustedVcpus);
-            if(s->jc.roChildSec && handleCount<9) handles[handleCount++]=s->jc.roChildSec;
-            if(s->jc.missSec && handleCount<9) handles[handleCount++]=s->jc.missSec;
+            if(s->jc.roChildSec) handles[handleCount++]=s->jc.roChildSec;
+            if(s->jc.missSec) handles[handleCount++]=s->jc.missSec;
+            if(s->jc.picChildSec) handles[handleCount++]=s->jc.picChildSec;
         }
         SIZE_T size=0;InitializeProcThreadAttributeList(nullptr,3,0,&size);Attr attr;attr.v=(LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(),0,size);check(attr.v&&InitializeProcThreadAttributeList(attr.v,3,0,&size),"startup attributes");si.lpAttributeList=attr.v;
         HANDLE jobs[]={outer.v,s->job.v};SECURITY_CAPABILITIES caps={};caps.AppContainerSid=s->sid;
@@ -833,6 +835,9 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
         std::wstring env;auto add=[&](const std::wstring &x){env+=x;env.push_back(0);};for(const wchar_t *key:{L"ALLUSERSPROFILE",L"APPDATA",L"DOTNET_EnableDiagnostics",L"LOCALAPPDATA",L"PATH",L"ProgramData",L"ProgramFiles",L"ProgramFiles(x86)",L"ProgramW6432",L"SystemDrive",L"SystemRoot",L"TEMP",L"TMP",L"USERPROFILE",L"windir"}){if(wcscmp(key,L"DOTNET_EnableDiagnostics")==0){add(L"DOTNET_EnableDiagnostics=0");continue;}wchar_t v[2048];DWORD n=GetEnvironmentVariableW(wcscmp(key,L"PATH")?key:L"SystemRoot",v,2048);if(n&&n<2048)add(std::wstring(key)+L"="+v+(wcscmp(key,L"PATH")?L"":L"\\System32"));}if(gcLargePages){add(L"DOTNET_GCLargePages=1");add(L"DOTNET_GCHeapHardLimit=0x10000000");}
         if(s->jc.roChildSec || s->jc.missSec){
             add(L"CHRIX_JIT_CACHE="+std::to_wstring((uintptr_t)s->jc.roChildSec)+L","+std::to_wstring(s->jc.roBytes)+L","+std::to_wstring((uintptr_t)s->jc.missSec)+L","+std::to_wstring(CHRIX_JITMISS_SEC_BYTES)+L","+std::to_wstring(s->jc.buildTag));
+        }
+        if(s->jc.picChildSec){
+            add(L"CHRIX_JIT_PIC="+std::to_wstring((uintptr_t)s->jc.picChildSec)+L",0,"+std::to_wstring(s->jc.roBytes));
         }
         if(netWakeDup.v){
             add(L"CHRIX_NET_WAKE="+std::to_wstring((uintptr_t)netWakeDup.v));

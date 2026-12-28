@@ -239,7 +239,8 @@ internal static class Broker
         string? stageRoot = SharedCacheService.ResolveConfiguredStageRoot();
         string pipeName = SharedCacheService.WarmPipeName;
         bool liveChild = p.ForkBanks != null && accelerated;
-        bool warmPipeUp = !userMode && (p.Live == null || liveChild) && replay == null && p.KernelPath == null && !gcLargePages &&
+        bool warmPipeUp = !userMode && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CHRIX_JITCACHE_DIR")) &&
+                          (p.Live == null || liveChild) && replay == null && p.KernelPath == null && !gcLargePages &&
             !string.Equals(Environment.GetEnvironmentVariable("CHRIX_NO_WARM_POOL"), "1", StringComparison.Ordinal) &&
             HostCapabilities.IsNamedPipeReachable(pipeName);
 
@@ -528,9 +529,18 @@ internal static class Broker
                 }
                 else
                 {
+                    // A per-boot cache, disk or share can force a cold launch.
+                    // Carry the already verified initrd object, including when
+                    // the original name is private to the CLI file grant.
+                    using var coldInit = init.Length > 0 && init.Length <= Math.Min((long)p.Ram << 19, uint.MaxValue)
+                        ? System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(init, null, 0,
+                            System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read, HandleInheritability.Inheritable, leaveOpen: true)
+                        : null;
                     var launchOpts = new ChrixLaunchOpts
                     {
                         Size = (uint)Marshal.SizeOf<ChrixLaunchOpts>(),
+                        InitrdSection = coldInit?.SafeMemoryMappedFileHandle.DangerousGetHandle() ?? 0,
+                        InitrdSize = coldInit == null ? 0 : (uint)init.Length,
                         Flags = launchFlags,
                         RamSection = ramSection != null ? ramSection.DangerousGetHandle() : 0,
                         AffinityMask = sched.AffinityMask,
