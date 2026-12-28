@@ -30,21 +30,27 @@ sealed class PresenterTests
         try
         {
             if (args is ["--real-guest", ..]) return RealGuest.Run(args[1..]);
-            if (args.Length != 0) throw new ArgumentException("Unexpected test arguments.");
+            bool benchmark = args is ["--shm-ab"] or ["--shm-ab", _];
+            int frames = 6;
+            if (args.Length != 0 && (!benchmark || (args.Length == 2 && (!int.TryParse(args[1], out frames) || frames is < 1 or > 120))))
+                throw new ArgumentException("Expected --shm-ab [frames per path, 1..120] or --real-guest ...");
             async Task Run()
             {
+                if (benchmark) { await ShmTests.Benchmark(frames); return; }
                 await ProtocolTests.Run(Test);
                 await BrokerTests.Run();
+                await ShmTests.Run();
                 await FeatureTests.Run();
                 await DropTests.Run();
                 await ImeSurface();
             }
             var run = Run();
-            long due = Environment.TickCount64 + 40000;
+            long due = Environment.TickCount64 + (benchmark ? 60000 + 5000 * frames : 40000);
             while (!run.IsCompleted && Environment.TickCount64 < due)
             { Dispatcher.UIThread.RunJobs(); Thread.Sleep(5); }
             Check(run.IsCompleted, "presenter fixture timed out");
             run.GetAwaiter().GetResult();
+            if (benchmark) return 0;
             Console.WriteLine("PASS P6 Presenter: Avalonia Headless/Skia frame, tab selection, scoped key, pointer, wheel, two-way UTF-8 clipboard, text-input v3 IME, touchpad axis and host file drop");
             return 0;
         }

@@ -23,7 +23,11 @@ internal sealed record WarmClaimResult(
     uint AppliedPriority,
     uint WorkerElevated,
     uint AppliedIoPriority,
-    uint WorkingSetBoosted);
+    uint WorkingSetBoosted)
+{
+    // Numeric values in the Worker's table, not handles owned by this process.
+    internal ulong[]? DataHandles { get; init; }
+}
 
 internal static partial class SharedCacheService
 {
@@ -603,12 +607,29 @@ internal static partial class SharedCacheService
         return null;
     }
 
+    // Optional hint only. Bad shape, a legacy peer, or any failed duplication
+    // leaves the original pipe RPC in place, never another activation attempt.
+    internal static bool ValidDataHandles(ulong[]? handles) => handles is [var section, var request, var response]
+        && section != request && section != response && request != response
+        && handles.All(h => h is > 0 and <= int.MaxValue && (h & 3) == 0);
+
+    internal static ulong[]? ReadDataHandles(JsonElement frame)
+    {
+        if (!frame.TryGetProperty("dataHandles", out var values) || values.ValueKind != JsonValueKind.Array
+            || values.GetArrayLength() != 3) return null;
+        var handles = new ulong[3];
+        for (int i = 0; i < handles.Length; ++i)
+            if (values[i].ValueKind != JsonValueKind.Number || !values[i].TryGetUInt64(out handles[i])) return null;
+        return ValidDataHandles(handles) ? handles : null;
+    }
+
     internal static WarmClaimResult? TryClaimWarmWorker(
         string runtimeDir, string? aotPath, uint machine, uint ram,
         string digest, string cmdline, string mode, string epoch,
         nint cin, nint cout, nint req, nint rsp, nint initrd, nint ramSection,
         ulong affinityMask, uint priorityClass, uint cpuRateCapPct, uint ioPriority, uint memPriority, uint flags,
-        string? pipeNameOverride = null, nint netWake = 0, nint initrdSection = 0, uint initrdSize = 0, bool liveChild = false)
+        string? pipeNameOverride = null, nint netWake = 0, nint initrdSection = 0, uint initrdSize = 0, bool liveChild = false,
+        ulong[]? dataHandles = null)
     {
         if (WarmPoolDisabled) return null;
         bool liveSent = false;
@@ -616,9 +637,11 @@ internal static partial class SharedCacheService
         {
             string pipe = pipeNameOverride ?? WarmPipeName;
             if (!HostCapabilities.IsNamedPipeReachable(pipe)) return null;
+            bool wantData = !liveChild && ValidDataHandles(dataHandles);
             var rep = RequestPipe(new
             {
                 op = liveChild ? LiveWarmPeer.Operation : "claim-warm",
+                dataHandles = wantData ? dataHandles : null,
                 brokerPid = (uint)Environment.ProcessId,
                 runtime = Path.GetFullPath(runtimeDir),
                 aotPath = string.IsNullOrWhiteSpace(aotPath) ? null : Path.GetFullPath(aotPath),
@@ -657,7 +680,10 @@ internal static partial class SharedCacheService
                     AppliedPriority: rep.GetProperty("appliedPriority").GetUInt32(),
                     WorkerElevated: rep.GetProperty("workerElevated").GetUInt32(),
                     AppliedIoPriority: rep.GetProperty("appliedIoPriority").GetUInt32(),
-                    WorkingSetBoosted: rep.GetProperty("workingSetBoosted").GetUInt32());
+                    WorkingSetBoosted: rep.GetProperty("workingSetBoosted").GetUInt32())
+                {
+                    DataHandles = wantData ? ReadDataHandles(rep) : null
+                };
                 if (liveChild && (!rep.GetProperty("liveChild").GetBoolean() || rep.GetProperty("leaseEpoch").GetString() != epoch
                     || result.WorkerElevated != 0 || !LiveWarmPeer.Matches(received, result.WorkerPid)))
                     throw new IOException("live standby identity mismatch");

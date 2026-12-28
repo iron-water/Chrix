@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../native/g3/managed/IoRingDisk.cs;../../native/g3/managed/Models.cs;../../native/g3/managed/Virtio.cs;../../native/g3/managed/HotState.cs" Link="Devices/%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

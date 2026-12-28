@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>chrix-net</AssemblyName>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../native/g3/managed/Virtio.cs;../../native/g3/managed/HotState.cs;../../native/g3/managed/Net.cs;../../native/g3/managed/RingBytes.cs" Link="Devices/%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

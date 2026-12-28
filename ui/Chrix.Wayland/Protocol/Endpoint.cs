@@ -34,6 +34,15 @@ public sealed class WaylandEndpoint : IDisposable
     readonly Dictionary<ulong, Flow> flows = [];
     WaylandDisplay? display;
     Relay? active;
+    SectionReader? section;
+    internal void SetSection(SectionReader? value)
+    {
+        lock (gate)
+        {
+            if (flows.Count != 0 || active != null) throw new InvalidDataException("Cannot replace a live pixel section.");
+            section = value;
+        }
+    }
     ulong highestStream, epoch;
     readonly ulong lastEpoch;
     bool closed;
@@ -65,11 +74,13 @@ public sealed class WaylandEndpoint : IDisposable
         }
     }
 
-    public WaylandFlowReply Exchange(Guid resource, ulong stream, ReadOnlySpan<byte> frame)
+    public WaylandFlowReply Exchange(Guid resource, ulong stream, ReadOnlySpan<byte> frame) => Exchange(resource, stream, frame, null);
+
+    internal WaylandFlowReply Exchange(Guid resource, ulong stream, ReadOnlySpan<byte> frame, SectionRead? receipt)
     {
         // Validate only the binary envelope here (no platform or Wayland object operations).
         Wire.Header header;
-        try { header = Wire.Decode(frame); }
+        try { header = Wire.Decode(frame, receipt); }
         catch (InvalidWire) { Close(resource, stream); return WaylandFlowReply.Reset; }
         lock (gate)
         {
@@ -78,7 +89,7 @@ public sealed class WaylandEndpoint : IDisposable
             if (!flows.TryGetValue(stream, out var f)) return WaylandFlowReply.Reset;
             if (f.Relay != null)
             {
-                var reply = f.Relay.Exchange(header, frame);
+                var reply = f.Relay.Exchange(header, frame, receipt);
                 if (reply.Action != WaylandFlowAction.Keep) CloseLocked(stream);
                 return reply;
             }
@@ -94,7 +105,7 @@ public sealed class WaylandEndpoint : IDisposable
                 CloseLocked(stream);
                 return new(WaylandFlowAction.ReplyThenReset, Wire.ReplyTo(header, 0, status));
             }
-            active = f.Relay = new Relay(display, ++epoch, features);
+            active = f.Relay = new Relay(display, ++epoch, features, stream, section);
             display.SetRelay(active);
             return new(WaylandFlowAction.Keep, Wire.ReplyTo(header, epoch, Status.Ok, features));
         }
@@ -151,6 +162,7 @@ public sealed class WaylandEndpoint : IDisposable
         lease.Invalidate(); // invalidate presentation/input before disposing epoch state
         foreach (ulong token in flows.Keys.ToArray()) CloseLocked(token);
         display = null;
+        section = null;
     }
     public void Dispose() { lock (gate) { closed = true; DetachLocked(display); } }
 }
@@ -166,7 +178,7 @@ internal sealed class Relay
     readonly object gate = new();
     readonly Dictionary<uint, RelaySlot> slots = [];
     sealed record Work(RelaySlot? Slot, RequestKind Kind, byte[]? Data, int Size, long Ticket,
-        Action<Compositor>? Ui = null, Action? Cancel = null);
+        Action<Compositor>? Ui = null, Action? Cancel = null, SectionRead? Section = null);
     readonly Queue<Work> work = [];
     readonly LinkedList<QueuedEvent> events = [];
     readonly SemaphoreSlim wake = new(0, 1);
@@ -179,19 +191,22 @@ internal sealed class Relay
     internal long Now => Display.Now;
     internal readonly ByteBudget Staging = new(Wire.Staging);
 
-    internal Relay(WaylandDisplay display, ulong epoch, uint features)
+    internal SectionReader? Section { get; }
+    internal ulong Stream { get; }
+    internal Relay(WaylandDisplay display, ulong epoch, uint features, ulong stream, SectionReader? section)
     {
-        Display = display; Epoch = epoch; Features = features;
+        Display = display; Epoch = epoch; Features = features; Stream = stream; Section = section;
         _ = Task.Run(RunAsync);
     }
 
-    internal WaylandFlowReply Exchange(Wire.Header h, ReadOnlySpan<byte> frame)
+    internal WaylandFlowReply Exchange(Wire.Header h, ReadOnlySpan<byte> frame, SectionRead? receipt)
     {
         lock (gate)
         {
             if (Stopped || h.Kind == RequestKind.Hello || h.Epoch != Epoch || lastSeq == uint.MaxValue || h.Seq != lastSeq + 1)
             { StopLocked(); return WaylandFlowReply.Reset; }
             lastSeq = h.Seq;
+            int charge = frame.Length + (receipt?.Length ?? 0);
             List<QueuedEvent>? batch = null;
             Status status = Status.Ok;
             switch (h.Kind)
@@ -204,6 +219,7 @@ internal sealed class Relay
                     {
                         events.RemoveFirst(); eventBytes -= next.Size;
                         if (next.InputTicket != 0 && !Display.AcceptTicket(next.InputTicket)) continue;
+                        if (next.Delivery?.Section is { } read) Section!.Publish(read);
                         if (next.Delivery != null) Volatile.Write(ref next.Delivery.SentAt, sentAt);
                         batch.Add(next); size += next.Size;
                     }
@@ -224,12 +240,12 @@ internal sealed class Relay
                     else if (h.Kind == RequestKind.CloseClient) DropSlot(slot);
                     else if (h.Kind == RequestKind.ClipboardData && (Features & Wire.Clipboard) == 0)
                     { DropSlot(slot); status = Status.Unsupported; }
-                    else if (frame.Length > Wire.QueueBytes - workBytes || work.Count >= Wire.Objects)
+                    else if (charge > Wire.QueueBytes - workBytes || work.Count >= Wire.Objects)
                     { DropSlot(slot); status = Status.Limit; }
                     else
                     {
-                        work.Enqueue(new(slot, h.Kind, frame[Wire.HeaderBytes..].ToArray(), frame.Length, 0));
-                        workBytes += frame.Length; Wake();
+                        work.Enqueue(new(slot, h.Kind, frame[Wire.HeaderBytes..].ToArray(), charge, 0, Section: receipt));
+                        workBytes += charge; Wake();
                     }
                     break;
             }
@@ -346,7 +362,7 @@ internal sealed class Relay
                     if (!Stopped && Display.AcceptTicket(w.Ticket)) w.Ui(compositor);
                     else w.Cancel?.Invoke();
                 }
-                else if (w.Slot is { Alive: true } slot && !Stopped) compositor.Apply(slot, w.Kind, w.Data!);
+                else if (w.Slot is { Alive: true } slot && !Stopped) compositor.Apply(slot, w.Kind, w.Data!, w.Section);
             }
         }
         catch (Exception e)

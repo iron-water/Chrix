@@ -63,6 +63,8 @@ internal abstract class Virtio(uint deviceId,int queues,uint optionalFeatures)
     internal readonly uint Id=deviceId;internal readonly object Gate=new();protected VQueue[] Q=MakeQueues(queues);
     static VQueue[] MakeQueues(int n){var a=new VQueue[n];for(int i=0;i<n;i++)a[i]=new VQueue();return a;}
     internal uint Status,Irq;uint fs,ds,sel,low,high;internal long Completions,Rejects,Resets;internal bool Configured=> (Status&15)==15 && (Status&0xc0)==0;
+    protected uint DriverFeatures => low;
+    protected virtual bool ValidFeatures(uint features) => true;
     internal bool QueueSettled(Dma ram,int queueIndex)=>!Configured||queueIndex<0||queueIndex>=Q.Length||!Q[queueIndex].Ready||ram.U16(Q[queueIndex].Avail+2)==Q[queueIndex].Next;
     internal void AppendActiveRings(List<(ulong p,ulong size)> dst){for(int i=0;i<Q.Length;i++){var q=Q[i];if(q.Ready){dst.Add((q.Desc,q.N*16));dst.Add((q.Avail,6+q.N*2));dst.Add((q.Done,6+q.N*8));}}}
     // W5 hot snapshot: full virtio config + per-queue state (index/Next/Used/N/Desc/Avail/Done/Ready).
@@ -93,6 +95,9 @@ internal abstract class Virtio(uint deviceId,int queues,uint optionalFeatures)
     internal bool ImportHotQueueState(HotDeviceState rec,Dma mem,bool validateOnly){
         if(rec==null||rec.DeviceId!=Id)return false;
         if((rec.Status&~0xcful)!=0||(rec.Status&2)!=0&&(rec.Status&1)==0||(rec.Status&4)!=0&&(rec.Status&8)==0||(rec.Irq&~3u)!=0)return false;
+        // A restored guest keeps its negotiated feature bits. Refuse a transport downgrade
+        // (e.g. TCP segmentation to plain Ethernet) before changing any queue state.
+        if((rec.Status&8)!=0&&(rec.High!=1||(rec.Low&~optionalFeatures)!=0||!ValidFeatures(rec.Low)))return false;
         if(rec.Rings.Count!=Q.Length)return false;
         for(int i=0;i<rec.Rings.Count;i++)if(!HotRingValid(rec.Rings[i],i,mem))return false;
         if(validateOnly)return true;
@@ -111,7 +116,7 @@ internal abstract class Virtio(uint deviceId,int queues,uint optionalFeatures)
         if(!wr)return off switch{0=>0x74726976,4=>2,8=>Id,12=>0x58524843,16=>fs==0?optionalFeatures:fs==1?1U:0U,52=>q==null?0U:128U,68=>q?.Ready==true?1U:0U,96=>Irq,112=>Status,252=>Generation,172 or 176=>uint.MaxValue,_=>0};
         if(off==112){if(v==0){Q=MakeQueues(queues);fs=ds=sel=low=high=Status=Irq=0;Resets++;ResetDevice();return 0;}
             if((Status&v)!=Status||(v&~0x8f)!=0||(v&2)!=0&&(v&1)==0||(v&4)!=0&&(v&8)==0){Fail();return 0;}
-            if((v&8)!=0&&(high!=1||(low&~optionalFeatures)!=0)){Status=v&~8U;return 0;}Status=v;return 0;}
+            if((v&8)!=0&&(high!=1||(low&~optionalFeatures)!=0||!ValidFeatures(low))){Status=v&~8U;return 0;}Status=v;return 0;}
         if(off==100){Irq&=~v;return 0;}if((Status&0xc0)!=0)return 0;
         switch(off){case 20:fs=v;break;case 36:ds=v;break;case 32:if((Status&8)!=0){Fail();break;}if(ds==0)low=v;else if(ds==1)high=v;break;case 48:sel=v;break;
         case 80:if(v>=Q.Length)throw new InvalidDataException("unknown queue notify");break;

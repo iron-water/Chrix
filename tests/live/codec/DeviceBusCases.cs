@@ -21,6 +21,7 @@ internal static class DeviceBusCases
     static Dma Ram()=>new(new IntPtr((long)Fixtures.HeapBase),FourGiB,2*FourGiB);
     static HotRing Import(Probe probe,Dma mem,ulong addr){
         var d=Fixtures.Device(0,probe.Id,15,1);
+        d.High=1; // VIRTIO_F_VERSION_1 is required with FEATURES_OK.
         var ring=Fixtures.Ring(ref addr,0,16,0,0);
         d.Rings.Add(ring);
         True(probe.ImportHotQueueState(d,mem,false),"import valid restored ring");

@@ -69,7 +69,8 @@ internal sealed class AdminNetworkScope : IDisposable
                     scope = Activate(id, exe, plan.Forwards, plan.AdminFirewall, plan.AdminOptIn,
                         dll != null, plan.AllowNonLoopbackForward, automatic: dll != null && !plan.WinTun);
                 backend = new NetworkBackend(exe, ports?.Arguments ?? plan.Forwards, fast, dll,
-                    scope?.WinTunAdapterName, wake, proxyPort, blockDirect);
+                    scope?.WinTunAdapterName, wake, proxyPort, blockDirect,
+                    requestJumbo: plan.FastNetwork && !plan.WinTun && Environment.GetEnvironmentVariable("CHRIX_NO_GSO") != "1");
                 if (dll != null) scope!.ConfigureWinTunInterface();
                 if (!backend.Enabled) throw new IOException("network helper stopped during startup");
                 return (scope, backend);

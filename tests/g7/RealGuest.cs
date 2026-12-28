@@ -66,7 +66,8 @@ internal sealed class RealGuest
         if (Path.GetFileNameWithoutExtension(Environment.ProcessPath) != "dotnet")
             throw new InvalidOperationException("Run the staged fixture as dotnet Chrix.Wayland.Tests.dll so native broker launches resolve chrix.dll.");
         foreach (string key in Environment.GetEnvironmentVariables().Keys.OfType<string>().Where(k => k.StartsWith("CHRIX_", StringComparison.OrdinalIgnoreCase)))
-            Environment.SetEnvironmentVariable(key, null);
+            if (key is not ("CHRIX_NO_WAYLAND_SECTION" or "CHRIX_TEST_REQUIRE_WAYLAND_SECTION"))
+                Environment.SetEnvironmentVariable(key, null);
         foreach (var (key, relative) in new[] { ("CHRIX_ASSETS", "assets/manifest.json"), ("CHRIX_RUNTIME", "worker"),
             ("CHRIX_STAGE_ROOT", "stage"), ("TEMP", "tmp"), ("TMP", "tmp") })
             Environment.SetEnvironmentVariable(key, Path.Combine(root, relative));
@@ -191,6 +192,12 @@ internal sealed class RealGuest
     static byte[] FirstPixel(GuestSurface surface)
     {
         using var scene = surface.Window.AcquireScene() ?? throw new InvalidOperationException("Missing probe buffer");
+        bool shared = scene.Layers[0].Pixels.IsShared;
+        if (Environment.GetEnvironmentVariable("CHRIX_NO_WAYLAND_SECTION") == "1")
+            Check(!shared && GuestSurface.SectionDraws == 0, "forced copy path unexpectedly used a Section");
+        if (Environment.GetEnvironmentVariable("CHRIX_TEST_REQUIRE_WAYLAND_SECTION") == "1")
+            Check(shared && GuestSurface.SectionDraws > 0, "probe required a real Section view and Skia draw");
+        Console.WriteLine($"G7 probe shared={shared} sectionDraws={GuestSurface.SectionDraws}");
         var row = new byte[scene.Layers[0].PixelWidth * 4];
         scene.Layers[0].ReadRow(0, row);
         return row[..4];
@@ -555,7 +562,7 @@ internal sealed class RealGuest
                 $"machine {machine.Name} missing from host inventory", cancellation);
             list.SelectedItem = selected;
             var pages = FindControl<TabControl>("ManagementPages") ?? throw new InvalidOperationException("missing management pages");
-            pages.SelectedItem = pages.Items.OfType<TabItem>().Single(tab => Equals(tab.Header, "Linux apps"));
+            pages.SelectedItem = pages.Items.OfType<TabItem>().Single(tab => Equals(tab.Header, "Linux"));
             var attach = await ButtonWhenReady("AttachDisplay");
             Invoke(attach);
             var slot = FindControl<ContentControl>("LinuxApplicationsHost") ?? throw new InvalidOperationException("missing presentation slot");

@@ -7,6 +7,10 @@ using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 using Avalonia.Platform.Storage;
+using Avalonia.Rendering.SceneGraph;
+using Avalonia.Skia;
+using Avalonia.Threading;
+using SkiaSharp;
 
 namespace Chrix.Wayland;
 
@@ -19,7 +23,9 @@ sealed class GuestSurface : Control
     IPointer? capture;
     Point? pendingMotion;
     long revision = -1;
-    bool active, composing, hasDeferred;
+    volatile bool active;
+    bool composing, hasDeferred, copyOnly;
+    internal static long SectionDraws;
     uint deferredCode;
     long fingerScrollAt;
     int logicalWidth, logicalHeight;
@@ -101,8 +107,9 @@ sealed class GuestSurface : Control
         foreach (var i in images)
         {
             if (!Window.IsAlive || Window.Relay.Display.Suspended) return;
-            dc.DrawImage(i.Bitmap, new Rect(i.Bitmap.Size), new Rect(left + i.X * zoom, top + i.Y * zoom,
-                i.Width * zoom / i.Scale, i.Height * zoom / i.Scale));
+            var destination = new Rect(left + i.X * zoom, top + i.Y * zoom, i.Width * zoom / i.Scale, i.Height * zoom / i.Scale);
+            if (i.Bitmap is { } bitmap) dc.DrawImage(bitmap, new Rect(bitmap.Size), destination);
+            else dc.Custom(new SectionDraw(this, i, destination));
         }
     }
     void UpdateImages()
@@ -114,8 +121,7 @@ sealed class GuestSurface : Control
             using var scene = Window.AcquireScene();
             if (scene == null) return;
             logicalWidth = scene.Width; logicalHeight = scene.Height;
-            // A bitmap only keeps an identity weak reference, not an uncharged copy of
-            // pixels from a previous CPU scene. Reclaim replaced bitmaps before allocating.
+            // Reclaim stale bitmaps or shared-range references before allocating.
             var livePixels = new HashSet<CpuPixels>();
             foreach (var layer in scene.Layers) livePixels.Add(layer.Pixels);
             foreach (var stale in old.Where(i => !i.Source.TryGetTarget(out var source) || !livePixels.Contains(source))) stale.Dispose();
@@ -124,7 +130,7 @@ sealed class GuestSurface : Control
                 if (!Window.IsAlive || Window.Relay.Display.Suspended) { ClearImages(); return; }
                 var cached = old.FirstOrDefault(i => !reused.Contains(i) && i.Source.TryGetTarget(out var source) && ReferenceEquals(source, layer.Pixels));
                 if (cached != null) { reused.Add(cached); cached.Move(layer); images.Add(cached); }
-                else if (Image.Create(Window, layer) is { } fresh) images.Add(fresh);
+                else if (Image.Create(Window, layer, copyOnly) is { } fresh) images.Add(fresh);
                 else
                 {
                     // No allocation outside the common staging budget. Do not display
@@ -136,18 +142,49 @@ sealed class GuestSurface : Control
         }
         finally { foreach (var image in old) if (!reused.Contains(image)) image.Dispose(); }
     }
-    sealed class Image(SceneLayer layer, WriteableBitmap bitmap, IDisposable debit) : IDisposable
+    void CopyFallback()
+    {
+        if (copyOnly) return;
+        copyOnly = true;
+        ClearImages();
+        InvalidateVisual();
+    }
+
+    sealed class Image(SceneLayer layer, WriteableBitmap? bitmap, IDisposable? debit) : IDisposable
     {
         internal WeakReference<CpuPixels> Source { get; } = new(layer.Pixels);
         internal int X = layer.X, Y = layer.Y, Scale = layer.Scale;
         internal int Width { get; } = layer.PixelWidth;
         internal int Height { get; } = layer.PixelHeight;
-        internal WriteableBitmap Bitmap { get; } = bitmap;
+        internal WriteableBitmap? Bitmap { get; } = bitmap;
+        readonly object lifetime = new();
+        readonly CpuPixels? shared = bitmap == null ? layer.Pixels : null;
         bool disposed;
         internal void Move(SceneLayer next) { X = next.X; Y = next.Y; Scale = next.Scale; }
-        public void Dispose() { if (disposed) return; disposed = true; Bitmap.Dispose(); debit.Dispose(); }
-        internal static Image? Create(WaylandWindow window, SceneLayer layer)
+        public void Dispose()
         {
+            lock (lifetime)
+            {
+                if (disposed) return;
+                disposed = true; Bitmap?.Dispose(); debit?.Dispose(); shared?.Release();
+            }
+        }
+        internal CpuPixels? AcquireShared()
+        {
+            lock (lifetime)
+            {
+                if (disposed || shared == null) return null;
+                shared.AddRef();
+                return shared;
+            }
+        }
+        internal static Image? Create(WaylandWindow window, SceneLayer layer, bool copyOnly)
+        {
+            if (!copyOnly && layer.Pixels.IsShared)
+            {
+                layer.Pixels.AddRef();
+                return new Image(layer, null, null);
+            }
             int maxRow = checked((layer.PixelWidth * 4 + 255) & ~255);
             var reserved = window.ReservePresentationBytes(checked(maxRow * layer.PixelHeight));
             if (reserved == null) return null;
@@ -169,6 +206,55 @@ sealed class GuestSurface : Control
                 return result;
             }
             finally { bitmap?.Dispose(); reserved?.Dispose(); }
+        }
+    }
+
+    // Avalonia may replay a recorded operation later on the render thread, while
+    // immediate drawing does not dispose custom operations. Borrow from the cached
+    // image only at render time. A retired image cannot be resurrected by replay.
+    sealed class SectionDraw(GuestSurface owner, Image source, Rect bounds) : ICustomDrawOperation
+    {
+        public Rect Bounds { get; } = bounds;
+        public bool HitTest(Point point) => Bounds.Contains(point);
+        public bool Equals(ICustomDrawOperation? other) => ReferenceEquals(this, other);
+        public void Dispose() { }
+
+        sealed class Pin : IDisposable
+        {
+            CpuPixels? held;
+            internal Pin(CpuPixels pixels) { pixels.AddRef(); held = pixels; }
+            public void Dispose() => Interlocked.Exchange(ref held, null)?.Release();
+        }
+        static SKImage? Bind(CpuPixels p)
+        {
+            // The broker sets X to 255 as it writes each authorized XRGB chunk.
+            // Both formats are now premultiplied BGRA on the read-only view.
+            var info = new SKImageInfo(p.Width, p.Height, SKColorType.Bgra8888, SKAlphaType.Premul);
+            using var map = new SKPixmap(info, p.Range!.Address(checked(p.Stride * p.Height)), p.Stride);
+            var pin = new Pin(p);
+            try
+            {
+                var image = SKImage.FromPixels(map, static (_, context) => ((Pin)context).Dispose(), pin);
+                if (image == null) pin.Dispose();
+                return image;
+            }
+            catch { pin.Dispose(); throw; }
+        }
+        public void Render(ImmediateDrawingContext context)
+        {
+            if (!owner.active || !owner.Window.IsAlive || owner.Window.Relay.Display.Suspended) return;
+            if (context.TryGetFeature(typeof(ISkiaSharpApiLeaseFeature)) is not ISkiaSharpApiLeaseFeature feature)
+            { Dispatcher.UIThread.Post(owner.CopyFallback); return; }
+            using var lease = feature.Lease();
+            if (source.AcquireShared() is not { } pixels) return;
+            SKImage? bound;
+            try { bound = Bind(pixels); }
+            finally { pixels.Release(); }
+            using var image = bound;
+            if (image == null) { Dispatcher.UIThread.Post(owner.CopyFallback); return; }
+            var dest = new SKRect((float)Bounds.Left, (float)Bounds.Top, (float)Bounds.Right, (float)Bounds.Bottom);
+            lease.SkCanvas.DrawImage(image, dest);
+            Interlocked.Increment(ref SectionDraws);
         }
     }
 

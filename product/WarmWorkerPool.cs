@@ -49,6 +49,18 @@ internal sealed class WarmWorkerPool : IDisposable
         out nuint outChildCin, out nuint outChildCout, out nuint outChildReq, out nuint outChildRsp, out nuint outChildInitrd, out nuint outChildRamSec,
         out nuint outBrokerWaitHandle, out nuint outLocalBrokerWaitHandle, out nuint outChildNetWake);
 
+    static volatile bool dataExportMissing;
+
+    [DllImport("chrix-job", ExactSpelling = true)]
+    static extern int chrix_activate_standby_data(
+        nint handle, uint brokerPid, uint ram,
+        nint brokerCin, nint brokerCout, nint brokerReq, nint brokerRsp, nint brokerInitrd, nint brokerRamSec,
+        in ChrixLaunchOpts opts,
+        out nuint outChildCin, out nuint outChildCout, out nuint outChildReq, out nuint outChildRsp, out nuint outChildInitrd, out nuint outChildRamSec,
+        out nuint outBrokerWaitHandle, out nuint outLocalBrokerWaitHandle, out nuint outChildNetWake,
+        [In, MarshalAs(UnmanagedType.LPArray, SizeConst = 3)] ulong[] broker3,
+        [Out, MarshalAs(UnmanagedType.LPArray, SizeConst = 3)] ulong[] child3);
+
     // The separate entrypoint is required: no opt-in flag or fallback through
     // the ordinary activation API can ever grant live process access.
     [DllImport("chrix-job", ExactSpelling = true)]
@@ -309,6 +321,8 @@ internal sealed class WarmWorkerPool : IDisposable
         public bool claimed => true;
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
         public bool liveChild { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public ulong[]? dataHandles { get; init; }
     }
 
     internal object HandleClaim(uint verifiedClientPid, JsonElement req, NamedPipeServerStream? pipeServer = null)
@@ -323,6 +337,7 @@ internal sealed class WarmWorkerPool : IDisposable
             return new { ok = false, error = "warm pool configuration mismatch" };
 
         bool live = req.GetProperty("op").GetString() == LiveWarmPeer.Operation;
+        var brokerData = live || dataExportMissing ? null : SharedCacheService.ReadDataHandles(req);
         if (live && (pipeServer == null || !allowElevated || machine != 62 || reqAot != null || req.TryGetProperty("initrdPath", out _)
             || !req.TryGetProperty("brokerPid", out var pid) || pid.GetUInt32() != verifiedClientPid))
             return new { ok = false, error = "live standby unavailable" };
@@ -406,15 +421,37 @@ internal sealed class WarmWorkerPool : IDisposable
             nuint cIn, cOut, cReq, cRsp, cInitrd, cRam, brokerWait, cNetWake;
             if (broker != null && !LiveWarmPeer.Matches(broker, verifiedClientPid))
                 return new { ok = false, error = "live broker exited" };
-            int activated = live
-                ? chrix_activate_live_standby(slot.SessionHandle, pipeServer!.SafePipeHandle, ram,
-                    brokerCin, brokerCout, brokerReq, brokerRsp, brokerInitrd, brokerRamSec, in opts,
-                    out cIn, out cOut, out cReq, out cRsp, out cInitrd, out cRam,
-                    out brokerWait, out slot.BrokerWait, out cNetWake)
-                : chrix_activate_standby(slot.SessionHandle, verifiedClientPid, ram,
+            ulong[]? childData = null;
+            int Ordinary() => chrix_activate_standby(slot.SessionHandle, verifiedClientPid, ram,
+                brokerCin, brokerCout, brokerReq, brokerRsp, brokerInitrd, brokerRamSec, in opts,
+                out cIn, out cOut, out cReq, out cRsp, out cInitrd, out cRam,
+                out brokerWait, out slot.BrokerWait, out cNetWake);
+            int activated;
+            if (live)
+                activated = chrix_activate_live_standby(slot.SessionHandle, pipeServer!.SafePipeHandle, ram,
                     brokerCin, brokerCout, brokerReq, brokerRsp, brokerInitrd, brokerRamSec, in opts,
                     out cIn, out cOut, out cReq, out cRsp, out cInitrd, out cRam,
                     out brokerWait, out slot.BrokerWait, out cNetWake);
+            else if (brokerData != null)
+            {
+                childData = new ulong[3];
+                try
+                {
+                    activated = chrix_activate_standby_data(slot.SessionHandle, verifiedClientPid, ram,
+                        brokerCin, brokerCout, brokerReq, brokerRsp, brokerInitrd, brokerRamSec, in opts,
+                        out cIn, out cOut, out cReq, out cRsp, out cInitrd, out cRam,
+                        out brokerWait, out slot.BrokerWait, out cNetWake, brokerData, childData);
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    // Only a missing export is known not to have touched this
+                    // single-use slot. Never retry a native activation failure.
+                    dataExportMissing = true;
+                    activated = Ordinary();
+                }
+                if (!SharedCacheService.ValidDataHandles(childData)) childData = null;
+            }
+            else activated = Ordinary();
             if (activated == 0) return new { ok = false, error = "standby activation refused" };
             liveActivated = live;
 
@@ -455,7 +492,7 @@ internal sealed class WarmWorkerPool : IDisposable
             }
 
             return new ClaimReply(inlineVerified, (ulong)brokerWait, workerPid, epoch, appliedAff, appliedPrio,
-                workerElev, appliedIo, wsBoost, TotalRetired) { liveChild = live };
+                workerElev, appliedIo, wsBoost, TotalRetired) { liveChild = live, dataHandles = childData };
         }
         catch (Exception ex)
         {

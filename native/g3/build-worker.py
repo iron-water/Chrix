@@ -58,6 +58,6 @@ s=runpy.run_path(str(root/'native/g3/replay-integrate.py'))['add_replay'](s)
 p=(root/'probes/g0/sandbox.cpp').read_text();assert p.count('static void sendline(')==1 and p.count('static std::wstring quoted(')==1
 prefix=p.split('static void sendline(')[0];quote=next(line for line in p.splitlines() if line.startswith('static std::wstring quoted('))
 (out/'aot_jitcache.h').write_text((root/'tools/aot/aot_jitcache.h').read_text(encoding='utf-8'),encoding='utf-8')
-for header in ('jitcache-broker.hpp','live-warm.hpp'):
+for header in ('jitcache-broker.hpp','live-warm.hpp','io-ring.hpp'):
     (out/header).write_text((root/'native/g3'/header).read_text(encoding='utf-8'),encoding='utf-8')
-(out/'chrix-launch.cpp').write_text(prefix+'\n#include <objbase.h>\n#include <memory>\n#include "jitcache-broker.hpp"\n'+quote+'\n'+(root/'native/g3/runtime-owner.cpp').read_text()+'\n'+(root/'native/g3/isolated-process.cpp').read_text())
+(out/'chrix-launch.cpp').write_text(prefix+'\n#include <objbase.h>\n#include <memory>\n#include "jitcache-broker.hpp"\n#include "io-ring.hpp"\n'+quote+'\n'+(root/'native/g3/runtime-owner.cpp').read_text()+'\n'+(root/'native/g3/isolated-process.cpp').read_text())

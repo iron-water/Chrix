@@ -326,7 +326,7 @@ internal sealed partial class Compositor
                 if (b == null) continue;
                 int bytes = BufferSpan(b.Pool.Size, b.Offset, b.Width, b.Height, b.Stride, b.Format);
                 var debit = relay.Staging.TryReserve(bytes) ?? throw new ClientError(Status.Limit);
-                try { e.Pixels = new CpuPixels(debit, b.Width, b.Height, b.Stride, bytes); }
+                try { e.Pixels = new CpuPixels(debit, b.Width, b.Height, b.Stride, bytes, b.Format == 1, relay.Section?.Rent(bytes)); }
                 catch { debit.Dispose(); throw; }
             }
         }
@@ -351,6 +351,8 @@ internal sealed partial class Compositor
                     int n = Math.Min(PixelChunk, b.Bytes - e.Next);
                     ulong offset = (ulong)b.Offset + (uint)e.Next;
                     var delivery = new Delivery(); uint id = ++readTop;
+                    if (e.Pixels.Range is { } range)
+                        delivery.Section = new(relay.Stream, relay.Epoch, slot, id, e.Pixels, range.Offset(e.Next, n), n);
                     reads.Add(id, new(e, e.Next, n, delivery)); e.Next += n; e.InFlight++; host.readCount++;
                     var w = new Writer(20); w.U32(id); w.U32(b.Pool.Id); w.U64(offset); w.U32((uint)n);
                     relay.Event(slot, EventKind.ReadPixels, w.Array(), delivery);
@@ -364,13 +366,14 @@ internal sealed partial class Compositor
             commits.Dequeue(); queuedSceneNodes -= batch.Nodes;
             foreach (var e in batch.Edits) Finish(e, true);
         }
-        void Pixels(uint id, Status status, ReadOnlySpan<byte> bytes)
+        void Pixels(uint id, Status status, ReadOnlySpan<byte> bytes, SectionRead? section)
         {
             if (!reads.Remove(id, out var read)) throw new ClientError(Status.BadBuffer);
             host.readCount--; read.Edit.InFlight--;
             long sent = Volatile.Read(ref read.Delivery.SentAt);
-            Require(status == Status.Ok && sent >= 0 && relay.Now - sent < Wire.Timeout && bytes.Length == read.Length, Status.BadBuffer);
-            bytes.CopyTo(read.Edit.Pixels!.Data.AsSpan(read.At, read.Length));
+            Require(status == Status.Ok && sent >= 0 && relay.Now - sent < Wire.Timeout &&
+                ReferenceEquals(section, read.Delivery.Section) && (section?.Length ?? bytes.Length) == read.Length, Status.BadBuffer);
+            if (section == null) bytes.CopyTo(read.Edit.Pixels!.Data.AsSpan(read.At, read.Length));
         }
         void ApplyEdit(Edit e)
         {
@@ -385,9 +388,9 @@ internal sealed partial class Compositor
                 if (s.Current != null) Unref(s.Current);
                 s.Current = u.Buffer; u.Buffer = null;
             }
-            if (e.Pixels is { } p && e.Reading?.Format == 1)
+            if (e.Pixels is { Opaque: true, Data: { } data } p)
                 for (int y = 0; y < p.Height; y++)
-                    for (int x0 = 3; x0 < p.Width * 4; x0 += 4) p.Data[y * p.Stride + x0] = 255;
+                    for (int x0 = 3; x0 < p.Width * 4; x0 += 4) data[y * p.Stride + x0] = 255;
             if (u.Attach || e.Pixels != null) { s.Pixels?.Release(); s.Pixels = e.Pixels; e.Pixels = null; }
         }
         void Finish(Edit e, bool done)

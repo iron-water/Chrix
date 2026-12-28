@@ -94,6 +94,16 @@ internal static class Broker
     static extern uint chrix_wait(nint session, uint milliseconds, out uint code);
 
     [DllImport("chrix-job", ExactSpelling = true)]
+    static extern int chrix_bind_data(nint session, [In] ulong[] broker3, [Out] ulong[] child3);
+
+    static ulong[]? BindData(nint job, ResourceRing ring)
+    {
+        ulong[] child = new ulong[3];
+        try { return chrix_bind_data(job, ring.Handles, child) == 1 ? child : null; }
+        catch (EntryPointNotFoundException) { return null; }
+    }
+
+    [DllImport("chrix-job", ExactSpelling = true)]
     static extern void chrix_close(nint session);
     [DllImport("chrix-job", ExactSpelling = true)]
     static extern nint chrix_live_warm_attach(nint waitHandle, uint workerPid);
@@ -329,6 +339,10 @@ internal static class Broker
             // the presentation identity name the same worker generation; every other launch
             // keeps the per-run random epoch.
             Guid epoch = p.Wayland?.Session ?? p.Audio?.Session ?? Guid.NewGuid();
+            // Replay and live disk freezing require a single serial order across control
+            // and I/O. They retain the original pipe, as do boots without bulk devices.
+            using var dataRing = replay == null && live == null && (roBlock != null || rwBlock != null ||
+                share != null || p.Wayland != null || p.FastNetwork) ? ResourceRing.TryCreate() : null;
             using var workerNetWake = p.Network ? new EventWaitHandle(false, EventResetMode.AutoReset) : null;
             nint workerNetWakeHandle = workerNetWake != null ? workerNetWake.SafeWaitHandle.DangerousGetHandle() : 0;
             // Try claiming a pre-warmed single-use zero-capability AppContainer standby worker first
@@ -365,7 +379,7 @@ internal static class Broker
                         init.SafeFileHandle.DangerousGetHandle(),
                         ramSection != null ? ramSection.DangerousGetHandle() : 0,
                         sched.AffinityMask, sched.PriorityClass, sched.CpuRateCapPct, sched.IoPriority, sched.MemPriority, launchFlags, pipeName, workerNetWakeHandle,
-                        initSecHandle, initSecSize, liveChild: liveChild);
+                        initSecHandle, initSecSize, liveChild: liveChild, dataHandles: dataRing?.Handles);
                 }
                 finally
                 {
@@ -459,7 +473,9 @@ internal static class Broker
                 var wayland = p.Wayland;
                 var audio = p.Audio;
                 var virgl = replay == null ? p.Virgl : null;
-                var session = new ResourceSession(roBlock, rwBlock, share, epoch, control != null ? control.Service : b => b.AsSpan().SequenceEqual("G3-CONTROL-PING"u8) ? b : "DENY"u8.ToArray(), net, hostCmd != null ? hostCmd.DispatchGuest : null, shm != null ? b => shm.Handle(b, fromGuest: true) : null, p.Cpus, computeBridge != null ? computeBridge.DispatchGuest : null, live == null ? null : live.Service, engine == null ? null : engine.ServeRelay, engine != null ? engine.ServeShare : isolatedShares == null ? null : isolatedShares.Serve, wayland == null ? null : wayland.Dispatch, audio == null ? null : audio.Dispatch, telemetry == null ? null : telemetry.Worker, replay == null ? null : replay.Worker, virgl == null ? null : virgl.Dispatch);
+                using var diskRing = replay == null && (roBlock is FileBlock || rwBlock != null) &&
+                    Environment.GetEnvironmentVariable("CHRIX_NO_IORING") != "1" ? IoRingDisk.TryCreate() : null;
+                var session = new ResourceSession(roBlock, rwBlock, share, epoch, control != null ? control.Service : b => b.AsSpan().SequenceEqual("G3-CONTROL-PING"u8) ? b : "DENY"u8.ToArray(), net, hostCmd != null ? hostCmd.DispatchGuest : null, shm != null ? b => shm.Handle(b, fromGuest: true) : null, p.Cpus, computeBridge != null ? computeBridge.DispatchGuest : null, live == null ? null : live.Service, engine == null ? null : engine.ServeRelay, engine != null ? engine.ServeShare : isolatedShares == null ? null : isolatedShares.Serve, wayland == null ? null : wayland.Dispatch, audio == null ? null : audio.Dispatch, telemetry == null ? null : telemetry.Worker, replay == null ? null : replay.Worker, virgl == null ? null : virgl.Dispatch) { DiskRing = diskRing };
                 if (hostCmd != null) session.OnRevokeHostCmd = hostCmd.RevokeAll;
                 if (shm != null) session.OnRevokeShm = shm.Revoke;
                 if (computeBridge != null) session.OnRevokeCompute = computeBridge.Revoke;
@@ -563,6 +579,8 @@ internal static class Broker
                 Task? mountCheck = null;
                 try
                 {
+                    if (dataRing != null && (warmClaim == null ? BindData(job, dataRing) : warmClaim.DataHandles) is { } remote)
+                        session.OfferRing(dataRing, remote);
                     if (live != null) { live.Attach(job, workerPid, warmClaim != null); Volatile.Write(ref control!.Live, live); }
                     if (host != null)
                     {
@@ -602,6 +620,7 @@ internal static class Broker
                             }
                             if (cancel.IsCancellationRequested) { retireReason = "cancelled"; cancel.ThrowIfCancellationRequested(); }
                             if (rpc.IsFaulted) { retireReason = "worker-error"; rpc.GetAwaiter().GetResult(); }
+                            session.CheckRing();
                             if (reader.IsFaulted) { retireReason = "worker-error"; reader.GetAwaiter().GetResult(); }
                             if (mountCheck is { IsCompleted: true }) { mountCheck.GetAwaiter().GetResult(); mountCheck = null; }
                             if (keys)
@@ -703,7 +722,7 @@ internal static class Broker
                     : ((largePageBacked || sharedAotPath != null || !string.IsNullOrWhiteSpace(p.CpuAffinity) || warmClaim != null || hasPrioPriv) ? "userspace-with-1a-prep" : "userspace-baseline");
                 string netMode = net == null ? "none" : net.TransportMode;
                 string diskCache = p.UnsafeDiskCache ? "unsafe" : "durable";
-                Console.Error.WriteLine($"[broker] appContainer=true capabilities=0 workerElevated={workerElev != 0} jobLimit=1 tier={tier} largePages={largePageBacked} affinity=0x{appliedAff:x} priority=0x{appliedPrio:x} cpuCapPct={sched.CpuRateCapPct} netFast={fastNet} fwRules={adminFw?.ActiveRules ?? 0} sharedAot={sharedAotPath != null} calls={session.Calls} denied={session.Denied} blkCalls={session.BlkCalls} blkAvgUs={(session.BlkCalls==0?0:session.BlkTicks*1000000.0/System.Diagnostics.Stopwatch.Frequency/session.BlkCalls):F1} blkIoUs={(session.BlkCalls==0?0:session.BlkIoTicks*1000000.0/System.Diagnostics.Stopwatch.Frequency/session.BlkCalls):F1} exit={exit} ioPrio={appliedIoPrio} wsBoost={wsBoosted != 0} warmPool={warmClaim != null} gcLargePages={gcLargePages} fastVerify={fastVerifyAny} netMode={netMode} diskCache={diskCache} egressProxy={secretProxy != null} egressInjected={secretProxy?.InjectedRequests ?? 0} egressBlocked={secretProxy?.BlockedRequests ?? 0} retire={retireReason} revoked={Volatile.Read(ref revokedCount)} lastRevoke={lastRevokedKind ?? "none"} warmLease={epoch:N}");
+                Console.Error.WriteLine($"[broker] appContainer=true capabilities=0 workerElevated={workerElev != 0} jobLimit=1 tier={tier} largePages={largePageBacked} affinity=0x{appliedAff:x} priority=0x{appliedPrio:x} cpuCapPct={sched.CpuRateCapPct} netFast={fastNet} fwRules={adminFw?.ActiveRules ?? 0} sharedAot={sharedAotPath != null} calls={session.Calls} denied={session.Denied} blkCalls={session.BlkCalls} blkAvgUs={(session.BlkCalls==0?0:session.BlkTicks*1000000.0/System.Diagnostics.Stopwatch.Frequency/session.BlkCalls):F1} blkIoUs={(session.BlkCalls==0?0:session.BlkIoTicks*1000000.0/System.Diagnostics.Stopwatch.Frequency/session.BlkCalls):F1} exit={exit} ioPrio={appliedIoPrio} wsBoost={wsBoosted != 0} warmPool={warmClaim != null} gcLargePages={gcLargePages} fastVerify={fastVerifyAny} netMode={netMode} diskCache={diskCache} egressProxy={secretProxy != null} egressInjected={secretProxy?.InjectedRequests ?? 0} egressBlocked={secretProxy?.BlockedRequests ?? 0} retire={retireReason} revoked={Volatile.Read(ref revokedCount)} lastRevoke={lastRevokedKind ?? "none"} warmLease={epoch:N} dataRing={session.RingActive} dataCalls={dataRing?.Sends ?? 0} dataTx={dataRing?.Sent ?? 0} dataRx={dataRing?.Received ?? 0} ioRing={diskRing != null} ioSubmitted={diskRing?.Submitted ?? 0} ioBatches={diskRing?.Batches ?? 0} ioMax={diskRing?.MaxBatch ?? 0} jumbo={net?.Jumbo == true} {net?.JumboStats}");
                 if (rangeBlock?.IntegrityFailure != null)
                     throw new InvalidDataException("range block integrity check failed: " + rangeBlock.IntegrityFailure.Message, rangeBlock.IntegrityFailure);
                 if (session.BlkCalls > 0 && (p.Cmdline.Contains("chrix.x64-stats=1", StringComparison.Ordinal) || string.Equals(Environment.GetEnvironmentVariable("CHRIX_BLK_STATS"), "1", StringComparison.Ordinal)))

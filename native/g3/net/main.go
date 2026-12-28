@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// IPv4 user-mode network helper. The only packet transport is a private parent/child stdio pair.
+// IPv4 user-mode network helper. Packet transport is private parent/child stdio or SHM.
 // Never listen for administration, open a TAP, change a route, or configure the Windows firewall.
 package main
 
@@ -100,6 +100,10 @@ doneFlags:
 			return err
 		}
 		defer ring.Close()
+		// Use the original command line so either endpoint can still run v1.
+		if fast && winTunDll == "" && winTunAdapter == "" {
+			ring.negotiateGSO()
+		}
 		transport = ring
 	} else if fast {
 		transport = pipe{r: bufio.NewReaderSize(os.Stdin, 256*1024), w: os.Stdout}

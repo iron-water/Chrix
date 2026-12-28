@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+using System.Buffers;
 using System.Runtime.InteropServices;
 
 namespace Chrix.Wayland;
@@ -258,15 +259,32 @@ internal sealed class ByteBudget(int maximum)
     }
 }
 
-internal sealed class CpuPixels(IDisposable reservation, int width, int height, int stride, int bytes)
+internal sealed class CpuPixels(IDisposable reservation, int width, int height, int stride, int bytes,
+    bool opaque, SectionRange? range)
 {
     int references = 1;
-    internal readonly byte[] Data = GC.AllocateUninitializedArray<byte>(bytes);
+    internal readonly byte[]? Data = range == null ? GC.AllocateUninitializedArray<byte>(bytes) : null;
+    internal SectionRange? Range { get; } = range;
+    internal bool IsShared => Range != null;
+    internal bool Opaque { get; } = opaque;
     internal int Width { get; } = width;
     internal int Height { get; } = height;
     internal int Stride { get; } = stride;
-    internal void AddRef() => Interlocked.Increment(ref references);
-    internal void Release() { if (Interlocked.Decrement(ref references) == 0) reservation.Dispose(); }
+    internal void AddRef()
+    {
+        int old;
+        do
+        {
+            old = Volatile.Read(ref references);
+            ObjectDisposedException.ThrowIf(old <= 0, this);
+        } while (Interlocked.CompareExchange(ref references, checked(old + 1), old) != old);
+    }
+    internal void Release()
+    {
+        if (Interlocked.Decrement(ref references) != 0) return;
+        Range?.Return();
+        reservation.Dispose();
+    }
 }
 
 public sealed class SceneLayer
@@ -282,12 +300,23 @@ public sealed class SceneLayer
     {
         if ((uint)row >= (uint)PixelHeight || rowBytes < checked(PixelWidth * 4)) throw new ArgumentOutOfRangeException(nameof(row));
         // This pointer is owned by Avalonia's locked CPU bitmap, never a guest address.
-        Marshal.Copy(Pixels.Data, row * Pixels.Stride, destination, PixelWidth * 4);
+        if (Pixels.Data is { } data) Marshal.Copy(data, row * Pixels.Stride, destination, PixelWidth * 4);
+        else
+        {
+            var scratch = ArrayPool<byte>.Shared.Rent(PixelWidth * 4);
+            try { ReadRow(row, scratch); Marshal.Copy(scratch, 0, destination, PixelWidth * 4); }
+            finally { ArrayPool<byte>.Shared.Return(scratch, clearArray: true); }
+        }
     }
     public void ReadRow(int row, Span<byte> destination)
     {
         if ((uint)row >= (uint)PixelHeight) throw new ArgumentOutOfRangeException(nameof(row));
-        Pixels.Data.AsSpan(row * Pixels.Stride, PixelWidth * 4).CopyTo(destination);
+        var target = destination[..checked(PixelWidth * 4)];
+        int at = checked(row * Pixels.Stride);
+        if (Pixels.Range is not { } range) { Pixels.Data.AsSpan(at, target.Length).CopyTo(target); return; }
+        Pixels.AddRef(); // A retained SceneLayer must not read a recycled mapping after scene disposal.
+        try { range.Read(at, target); }
+        finally { Pixels.Release(); }
     }
 }
 

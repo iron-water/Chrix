@@ -18,6 +18,7 @@ internal sealed class WaylandRuntime(string instanceId, string runId, bool enabl
     bool parked, disposed, displayEnabled = enabled, clipboardAllowed = enabled && clipboardText;
 
     internal Guid Session => session;
+    internal long SectionBytes { get { lock (gate) return lease?.SectionBytes ?? 0; } }
 
     sealed class Flow(ulong id)
     {
@@ -32,6 +33,9 @@ internal sealed class WaylandRuntime(string instanceId, string runId, bool enabl
     sealed class Lease(uint generation)
     {
         internal Guid Id { get; } = Guid.NewGuid();
+        internal Guid PixelSection { get; } = OperatingSystem.IsWindows() &&
+            Environment.GetEnvironmentVariable("CHRIX_NO_WAYLAND_SECTION") != "1" ? Guid.NewGuid() : Guid.Empty;
+        internal long SectionBytes;
         internal uint Generation { get; } = generation;
         internal readonly CancellationTokenSource Stop = new();
         internal readonly SemaphoreSlim Wake = new(0, 1);
@@ -63,7 +67,7 @@ internal sealed class WaylandRuntime(string instanceId, string runId, bool enabl
             byte[] info = JsonSerializer.SerializeToUtf8Bytes(new
             {
                 instanceId, runId, resourceSession = session, lease = next.Id,
-                leaseGeneration = next.Generation, clipboardText = clipboardAllowed
+                leaseGeneration = next.Generation, clipboardText = clipboardAllowed, pixelSection = next.PixelSection
             });
             return new(0, Convert.ToBase64String(info));
         }
@@ -185,7 +189,7 @@ internal sealed class WaylandRuntime(string instanceId, string runId, bool enabl
         var stop = target.Stop.Token;
         try
         {
-            using var pipe = new WaylandPresentationClient(WaylandPresentationChannel.Name(instanceId, runId, target.Id));
+            using var pipe = new WaylandPresentationClient(WaylandPresentationChannel.Name(instanceId, runId, target.Id), target.PixelSection);
             await pipe.ConnectAsync(stop).ConfigureAwait(false);
             long nextCheck = 0;
             while (!stop.IsCancellationRequested)
@@ -265,6 +269,7 @@ internal sealed class WaylandRuntime(string instanceId, string runId, bool enabl
         lock (gate)
         {
             if (lease != target || !target.Flows.ContainsKey(flow.Id)) return;
+            target.SectionBytes = pipe.SectionBytes;
             flow.Terminal = frame[0] != WaylandResource.Keep;
             flow.Reply = frame;
         }

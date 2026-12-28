@@ -31,12 +31,13 @@ internal static class Wire
     internal static void Require(bool condition, Status status = Status.BadState) { if (!condition) throw new ClientError(status); }
 
     internal readonly record struct Header(ushort Major, RequestKind Kind, uint Seq, uint Client, ulong Epoch);
-    internal static Header Decode(ReadOnlySpan<byte> frame)
+    internal static Header Decode(ReadOnlySpan<byte> frame, SectionRead? section = null)
     {
         Need(frame.Length is >= HeaderBytes and <= MaxFrame);
         var r = new Reader(frame);
         Need(r.U32() == Magic);
         var h = new Header(r.U16(), (RequestKind)r.U16(), r.U32(), r.U32(), r.U64());
+        Need(section == null || (h.Kind == RequestKind.PixelData && h.Client == section.Slot.Id && h.Epoch == section.Epoch));
         Need(h.Seq != 0 && (h.Client == 0) == (h.Kind is RequestKind.Hello or RequestKind.Poll));
         Need(h.Kind == RequestKind.Hello || h.Major == Major);
         switch (h.Kind)
@@ -44,7 +45,7 @@ internal static class Wire
             case RequestKind.Hello: r.U32(); break;
             case RequestKind.Poll or RequestKind.OpenClient or RequestKind.CloseClient: break;
             case RequestKind.Wayland: Wayland(ref r, out _, out _); break;
-            case RequestKind.PixelData: Pixel(ref r, out _, out _); break;
+            case RequestKind.PixelData: Pixel(ref r, out _, out _, section); break;
             case RequestKind.ClipboardData: Clip(ref r, out _, out _, out _); break;
             default: throw new InvalidWire();
         }
@@ -69,12 +70,14 @@ internal static class Wire
         return message;
     }
 
-    internal static ReadOnlySpan<byte> Pixel(ref Reader r, out uint id, out Status status)
+    internal static ReadOnlySpan<byte> Pixel(ref Reader r, out uint id, out Status status, SectionRead? section = null)
     {
         id = r.U32(); status = (Status)r.U16(); Need(id != 0 && r.U16() == 0);
         uint n = r.U32();
         Need((status == Status.Ok && n is > 0 and <= PixelChunk) || (status == Status.BadBuffer && n == 0));
-        return r.Take((int)n);
+        if (section == null) return r.Take((int)n);
+        Need(status == Status.Ok && id == section.Id && n == section.Length);
+        return [];
     }
 
     internal static ReadOnlySpan<byte> Clip(ref Reader r, out uint id, out int offset, out ushort flag)
@@ -156,7 +159,7 @@ internal sealed class Writer(int capacity = 64)
     internal byte[] Array() => Span.ToArray();
 }
 
-internal sealed class Delivery { internal long SentAt = -1; }
+internal sealed class Delivery { internal long SentAt = -1; internal SectionRead? Section; }
 internal sealed record QueuedEvent(RelaySlot Slot, EventKind Kind, byte[] Payload, long Enqueued, Delivery? Delivery)
 {
     internal int Size => Wire.EventHeader + Payload.Length;

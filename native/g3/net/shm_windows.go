@@ -47,6 +47,8 @@ type shmRingConn struct {
 	rxRead    *uint32
 	txBuf     []byte
 	rxBuf     []byte
+	gso       *shmGSO
+	readMu    sync.Mutex
 	writeMu   sync.Mutex
 	writeAcc  []byte
 	closed    atomic.Bool
@@ -146,6 +148,15 @@ func (c *shmRingConn) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	if c.gso == nil {
+		return c.readRing(p)
+	}
+	return c.readGSO(p)
+}
+
+func (c *shmRingConn) readRing(p []byte) (int, error) {
 	for {
 		if c.isClosed() {
 			return 0, io.EOF
@@ -211,11 +222,11 @@ func (c *shmRingConn) writeCompleteFrame(frame []byte) error {
 }
 
 func (c *shmRingConn) Write(p []byte) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	if c.isClosed() {
 		return 0, io.ErrClosedPipe
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
 	if len(c.writeAcc) == 0 {
 		off := 0
 		for len(p)-off >= 4 {
@@ -227,7 +238,7 @@ func (c *shmRingConn) Write(p []byte) (int, error) {
 			if len(p)-off < need {
 				break
 			}
-			if err := c.writeCompleteFrame(p[off : off+need]); err != nil {
+			if err := c.writeQEMU(p[off : off+need]); err != nil {
 				return 0, err
 			}
 			off += need
@@ -248,7 +259,7 @@ func (c *shmRingConn) Write(p []byte) (int, error) {
 		if len(c.writeAcc) < need {
 			break
 		}
-		if err := c.writeCompleteFrame(c.writeAcc[:need]); err != nil {
+		if err := c.writeQEMU(c.writeAcc[:need]); err != nil {
 			return 0, err
 		}
 		rem := copy(c.writeAcc, c.writeAcc[need:])
@@ -264,6 +275,15 @@ func (c *shmRingConn) Close() error {
 	atomic.OrUint32(c.flags, shmFlagClosed)
 	_ = windows.SetEvent(c.txEvent)
 	_ = windows.SetEvent(c.rxEvent)
+	// Wake blocked operations before joining them. No timer or packet I/O
+	// may touch the mapping once it has been unmapped.
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.gso != nil && c.gso.timer != nil {
+		c.gso.timer.Stop()
+	}
 	if c.rxReadyEvent != 0 {
 		_ = windows.SetEvent(c.rxReadyEvent)
 		_ = windows.CloseHandle(c.rxReadyEvent)
@@ -275,8 +295,8 @@ func (c *shmRingConn) Close() error {
 	return nil
 }
 
-func (c *shmRingConn) LocalAddr() net.Addr                { return &net.UnixAddr{Name: "chrix-parent", Net: "shm"} }
-func (c *shmRingConn) RemoteAddr() net.Addr               { return &net.UnixAddr{Name: "chrix-worker", Net: "shm"} }
-func (c *shmRingConn) SetDeadline(time.Time) error        { return nil }
-func (c *shmRingConn) SetReadDeadline(time.Time) error    { return nil }
-func (c *shmRingConn) SetWriteDeadline(time.Time) error   { return nil }
+func (c *shmRingConn) LocalAddr() net.Addr              { return &net.UnixAddr{Name: "chrix-parent", Net: "shm"} }
+func (c *shmRingConn) RemoteAddr() net.Addr             { return &net.UnixAddr{Name: "chrix-worker", Net: "shm"} }
+func (c *shmRingConn) SetDeadline(time.Time) error      { return nil }
+func (c *shmRingConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *shmRingConn) SetWriteDeadline(time.Time) error { return nil }

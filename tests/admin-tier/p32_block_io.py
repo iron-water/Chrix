@@ -147,8 +147,8 @@ def cli_env(args: argparse.Namespace) -> dict:
     return env
 
 
-def run_cli(cli: Path, env: dict, *args: str, timeout: int = 120, check: bool = True):
-    r = subprocess.run([str(cli), *args], env=env, stdin=subprocess.DEVNULL,
+def run_cli(cli: list[str], env: dict, *args: str, timeout: int = 120, check: bool = True):
+    r = subprocess.run([*cli, *args], env=env, stdin=subprocess.DEVNULL,
                        capture_output=True, text=True, timeout=timeout,
                        creationflags=subprocess.CREATE_NO_WINDOW)
     if check and r.returncode != 0:
@@ -189,11 +189,12 @@ def main() -> int:
     ap.add_argument("--label", default="run")
     ap.add_argument("--out", default="")
     ap.add_argument("--reuse-env", action="store_true")
+    ap.add_argument("--direct", action="store_true", help="own the broker, switches and counters instead of reusing a daemon")
     args = ap.parse_args()
 
-    cli = Path(args.cli)
+    cli = [args.cli] + (["--internal-app"] if args.direct else [])
     env = cli_env(args)
-    if not cli.is_file():
+    if not Path(args.cli).is_file():
         print(f"missing cli: {cli}", file=sys.stderr)
         return 2
     if not Path(args.assets).is_file():
@@ -207,7 +208,7 @@ def main() -> int:
     log_path = Path(args.home) / f"{args.env_name}-{args.label}-boot.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_f = log_path.open("wb")
-    start_args = [str(cli), "start", args.env_name, "jit", "--init", "chrix",
+    start_args = [*cli, "start", args.env_name, "jit", "--init", "chrix",
                   "--cpus", str(args.cpus), "--admin-opt-in"]
     proc = subprocess.Popen(start_args, env=env, stdin=subprocess.DEVNULL, stdout=log_f,
                             stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
@@ -279,6 +280,11 @@ def main() -> int:
         report["brokerExit"] = proc.returncode
         text = log_path.read_text(encoding="utf-8", errors="replace")
         report["logTail"] = text.splitlines()[-25:]
+        if args.direct:
+            summary = next((s for s in text.splitlines() if s.startswith('[broker] appContainer=')), '')
+            fields = report['broker'] = dict(re.findall(r'(\w+)=(\S+)', summary))
+            if proc.returncode != 0 or fields.get('exit') != '0' or fields.get('appContainer') != 'true' or fields.get('capabilities') != '0':
+                report.setdefault('error', 'missing broker telemetry or unsuccessful shutdown')
 
     print(json.dumps(report, indent=2))
     if args.out:

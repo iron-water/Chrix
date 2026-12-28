@@ -12,7 +12,7 @@ public sealed class WaylandPresentationPresenter(Func<ChrixMachineIdentity, bool
 {
     sealed record Request(string Op, string Path, string? Base64 = null, int Timeout = 5);
     sealed record Reply(int Exit, string Base64);
-    sealed record Grant(string InstanceId, string RunId, Guid ResourceSession, Guid Lease, uint LeaseGeneration, bool ClipboardText);
+    sealed record Grant(string InstanceId, string RunId, Guid ResourceSession, Guid Lease, uint LeaseGeneration, bool ClipboardText, Guid PixelSection = default);
     sealed record DropRequest(string InstanceId, string RunId, string Lease, string Epoch, string[] Files);
     sealed record DropFile(string Name, string GuestPath, long Bytes);
     sealed record DropSkip(string Name, string Reason);
@@ -46,7 +46,7 @@ public sealed class WaylandPresentationPresenter(Func<ChrixMachineIdentity, bool
             cancellationToken.ThrowIfCancellationRequested();
             if (!Approved(machine)) throw new UnauthorizedAccessException("The host display policy changed.");
             host = new(grant.InstanceId, grant.RunId, grant.ResourceSession, grant.Lease, grant.LeaseGeneration, grant.ClipboardText,
-                allowTextInput: true, Approved, (request, cancellation) => DropAsync(brokerPipe, grant, request, cancellation));
+                allowTextInput: true, Approved, (request, cancellation) => DropAsync(brokerPipe, grant, request, cancellation), grant.PixelSection);
             var attachment = await host.Presenter.AttachAsync(machine, cancellationToken);
             return new Attachment(host, attachment, brokerPipe, grant.Lease, () => Approved(machine));
         }
@@ -62,9 +62,12 @@ public sealed class WaylandPresentationPresenter(Func<ChrixMachineIdentity, bool
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         deadline.CancelAfter(TimeSpan.FromSeconds(seconds));
+        // The control server assigns the individual SID, not the elevated token's
+        // default owner. Match Control.Request and verify the peer before any write.
         using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut,
-            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            Chrix.Sdk.LocalPipePeer.Options, System.Security.Principal.TokenImpersonationLevel.Identification);
         await pipe.ConnectAsync(3000, deadline.Token).ConfigureAwait(false);
+        Chrix.Sdk.LocalPipePeer.Verify(pipe);
         await WaylandPresentationChannel.WriteAsync(pipe, JsonSerializer.SerializeToUtf8Bytes(request), deadline.Token).ConfigureAwait(false);
         byte[] body = await WaylandPresentationChannel.ReadAsync(pipe, 262144, deadline.Token).ConfigureAwait(false);
         return JsonSerializer.Deserialize<Reply>(body) ?? throw new IOException("Missing broker reply.");

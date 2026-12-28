@@ -3,6 +3,76 @@
 #pragma once
 #include <winternl.h>
 
+namespace chrix_data {
+// The ABI has no selectable object kind or access mask. From the Worker's
+// perspective the request is signal-only and the response is wait-only.
+constexpr DWORD access[3] = {FILE_MAP_READ | FILE_MAP_WRITE, EVENT_MODIFY_STATE, SYNCHRONIZE};
+
+static bool suitable(HANDLE handle, unsigned slot) noexcept {
+    static auto query = reinterpret_cast<decltype(&NtQueryObject)>(
+        reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryObject")));
+    PUBLIC_OBJECT_BASIC_INFORMATION basic{};
+    if (!query || query(handle, ObjectBasicInformation, &basic, sizeof(basic), nullptr) != 0 ||
+        (basic.GrantedAccess & access[slot]) != access[slot]) return false;
+
+    struct TypeInfo { PUBLIC_OBJECT_TYPE_INFORMATION info; wchar_t text[32]; } type{};
+    if (query(handle, ObjectTypeInformation, &type, sizeof(type), nullptr) != 0) return false;
+    const auto &name = type.info.TypeName;
+    const wchar_t *expected = slot == 0 ? L"Section" : L"Event";
+    if (!name.Buffer || name.Length != wcslen(expected) * sizeof(wchar_t) ||
+        std::memcmp(name.Buffer, expected, name.Length) != 0) return false;
+
+    // Query names only for Section/Event, never on a potentially blocking File.
+    // Unnamed objects have an empty UNICODE_STRING. Oversized names also fail.
+    constexpr auto objectName = static_cast<OBJECT_INFORMATION_CLASS>(1);
+    struct NameInfo { UNICODE_STRING value; wchar_t text[2]; } object{};
+    return query(handle, objectName, &object, sizeof(object), nullptr) == 0 && object.value.Length == 0;
+}
+
+static bool bind(HANDLE broker,HANDLE child,const uintptr_t *broker3,uintptr_t *child3) noexcept {
+    // Pin the three actual objects before checking them. DuplicateHandle with
+    // an explicit mask alone could grant rights absent from the source. Never
+    // use the Broker's original handle numbers again after this step.
+    H local[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        if (!broker3[i] || broker3[i] > INT32_MAX || (broker3[i] & 3u) ||
+            !DuplicateHandle(broker, reinterpret_cast<HANDLE>(broker3[i]), GetCurrentProcess(),
+                             &local[i].v, 0, FALSE, DUPLICATE_SAME_ACCESS) || !suitable(local[i].v, i)) return false;
+    }
+    static auto same = reinterpret_cast<decltype(&CompareObjectHandles)>(
+        reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "CompareObjectHandles")));
+    if (!same || same(local[1].v, local[2].v) || GetLastError() != ERROR_NOT_SAME_OBJECT) return false;
+
+    HANDLE targets[3]{};
+    for (unsigned i = 0; i < 3; ++i) {
+        if (!DuplicateHandle(GetCurrentProcess(), local[i].v, child, &targets[i], access[i], FALSE, 0)) {
+            // No handle numbers have been published. Undo just the successful
+            // transfers, using the original Session.child even if it has exited.
+            while (i) {
+                H discard;
+                DuplicateHandle(child, targets[--i], GetCurrentProcess(), &discard.v, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+            }
+            return false;
+        }
+    }
+    for (unsigned i = 0; i < 3; ++i) child3[i] = reinterpret_cast<uintptr_t>(targets[i]);
+    return true;
+}
+} // namespace chrix_data
+
+extern "C" __declspec(dllexport) int chrix_bind_data(void *session, const uintptr_t *broker3, uintptr_t *child3) {
+    if (!child3) return 0;
+    std::fill_n(child3, 3, 0);
+    auto s = static_cast<Session *>(session);
+    BOOL inJob = FALSE;
+    if (!broker3 || !s || !s->child.v || !s->job.v || !s->sid || s->workerElevated ||
+        !s->workerPid || GetProcessId(s->child.v) != s->workerPid ||
+        !IsProcessInJob(s->child.v, s->job.v, &inJob) || !inJob ||
+        WaitForSingleObject(s->child.v, 0) != WAIT_TIMEOUT ||
+        InterlockedExchange(&s->coldDataAvailable, 0) != 1) return 0;
+    return chrix_data::bind(GetCurrentProcess(), s->child.v, broker3, child3) ? 1 : 0;
+}
+
 namespace chrix_live_warm {
 constexpr DWORD wait_access = SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
 constexpr DWORD live_access = wait_access | PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE;
@@ -100,14 +170,16 @@ static bool isolated_worker(HANDLE process, unsigned expectedPid) {
 }
 } // namespace chrix_live_warm
 
-// Preserve the ordinary pool ABI. Its PID is obtained from the connected pipe
-// by SharedCacheService. No option bit can change the ordinary access mask.
-extern "C" __declspec(dllexport) int chrix_activate_standby(
+// The ordinary pool's PID is obtained from the connected pipe by
+// SharedCacheService. No option bit can change the ordinary access mask.
+extern "C" __declspec(dllexport) int chrix_activate_standby_data(
     void *handle,unsigned brokerPid,unsigned ram,
     HANDLE brokerCin,HANDLE brokerCout,HANDLE brokerReq,HANDLE brokerRsp,HANDLE brokerInitrd,HANDLE brokerRamSec,
     const ChrixLaunchOpts *opts,
     uintptr_t *outChildCin,uintptr_t *outChildCout,uintptr_t *outChildReq,uintptr_t *outChildRsp,uintptr_t *outChildInitrd,uintptr_t *outChildRamSec,
-    uintptr_t *outBrokerWaitHandle,uintptr_t *outLocalBrokerWaitHandle,uintptr_t *outChildNetWake){
+    uintptr_t *outBrokerWaitHandle,uintptr_t *outLocalBrokerWaitHandle,uintptr_t *outChildNetWake,
+    const uintptr_t *broker3,uintptr_t *child3){
+    if (child3) std::fill_n(child3, 3, 0);
     if (!brokerPid) return 0;
     H broker;
     broker.v = OpenProcess(chrix_live_warm::broker_access, FALSE, brokerPid);
@@ -115,7 +187,20 @@ extern "C" __declspec(dllexport) int chrix_activate_standby(
     return chrix_activate_standby_impl(handle,broker,chrix_live_warm::wait_access,ram,
         brokerCin,brokerCout,brokerReq,brokerRsp,brokerInitrd,brokerRamSec,opts,
         outChildCin,outChildCout,outChildReq,outChildRsp,outChildInitrd,outChildRamSec,
-        outBrokerWaitHandle,outLocalBrokerWaitHandle,outChildNetWake);
+        outBrokerWaitHandle,outLocalBrokerWaitHandle,outChildNetWake,broker3,child3);
+}
+
+// Preserve the original 19-argument export for old pools and native fast boot.
+extern "C" __declspec(dllexport) int chrix_activate_standby(
+    void *handle,unsigned brokerPid,unsigned ram,
+    HANDLE brokerCin,HANDLE brokerCout,HANDLE brokerReq,HANDLE brokerRsp,HANDLE brokerInitrd,HANDLE brokerRamSec,
+    const ChrixLaunchOpts *opts,
+    uintptr_t *outChildCin,uintptr_t *outChildCout,uintptr_t *outChildReq,uintptr_t *outChildRsp,uintptr_t *outChildInitrd,uintptr_t *outChildRamSec,
+    uintptr_t *outBrokerWaitHandle,uintptr_t *outLocalBrokerWaitHandle,uintptr_t *outChildNetWake){
+    return chrix_activate_standby_data(handle,brokerPid,ram,
+        brokerCin,brokerCout,brokerReq,brokerRsp,brokerInitrd,brokerRamSec,opts,
+        outChildCin,outChildCout,outChildReq,outChildRsp,outChildInitrd,outChildRamSec,
+        outBrokerWaitHandle,outLocalBrokerWaitHandle,outChildNetWake,nullptr,nullptr);
 }
 
 extern "C" __declspec(dllexport) int chrix_activate_live_standby(

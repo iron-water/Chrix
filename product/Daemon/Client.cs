@@ -106,6 +106,7 @@ internal static class Client
             "APPDATA", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "USERNAME", "USERDOMAIN",
             "CHRIX_NO_AUTO_DEVDRIVE", "CHRIX_NO_WARM_POOL", "CHRIX_NO_LARGE_PAGES", "CHRIX_VERIFY_STRICT",
             "CHRIX_USER_MODE", "CHRIX_CACHE_PIPE", "CHRIX_NO_WINTUN", "CHRIX_NO_FORK_SECTIONS",
+            "CHRIX_NO_GSO", "CHRIX_NO_IORING", "CHRIX_NO_DATA_RING", "CHRIX_NO_WAYLAND_SECTION",
             "CHRIX_COLD_SPACE_BUDGET_BYTES", "CHRIX_IMPORT_MAX_ARCHIVE_BYTES", "CHRIX_BLK_STATS", "CHRIX_9P_STATS", "CHRIX_MOUNT_VERBOSE" })
             if (Environment.GetEnvironmentVariable(key) is { Length: > 0 } value) env[key] = value;
         foreach (string key in new[] { "CHRIX_HOME", "CHRIX_ASSETS", "CHRIX_RUNTIME", "CHRIX_MOUNT_ROOT", "CHRIX_PROJECTION_POOL",

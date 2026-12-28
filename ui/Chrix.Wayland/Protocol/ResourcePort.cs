@@ -20,13 +20,17 @@ public sealed class WaylandResourcePort(WaylandEndpoint endpoint, Guid resourceS
             case WaylandResourceCommand.Open: return [endpoint.Open(resourceSession, stream) ? (byte)1 : (byte)0];
             case WaylandResourceCommand.IsOpen: return [endpoint.IsOpen(resourceSession, stream) ? (byte)1 : (byte)0];
             case WaylandResourceCommand.Close: endpoint.Close(resourceSession, stream); return [];
-            case WaylandResourceCommand.Frame:
-                var reply = endpoint.Exchange(resourceSession, stream, body);
-                var result = new byte[1 + reply.Payload.Length];
-                result[0] = (byte)reply.Action;
-                reply.Payload.CopyTo(result, 1);
-                return result;
+            case WaylandResourceCommand.Frame: return Frame(stream, body, null);
             default: throw new ArgumentException("Unknown private Wayland resource command.", nameof(command));
         }
+    }
+
+    internal byte[] Frame(ulong stream, ReadOnlySpan<byte> body, SectionRead? section)
+    {
+        var reply = endpoint.Exchange(resourceSession, stream, body, section);
+        var result = new byte[1 + reply.Payload.Length];
+        result[0] = (byte)reply.Action;
+        reply.Payload.CopyTo(result, 1);
+        return result;
     }
 }

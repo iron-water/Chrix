@@ -16,10 +16,10 @@ internal sealed partial class Compositor(Relay relay) : IDisposable
     uint Serial() { if (++serial == 0) serial = 1; return serial; }
     uint Time => unchecked((uint)relay.Now);
 
-    internal void Apply(RelaySlot slot, RequestKind kind, byte[] payload)
+    internal void Apply(RelaySlot slot, RequestKind kind, byte[] payload, SectionRead? section)
     {
         if (!clients.TryGetValue(slot.Id, out var c)) clients.Add(slot.Id, c = new Client(this, slot));
-        try { c.Apply(kind, payload); }
+        try { c.Apply(kind, payload, section); }
         catch (ClientError e) { Fail(c, e.Status); }
         catch (InvalidWire) { Fail(c, Status.BadState); }
     }
@@ -116,10 +116,14 @@ internal sealed partial class Compositor(Relay relay) : IDisposable
         }
         static void Op(ushort op, ushort expected, uint version = 1, uint since = 1) => Require(op == expected && version >= since);
 
-        internal void Apply(RequestKind kind, byte[] payload)
+        internal void Apply(RequestKind kind, byte[] payload, SectionRead? section)
         {
             var r = new Reader(payload);
-            if (kind == RequestKind.PixelData) { var bytes = Pixel(ref r, out uint id, out var status); Pixels(id, status, bytes); return; }
+            if (kind == RequestKind.PixelData)
+            {
+                var bytes = Pixel(ref r, out uint id, out var status, section);
+                Pixels(id, status, bytes, section); return;
+            }
             if (kind == RequestKind.ClipboardData) { var bytes = Clip(ref r, out uint id, out int offset, out ushort flag); ReceiveClip(id, offset, flag, bytes); return; }
             var message = Wire.Wayland(ref r, out var fd, out var reference);
             var args = new Reader(message);

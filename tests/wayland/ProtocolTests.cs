@@ -138,12 +138,14 @@ static class ProtocolTests
         internal ulong U64(int at) => System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(Payload.AsSpan(at));
         internal bool Native(uint id, uint obj, ushort opcode) => Kind == EventKind.Wayland && Client == id && U32(8) == obj && U16(12) == opcode;
     }
-    internal sealed class Guest(WaylandResourcePort port, ulong stream)
+    internal delegate byte[] DispatchCommand(ulong stream, uint command, ReadOnlySpan<byte> body);
+    internal sealed class Guest(DispatchCommand dispatch, ulong stream)
     {
+        internal Guest(WaylandResourcePort port, ulong stream) : this(port.Dispatch, stream) { }
         uint seq;
         internal ulong Epoch { get; private set; }
         internal List<Event> Seen { get; } = [];
-        byte[] Dispatch(WaylandResourceCommand cmd, ReadOnlySpan<byte> body) => port.Dispatch(stream, (uint)cmd, body);
+        byte[] Dispatch(WaylandResourceCommand cmd, ReadOnlySpan<byte> body) => dispatch(stream, (uint)cmd, body);
         internal byte[] Exchange(RequestKind kind, uint client, Action<Writer>? body = null, ulong? epochOverride = null)
         {
             var w = new Writer();

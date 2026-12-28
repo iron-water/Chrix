@@ -108,6 +108,7 @@ internal static class Program
                 new BlockDevice(new ReplayBlock(replay,false,hi)),new VsockDevice(bytes=>replay.Exchange(7,input:bytes)),null,null];
             return Boot(b,initSec,initSz,digest,cmdline,mib,mode,new DeviceBus(recordDevices),recordDevices,machine,null,cpus,client,null,replay);
         }
+        client.EnableData(limits);
         bool skipIn=g3_stdin_live()==0;
         bool hasNetWake=limits[17]!=0&&netWake!=0&&g3_set_net_wake(netWake)==1;
         WaylandDispatch? waylandService = limits.Length <= WaylandResource.AvailabilityIndex || limits[WaylandResource.AvailabilityIndex] == 0 ? null :
@@ -116,7 +117,7 @@ internal static class Program
             (stream, command, body) => client.Call(AudioResource.Op, stream, command, body);
         VirglDispatch? virglService = limits.Length <= VirglResource.AvailabilityIndex || limits[VirglResource.AvailabilityIndex] != 1 ? null :
             (stream, command, body) => client.Call(VirglResource.Op, stream, command, body);
-        var devs=new Virtio?[]{new ConsoleDevice(cinStream,coutStream,skipInput:skipIn),lo==0?null:new BlockDevice(new RemoteBlock(client,0,lo)),hi==0?null:new BlockDevice(new RemoteBlock(client,1,hi)),new VsockDevice(bytes=>client.Call(7,payload:bytes),limits[19]==0?null:bytes=>client.Call(12,payload:bytes),limits[20]==0?null:bytes=>client.Call(13,payload:bytes),limits[22]==0?null:bytes=>client.Call(17,payload:bytes),(limits[16]&VsockDevice.DockerLimitBit)==0?null:bytes=>client.Call(VsockDevice.DockerRelayOp,payload:bytes),waylandService,audioService,virglService),limits[16]==0?null:new NinePDevice(bytes=>client.Call(6,payload:bytes)),limits[17]==0?null:new EthernetDevice(x=>client.Call(8,payload:x),()=>client.Call(9),()=>client.Call(14),null,s=>client.CallSpanBody(16,s),hasNetWake?g3_net_wake_seq:null,hasNetWake?g3_net_wake_poll:null)};
+        var devs=new Virtio?[]{new ConsoleDevice(cinStream,coutStream,skipInput:skipIn),lo==0?null:new BlockDevice(new RemoteBlock(client,0,lo)),hi==0?null:new BlockDevice(new RemoteBlock(client,1,hi)),new VsockDevice(bytes=>client.Call(7,payload:bytes),limits[19]==0?null:bytes=>client.Call(12,payload:bytes),limits[20]==0?null:bytes=>client.Call(13,payload:bytes),limits[22]==0?null:bytes=>client.Call(17,payload:bytes),(limits[16]&VsockDevice.DockerLimitBit)==0?null:bytes=>client.Call(VsockDevice.DockerRelayOp,payload:bytes),waylandService,audioService,virglService),limits[16]==0?null:new NinePDevice(bytes=>client.Call(6,payload:bytes)),limits[17]==0?null:new EthernetDevice(x=>client.Call(8,payload:x),()=>client.Call(9),()=>client.Call(14),null,s=>client.CallSpanBody(16,s),hasNetWake?g3_net_wake_seq:null,hasNetWake?g3_net_wake_poll:null,jumbo:limits[17]==3)};
         ((ConsoleDevice)devs[0]!).GetSize=()=>BinaryPrimitives.ReadUInt32LittleEndian(client.Call(10));
         return Boot(b,initSec,initSz,digest,cmdline,mib,mode,new DeviceBus(devs),devs,machine,limits[18]!=0?z=>client.Call(11,payload:z).AsSpan().SequenceEqual(new byte[]{1}):null,cpus,(limits[23]&1)!=0?client:null,(limits[23]&EventWire.LimitFlag)!=0?client:null);
     }

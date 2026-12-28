@@ -9,6 +9,8 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Chrix.Wayland.Tests" />
+    <Compile Include="../../../sdk/dotnet/LocalPipePeer.cs" Link="Transport/LocalPipePeer.cs" />
+    <PackageReference Include="Avalonia.Skia" Version="12.1.3" />
     <ProjectReference Include="../Protocol/Chrix.Wayland.Protocol.csproj" />
     <ProjectReference Include="$(ChrixUiProject)" />
   </ItemGroup>

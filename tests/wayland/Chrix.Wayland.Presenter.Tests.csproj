@@ -9,7 +9,7 @@
     <StartupObject>PresenterTests</StartupObject>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="ProtocolTests.cs;PresenterTests.cs;BrokerTests.cs;FeatureTests.cs;DropTests.cs;../g7/RealGuest.cs" />
+    <Compile Include="ProtocolTests.cs;PresenterTests.cs;BrokerTests.cs;FeatureTests.cs;DropTests.cs;ShmTests.cs;../g7/RealGuest.cs" />
     <None Include="../g7/guest-window.py" Link="guest-window.py" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="../../product/Chrix.csproj" Aliases="ChrixBroker" />
     <ProjectReference Include="../../ui/Chrix.Wayland/Avalonia/Chrix.Wayland.Avalonia.csproj" />

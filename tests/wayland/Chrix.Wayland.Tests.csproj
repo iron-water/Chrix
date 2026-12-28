@@ -5,6 +5,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- The presenter fixture shares our friend assembly name. Never overwrite it. -->
+    <OutputPath Condition="'$(UseArtifactsOutput)' != 'true'">bin/Protocol/$(Configuration)/</OutputPath>
+    <IntermediateOutputPath Condition="'$(UseArtifactsOutput)' != 'true'">obj/Protocol/$(Configuration)/</IntermediateOutputPath>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="ProtocolTests.cs;FeatureTests.cs" />

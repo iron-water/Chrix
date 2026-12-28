@@ -54,6 +54,7 @@ struct Session {
     unsigned appliedPriority=0,workerElevated=0,workerPid=0;
     unsigned appliedIoPriority=0,workingSetBoosted=0;
     LONG standbyAvailable=0; // Pool-owned activation is single-use, including on failure.
+    LONG coldDataAvailable=0; // Only a real cold launch can bind once through chrix_bind_data.
     unsigned machine=0; /* 62 = amd64, 183 = arm64; recorded by the trusted launch path */
     chrix_jc::PreparedCache jc{};
     chrix_jc::BackgroundState jcBg{};
@@ -755,6 +756,7 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
         const bool gcLargePages=opts&&(opts->flags&2u)!=0;
         const bool standbyMode=opts&&(opts->flags&16u)!=0;
         s->standbyAvailable=standbyMode?1:0;
+        s->coldDataAvailable=standbyMode?0:1;
         H token;check(!!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token.v),"broker token");
         auto elevation=info(token.v,TokenElevation);
         const bool brokerElevated=((TOKEN_ELEVATION*)elevation.data())->TokenIsElevated!=0;
@@ -897,14 +899,18 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
         check(ResumeThread(th.v)!=DWORD(-1),"resume");jc_bg_start(s.get());return s.release();
     }catch(const std::exception &e){fprintf(stderr,"[broker] launch: %s\n",e.what());return nullptr;}
 }
-// Only the pool can select a Session. The two entry points below supply an
+namespace chrix_data {
+static bool bind(HANDLE broker,HANDLE child,const uintptr_t *broker3,uintptr_t *child3) noexcept;
+}
+// Only the pool can select a Session. The entry points below supply an
 // already pinned broker process and a fixed access mask, never a mask from IPC.
 static int chrix_activate_standby_impl(
     void *handle,const H &brokerProc,DWORD workerAccess,unsigned ram,
     HANDLE brokerCin,HANDLE brokerCout,HANDLE brokerReq,HANDLE brokerRsp,HANDLE brokerInitrd,HANDLE brokerRamSec,
     const ChrixLaunchOpts *opts,
     uintptr_t *outChildCin,uintptr_t *outChildCout,uintptr_t *outChildReq,uintptr_t *outChildRsp,uintptr_t *outChildInitrd,uintptr_t *outChildRamSec,
-    uintptr_t *outBrokerWaitHandle,uintptr_t *outLocalBrokerWaitHandle,uintptr_t *outChildNetWake){
+    uintptr_t *outBrokerWaitHandle,uintptr_t *outLocalBrokerWaitHandle,uintptr_t *outChildNetWake,
+    const uintptr_t *broker3=nullptr,uintptr_t *child3=nullptr){
     auto s=(Session*)handle;
     if(!s||!s->child.v||!brokerProc.v||ram<CHRIX_RAM_MIN_MIB||ram>chrix_ram_max_mib(s->machine)||!outChildCin||!outChildCout||!outChildReq||!outChildRsp||!outChildInitrd||!outChildRamSec||!outBrokerWaitHandle||!outLocalBrokerWaitHandle)return 0;
     try{
@@ -951,6 +957,13 @@ static int chrix_activate_standby_impl(
         if(opts&&(opts->size==sizeof(ChrixLaunchOpts)||opts->size==sizeof(ChrixLaunchOpts)-8||opts->size==sizeof(ChrixLaunchOpts)-24))
             apply_worker_scheduling(brokerProc.v,brokerTok.v,ram,cRam!=nullptr,opts,s);
 
+        // Optional data plane: only ordinary standby uses this overload. Keep
+        // the verified source and target process objects, never reopen by PID.
+        // Failure disables the ring; activation continues with the original RPC.
+        uintptr_t transferred[3]{};
+        if(broker3&&child3&&workerAccess==(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION))
+            chrix_data::bind(brokerProc.v,s->child.v,broker3,transferred);
+
         // Publish the sole remote handle last. Failure before handoff leaves
         // only local or Worker-owned handles for the pool to retire.
         check(!!DuplicateHandle(GetCurrentProcess(),s->child.v,brokerProc.v,&bWait,workerAccess,FALSE,0),"dup worker wait handle");
@@ -964,6 +977,7 @@ static int chrix_activate_standby_impl(
         *outLocalBrokerWaitHandle=(uintptr_t)localWait.v;
         localWait.v=nullptr;
         if(outChildNetWake)*outChildNetWake=(uintptr_t)cNetWake;
+        if(child3)std::copy_n(transferred,3,child3);
         return 1;
     }catch(const std::exception &e){fprintf(stderr,"[pool] activate: %s\n",e.what());return 0;}
 }

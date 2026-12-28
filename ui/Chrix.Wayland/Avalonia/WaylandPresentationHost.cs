@@ -14,7 +14,7 @@ internal sealed class AvaloniaWaylandPresentationHost : IAsyncDisposable
 
     internal AvaloniaWaylandPresentationHost(string instanceId, string runId, Guid resourceSession,
         Guid lease, uint leaseGeneration, bool allowTextClipboard, bool allowTextInput,
-        Func<ChrixMachineIdentity, bool> approved, WaylandDropHandler? drop)
+        Func<ChrixMachineIdentity, bool> approved, WaylandDropHandler? drop, Guid pixelSection = default)
     {
         string pipeName = WaylandPresentationChannel.Name(instanceId, runId, lease);
         var endpoint = new WaylandEndpoint(instanceId, runId, resourceSession, leaseGeneration);
@@ -25,7 +25,7 @@ internal sealed class AvaloniaWaylandPresentationHost : IAsyncDisposable
             if (machine.InstanceId != instanceId || !approved(machine)) throw new UnauthorizedAccessException("Display approval changed.");
             return ValueTask.FromResult(display);
         }, drop);
-        serverTask = WaylandPresentationServer.ServeAsync(endpoint, resourceSession, pipeName, stop.Token);
+        serverTask = WaylandPresentationServer.ServeAsync(endpoint, resourceSession, pipeName, stop.Token, pixelSection);
     }
 
     public async ValueTask DisposeAsync()
