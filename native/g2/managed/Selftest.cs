@@ -50,6 +50,51 @@ internal static class Selftest
                  plain.R(30)==hot.R(30) && hot.Specialized==(rich?1:0),$"wrong loop eligibility {branch:x8}");
         }
         Console.WriteLine($"PASS {count} checked hot ALU blocks and 8 branch shapes: widths, shifts, NZCV, SP/ZR, reserved encodings, retirement and rewritten executable mappings");
+        CheckFullAlu();
+    }
+    // A loop can span several block widths. Exercise a full block without a
+    // local back-edge, changing its middle via a writable alias between cases.
+    static void CheckFullAlu(){
+        Engine Create(bool jit,bool smp){
+            var ram=new byte[7*4096];for(int i=1;i<=3;i++)Pte(ram,i,0,(ulong)((i+1)<<10)|1);
+            Pte(ram,4,4,(5UL<<10)|0x5b);Pte(ram,4,6,(5UL<<10)|0xd7);
+            for(int i=0;i<16;i++)Wort(ram,5,i,0x910007bd); // add x29,x29,#1
+            var e=new Engine(new Physical(ram){IsSmp=smp},jit){Hot=1};e.M.Context(4096,1);return e;
+        }
+        int count=0;
+        foreach(bool smp in new[]{false,true})foreach(uint sf in new uint[]{0,1}){
+            var plain=Create(false,smp);var hot=Create(true,smp);uint width=sf==0?32u:64u;
+            var words=new HashSet<uint>();
+            foreach(var (d,n,m) in new (uint,uint,uint)[]{(0,1,2),(1,1,2),(2,1,2),(31,1,2),(0,31,2),(0,1,31)}){
+                uint fields=(sf<<31)|(m<<16)|(n<<5)|d;
+                foreach(uint op in new uint[]{0x0a000000,0x2a000000,0x4a000000,0x0b000000,0x4b000000})
+                    foreach(uint shift in new uint[]{0,1,width-1})foreach(uint kind in new uint[]{0,1})
+                        words.Add(op|fields|(kind<<22)|(shift<<10));
+                for(uint cond=0;cond<16;cond++)words.Add(0x1a800000|fields|(cond<<12));
+                for(uint s=0;s<width;s++)words.Add(0x7200001f|(sf<<31)|(sf<<22)|(s<<10)|(n<<5));
+            }
+            // Near misses: shifted flags, ASR, ROR, reserved, CSINC/INV/NEG,
+            // rotated and repeated logical immediate masks, W shift by 32.
+            foreach(uint op in new uint[]{0x2b020020,0x0b820420,0x0ac20420,0x0bc20020,0x1a820420,0x5a820020,0x5a820420,
+                                         0x7201043f,0x7200803f,0x7240003f,0x0b028020,0x4a028020})words.Add(op|(sf<<31));
+            foreach(uint word in words){
+                foreach(var e in new[]{plain,hot})e.M.Write(0x601c,4,word);
+                for(uint f=0;f<16;f++){
+                    foreach(var e in new[]{plain,hot}){
+                        e.S.Pc=0x4000;e.S.Put4(Semantics.Regs+264,f<<28);
+                        e.W(0,0xffeee00080000000);e.W(1,(f&1)==0?0xffffffff00000000:0x8000000080001687);
+                        e.W(2,(f&2)==0?0xffffffff80000001:1);e.W(31,0x123456789abcdef0,true);
+                    }
+                    ulong before=hot.CompiledSteps;var expected=plain.Run(16,100,false);var actual=hot.Run(16,100,false);
+                    hot.S.SavePc();plain.S.SavePc();
+                    Need(actual==expected && hot.Count==plain.Count && hot.Left==plain.Left && hot.Steps==plain.Steps &&
+                         hot.CompiledSteps-before==16-hot.Left && hot.Instruction==plain.Instruction && hot.Address==plain.Address &&
+                         hot.S.Registers.SequenceEqual(plain.S.Registers),$"full block {word:x8} flags={f} smp={smp}");
+                    count++;
+                }
+            }
+        }
+        Console.WriteLine($"PASS {count} full-width ALU differential cases: UP/SMP, all NZCV, SP/ZR, alias, reserved, retirement");
     }
     internal static void CheckPhysical(bool jit){
         const ulong boundary=1UL<<32,first=boundary-2*4096,code=boundary+3*4096,data=code+4096;

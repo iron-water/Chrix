@@ -18,6 +18,8 @@ internal sealed partial class Engine
     internal void Constant(int rd,ulong v){W(rd,v);FinishSimple();}
     internal void AddConstant(int rd,int rn,ulong imm,bool sf){ulong v=R(rn,true)+imm;W(rd,sf?v:(uint)v,true);FinishSimple();}
     internal void RegisterResult(int rd,ulong value,bool sf){W(rd,sf?value:(uint)value);FinishSimple();}
+    internal void SelectRegister(int rd,int rn,int rm,int cond,bool sf)=>RegisterResult(rd,R(Cond(cond)?rn:rm),sf);
+    internal void TestLowBits(int rn,ulong mask,bool sf){Flags(R(rn)&mask,sf,false,false);FinishSimple();}
     internal void FlagImmediate(uint word,int rn,ulong imm){Arith(word,R(rn,true),imm,true);FinishSimple();}
     internal void LoadConstant(int rd,int rn,ulong disp,int size){W(rd,M.Read(R(rn,true)+disp,size));FinishSimple();}
     internal void StoreConstant(int rd,int rn,ulong disp,int size){M.Write(R(rn,true)+disp,size,R(rd));FinishSimple();}
@@ -37,8 +39,8 @@ internal sealed partial class Engine
             var ws=new List<uint>(Width);for(int j=off;j<1024&&ws.Count<Width;j++){uint w=(uint)page.Words[j];ws.Add(w);if((w>>25&14)==10)break;}
             var key=Convert.ToHexString(System.Runtime.InteropServices.MemoryMarshal.AsBytes(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(ws)));
             if(!compiled.TryGetValue(key,out b.Code)){
-                // Larger IL costs more CLR first-use time. Give it only to a checked basic block
-                // with a direct back-edge to its own first instruction, not all short-lived code.
+                // Reserve rich lowering for a direct back-edge to this block's first instruction.
+                // Full-width blocks also lower simple ALU operations in longer loops.
                 bool rich=LoopsToStart(ws) && ws.Exists(MayLower);b.Code=Compile(ws,rich,M.Ram.IsSmp);compiled.Add(key,b.Code);if(rich)Specialized++;
             }
             b.Page=page;b.Revision=page.Version;b.Words=ws.ToArray();
@@ -55,14 +57,19 @@ internal sealed partial class Engine
         else return false;
         return words.Count>1 && delta==-4*(words.Count-1);
     }
+    static bool LogicalShift(uint w)=>(w&0x1f200000)==0x0a000000 && (w>>29&3)<3;
+    static bool SimpleShift(uint w)=>(w>>22&3)<2 && (w>>31!=0 || (w&(1<<15))==0);
     static bool MayLower(uint w)=>(w&0x3f800000)==0x31000000 ||
-        ((w&0x1f200000)==0x0a000000 && (w>>29&3)<3 && (w>>22&3)<2 && (w>>31!=0 || (w&(1<<15))==0)) ||
+        (LogicalShift(w) && SimpleShift(w)) ||
         ((w&0x7fbf0000)==0x13000000 && (w>>22&1)==w>>31 && (w>>31!=0 || (w&(1<<15))==0));
     static Action<Engine> Compile(IReadOnlyList<uint> ws,bool rich,bool smp){
         var dm=new DynamicMethod("A64_basic_block",typeof(void),[typeof(Engine)],typeof(Engine).Module,false);var il=dm.GetILGenerator();var end=il.DefineLabel();
         void self()=>il.Emit(OpCodes.Ldarg_0);void integer(int x)=>il.Emit(OpCodes.Ldc_I4,x);void wide(ulong v)=>il.Emit(OpCodes.Ldc_I8,(long)v);
         void call(string method)=>il.Emit(OpCodes.Call,typeof(Engine).GetMethod(method,BindingFlags.Instance|BindingFlags.NonPublic)!);
         void reg(int n){self();integer(n);integer(0);call(nameof(R));}
+        // A loop longer than Width has no back-edge in its first block. Allow
+        // simple integer IL on full blocks too, without widening short blocks.
+        bool full=ws.Count==Width;
         foreach(uint w in ws){
             // Another vCPU or DMA may rewrite an instruction after block selection.
             if(smp){self();call(nameof(Coherent));il.Emit(OpCodes.Brfalse,end);}
@@ -72,11 +79,20 @@ internal sealed partial class Engine
                 integer((int)w&31);integer((int)(w>>5)&31);wide(v);integer((int)(w>>31));call(nameof(AddConstant));
             }else if(rich && (w&0x3f800000)==0x31000000){ // ADDS/SUBS immediate (including CMP): Rd=31 is ZR, Rn=31 is SP
                 ulong v=w>>10&4095;if((w&(1<<22))!=0)v<<=12;integer((int)w);integer((int)(w>>5)&31);wide(v);call(nameof(FlagImmediate));
-            }else if(rich && (w&0x1f200000)==0x0a000000 && (w>>29&3)<3 && (w>>22&3)<2 && (w>>31!=0 || (w&(1<<15))==0)){
-                // AND/ORR/EOR with LSL/LSR. Truncate a W source BEFORE a right shift.
+            }else if(SimpleShift(w) && (((rich||full) && LogicalShift(w)) || (full && (w&0x3f200000)==0x0b000000))){
+                // AND/ORR/EOR or non-flag ADD/SUB with LSL/LSR; reg 31 is ZR.
+                // Truncate a W source BEFORE a right shift.
                 int shift=(int)(w>>10)&63;bool right=(w&(1<<22))!=0;integer((int)w&31);reg((int)(w>>5)&31);reg((int)(w>>16)&31);
                 if(shift!=0){if(right && w>>31==0){il.Emit(OpCodes.Conv_U4);il.Emit(OpCodes.Conv_U8);}integer(shift);il.Emit(right?OpCodes.Shr_Un:OpCodes.Shl);}
-                il.Emit((w>>29&3) switch{0=>OpCodes.And,1=>OpCodes.Or,_=>OpCodes.Xor});integer((int)(w>>31));call(nameof(RegisterResult));
+                if((w&(1<<24))!=0)il.Emit((w&(1<<30))!=0?OpCodes.Sub:OpCodes.Add);
+                else il.Emit((w>>29&3) switch{0=>OpCodes.And,1=>OpCodes.Or,_=>OpCodes.Xor});
+                integer((int)(w>>31));call(nameof(RegisterResult));
+            }else if(full && (w&0x7fe00c00)==0x1a800000){ // CSEL; not CSINC/CSINV/CSNEG
+                integer((int)w&31);integer((int)(w>>5)&31);integer((int)(w>>16)&31);integer((int)(w>>12)&15);
+                integer((int)(w>>31));call(nameof(SelectRegister));
+            }else if(full && (w&0x7fbf001f)==0x7200001f && (w>>22&1)==w>>31 && (w>>10&63)<(w>>31!=0?63u:31u)){
+                // TST immediate: one element, no rotation, 1..width-1 low bits.
+                integer((int)(w>>5)&31);wide(Ones((int)(w>>10&63)+1));integer((int)(w>>31));call(nameof(TestLowBits));
             }else if(rich && (w&0x7fbf0000)==0x13000000 && (w>>22&1)==w>>31 && (w>>31!=0 || (w&(1<<15))==0)){
                 // SBFM from bit zero, including SXTB/SXTH/SXTW. Rotated and reserved forms fall through.
                 int shift=63-(int)(w>>10&63);integer((int)w&31);reg((int)(w>>5)&31);
