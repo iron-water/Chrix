@@ -140,6 +140,32 @@ internal static class Broker
         return Convert.ToHexString(SHA256.HashData(openedStream)).Equals(expectedSha256, StringComparison.OrdinalIgnoreCase);
     }
 
+    static FileStream OpenUpper(string path, bool playing, FileStream? forkDisk, CancellationToken cancel)
+    {
+        const int SharingViolation = unchecked((int)0x80070020); // HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION)
+        ReadOnlySpan<int> backoffMs = [10, 20, 40, 80, 100]; // Five retries, at most 250 ms of requested waits.
+        long deadline = 0;
+        for (int retry = 0; ; retry++)
+        {
+            // Recheck the grant after each wait. Neither validation nor replay/fork opens are retried.
+            if (Path.GetFileName(path) != "overlay.ext4" || File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
+                throw new InvalidDataException("not an owned upper disk");
+            if (forkDisk != null) return forkDisk;
+            if (playing) return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+
+            try { return new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException ex) when (ex.HResult == SharingViolation && retry < backoffMs.Length)
+            {
+                long now = Environment.TickCount64;
+                if (retry == 0) deadline = now + 250;
+                if (now >= deadline) throw;
+                int delay = (int)Math.Min(backoffMs[retry], deadline - now);
+                Console.Error.WriteLine($"[broker-upper] win32=32 retry={retry + 1} delayMs={delay}");
+                if (cancel.WaitHandle.WaitOne(delay)) cancel.ThrowIfCancellationRequested();
+            }
+        }
+    }
+
     static SafeFileHandle? TryCreateLargePageSection(uint ramMiB)
     {
         if (!OperatingSystem.IsWindows()) return null;
@@ -167,6 +193,9 @@ internal static class Broker
 
     internal static int Run(BootPlan p, Stream input, Stream output, Control? control = null, CancellationToken cancel = default, ReplaySession? replay = null)
     {
+        // The first managed instruction is after any JIT of Run. Compare this
+        // start tick with transferClaim's end tick to separate the call gap.
+        var forkTiming = p.ForkBanks == null ? null : LiveTiming.Start("brokerRun");
         // Explicit RAM ceiling is architecture-specific: amd64 may ask for up to 8 GiB, arm64 stays at 1536 MiB.
         int maxRamMiB = Admission.MaxGuestRamMiBFor(p.Arch);
         if (p.Mode is not ("interp" or "jit") || p.Ram < Admission.MinGuestRamMiB || p.Ram > maxRamMiB || p.Cpus is < 1 or > 8 || p.Timeout is < 1 or > 86400 || p.Cmdline.Length > 450 || p.Cmdline.Any(c => c < ' ' || c > '~' || c == '"' || c == '\\') || p.Digest.Length != 64)
@@ -182,10 +211,12 @@ internal static class Broker
         bool userMode = Environment.GetEnvironmentVariable("CHRIX_USER_MODE") == "1";
         bool accelerated = brokerElevated && !userMode;
 
+        forkTiming?.Step("entry");
         var sched = AdminScheduler.Resolve(p.CpuAffinity, p.Priority, p.CpuRateCapPct, p.AdminOptIn, p.Cpus);
         if (sched.Degraded)
             Console.Error.WriteLine($"[scheduler] degraded priority={sched.PriorityName} reason={sched.DegradedReason}");
 
+        forkTiming?.Step("scheduler");
         string? sharedAotPath = null;
         if (p.Arch == "amd64")
         {
@@ -197,13 +228,16 @@ internal static class Broker
 
         uint machine = p.Arch switch { "arm64" => 183u, "amd64" => 62u, _ => throw new ArgumentException("unsupported guest ISA / CPU mode") };
         bool demandPaged = p.Ram > Admission.MaxGuestRamMiB;
+        forkTiming?.Step("aotResolve");
         using var admission = Admission.Take(p.Ram, demandPaged);
+        forkTiming?.Step("admission");
         bool fastVerifyAny = false;
         using var init = File.OpenRead(p.Initrd);
         if (!VerifyImmutableDigest(p.Initrd, init, p.Digest, out bool initFast))
             throw new InvalidDataException("initramfs digest mismatch");
         fastVerifyAny |= initFast;
         init.Position = 0;
+        forkTiming?.Step("initVerify");
 
         if (p.KernelPath != null)
         {
@@ -246,6 +280,7 @@ internal static class Broker
             | (boostWs ? 8u : 0u)
             | (p.Cpus << 8); // trusted topology for the cold-launch jitcache key
 
+        forkTiming?.Step("launchPolicy");
         string? stageRoot = SharedCacheService.ResolveConfiguredStageRoot();
         string pipeName = SharedCacheService.WarmPipeName;
         bool liveChild = p.ForkBanks != null && accelerated;
@@ -253,6 +288,7 @@ internal static class Broker
                           (p.Live == null || liveChild) && replay == null && p.KernelPath == null && !gcLargePages &&
             !string.Equals(Environment.GetEnvironmentVariable("CHRIX_NO_WARM_POOL"), "1", StringComparison.Ordinal) &&
             HostCapabilities.IsNamedPipeReachable(pipeName);
+        forkTiming?.Step("sharedService");
 
         // On cold launch with verified initrd/kernel, overlap RuntimeOwner staging with lower/upper disk verification.
         // RuntimeOwner still completes BEFORE chrix-net.exe or any inheritable pipes are created, and is cleanly
@@ -289,13 +325,10 @@ internal static class Broker
                 });
             }
 
-            if (p.Upper != null && (Path.GetFileName(p.Upper) != "overlay.ext4" || File.GetAttributes(p.Upper).HasFlag(FileAttributes.ReparsePoint)))
-                throw new InvalidDataException("not an owned upper disk");
-            bool playing = replay?.Playing == true;
+            forkTiming?.Step("lowerOpen"); // Verification may still be running in parallel.
             if (p.ForkBanks != null && (p.Upper == null || p.Live?.Origin?.Fork != true || replay != null))
                 throw new InvalidDataException("unexpected live fork disk grant");
-            using var rw = p.Upper == null ? null : p.ForkBanks?.Disk ?? new FileStream(p.Upper, FileMode.Open,
-                playing ? FileAccess.Read : FileAccess.ReadWrite, playing ? FileShare.Read : FileShare.None);
+            using var rw = p.Upper == null ? null : OpenUpper(p.Upper, replay?.Playing == true, p.ForkBanks?.Disk, cancel);
             if (rw != null)
             {
                 Span<byte> sb = stackalloc byte[136]; rw.Position = 1024; rw.ReadExactly(sb);
@@ -308,9 +341,12 @@ internal static class Broker
             replay?.CheckBoot(p, rw ?? throw new IOException("replay overlay required"));
             var host = p.HostResources;
             if (p.Live != null && (host != p.Live.Resources || control == null)) throw new InvalidDataException("live resource owner missing");
+            forkTiming?.Step("upper");
             // Construct LiveSession BEFORE awaiting RuntimeOwner/lowerVerifyTask so bank verification
             // (overlay.ext4, ram.bin, kernel.bin) overlaps 100% with AppContainer staging and squashfs hashing.
             using var live = p.Live == null ? null : new LiveSession(p, p.Live, rw ?? throw new IOException("live overlay required"), rwBlock == null ? null : () => rwBlock.WriteSeq);
+            forkTiming?.Step("liveConstructed");
+            forkTiming?.Dispose();
             if (lowerVerifyTask != null)
             {
                 bool lowerFast = lowerVerifyTask.GetAwaiter().GetResult();

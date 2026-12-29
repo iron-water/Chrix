@@ -102,7 +102,9 @@ internal static class HotMachineStore
         return m with{EnvelopeSha=Convert.ToHexStringLower(sha)};
     }
     internal static LiveRestore OpenRestore(Instance source,LiveOrigin origin,HotMachineRecord? preloaded=null){
+        using var timing=preloaded==null?LiveTiming.Start("brokerRestore"):null;
         var record=preloaded??Load(source,origin.Label);
+        timing?.Step("load");
         if(origin.Parent!=source.Name||origin.ParentId!=source.Id||record.EnvelopeSha!=origin.EnvelopeSha)
             throw new InvalidDataException("live source checkpoint binding changed");
         string env=Workspace.ExistingDir(source.Name),dir=PathFor(env,origin.Label);
@@ -113,6 +115,7 @@ internal static class HotMachineStore
         if(!HotSnapshot.TryParse(state,out var decoded,out _))throw new InvalidDataException("live worker state invalid");
         bool network=LiveMetadata.HasNetwork(decoded);
         if(network&&!source.Network)throw new UnauthorizedAccessException("source network authorization was retired");
+        timing?.Step("openRestore");
         return new(origin,record,dir,state,network);
     }
     internal static byte[] State(string dir,HotMachineRecord m,bool engine=false){
@@ -189,6 +192,7 @@ internal sealed class LiveSession:IDisposable
     uint seq;
     Capture? capture;
     IDisposable? pendingTransfer;
+    LiveTiming? startup=LiveTiming.Start("liveSession");
     internal LiveSession(BootPlan plan,LiveBoot live,FileStream disk,Func<long>? getDiskWriteSeq=null){
         if(plan.Arch!=live.Guest.Architecture)throw new InvalidDataException("live launch architecture mismatch");
         this.plan=plan;this.live=live;this.disk=disk;this.getDiskWriteSeq=getDiskWriteSeq;
@@ -203,6 +207,7 @@ internal sealed class LiveSession:IDisposable
                 throw new InvalidDataException("live fork banks do not match the sealed transfer");
             if(plan.ForkBanks==null)preVerify=Task.Run(()=>PreVerifyBanks(restored));
         }
+        startup?.Step("runtime");
     }
     void CheckRuntime(HotMachineRecord m){
         if(m.Architecture!=plan.Arch)throw new InvalidDataException("live image architecture mismatch");
@@ -245,23 +250,38 @@ internal sealed class LiveSession:IDisposable
     }
     internal void Detach(){lock(gate){ready=false;job=0;}}
     bool standbyWorker;
-    internal void Attach(nint worker,uint pid,bool standby=false){if(worker==0||pid==0)throw new IOException("missing live worker");job=worker;workerPid=pid;standbyWorker=standby;}
+    internal void Attach(nint worker,uint pid,bool standby=false){
+        if(worker==0||pid==0)throw new IOException("missing live worker");
+        job=worker;workerPid=pid;standbyWorker=standby;
+        startup?.Step(standby?"standbyAttached":"coldAttached");
+    }
     static Outcome Json(object x)=>new(0,Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(x)));
     internal Outcome Status(){
+        LiveTiming? report=null;
+        Outcome result;
         lock(gate){
             using var worker=Process.GetProcessById((int)workerPid);
             using var broker=Process.GetCurrentProcess();
             bool usable=ready&&live.Resources.SharesReady;
-            return Json(new{environment=live.Guest.Name,instanceId=live.Guest.Id,running=usable,root=HotMachineStore.GuestRoot,
+            result=Json(new{environment=live.Guest.Name,instanceId=live.Guest.Id,running=usable,root=HotMachineStore.GuestRoot,
                 processState=usable,restored=usable&&live.Origin!=null,checkpoint=live.Origin?.Label,backend="native-section",
                 anonymousFork=plan.ForkBanks!=null,standby=standbyWorker,
                 workerPid,workerWorkingSetBytes=worker.WorkingSet64,workerPrivateBytes=worker.PrivateMemorySize64,
                 brokerWorkingSetBytes=broker.WorkingSet64,brokerPrivateBytes=broker.PrivateMemorySize64});
+            if(usable&&startup!=null){
+                startup.Step("statusReady");
+                report=startup;startup=null;
+            }
         }
+        // Flush the whole launch once, not inside service or transfer code.
+        report?.Dispose();
+        report?.Flush();
+        return result;
     }
     int checkpointInProgress;
 
     internal async Task<Outcome> Checkpoint(string label,CancellationToken cancellation){
+        using var timing=LiveTiming.Start("capture");
         label=Workspace.Name(label);
         using var budget=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         budget.CancelAfter(TimeSpan.FromSeconds(115));
@@ -284,7 +304,8 @@ internal sealed class LiveSession:IDisposable
                 Directory.CreateDirectory(HotMachineStore.Dir(env));HotMachineStore.RejectLink(HotMachineStore.Dir(env));
                 budget.Token.ThrowIfCancellationRequested();
                 bool ephemeral=HotMachineStore.IsPrivate(env,label);
-                capture=work=new Capture(checked(++seq),HotMachineStore.PathFor(env,label),label,ephemeral,budget.Token);
+                capture=work=new Capture(checked(++seq),HotMachineStore.PathFor(env,label),label,ephemeral,budget.Token,timing);
+                timing?.Step("reserve");
             }
             try{
                 await work.Done.Task.WaitAsync(budget.Token);
@@ -292,6 +313,7 @@ internal sealed class LiveSession:IDisposable
                 // are sealed, so hashing/publication belongs to this checkpoint
                 // caller, outside the private resource reader. Keep 4044 and 4040 live.
                 await ResumeDisplay();
+                timing?.Step("resume");
                 budget.Token.ThrowIfCancellationRequested();
                 try{
                     var result=work.Publish(live.Guest,plan,kernelSha,shimSha);
@@ -303,6 +325,7 @@ internal sealed class LiveSession:IDisposable
                         }
                         previous?.Dispose();
                     }
+                    timing?.Step("publish");
                     return result;
                 }
                 catch(OperationCanceledException){throw;}
@@ -367,13 +390,23 @@ internal sealed class LiveSession:IDisposable
         lock(gate){
             if(disposed)throw new IOException("live worker closed");
             if(op==LiveWire.Prepare&&(frame.Length==0||(frame.Length==1&&frame[0]==1))){
-                try{return Prepare(frame.Length==1&&frame[0]==1);}
+                try{
+                    startup?.Step("awaitPrepare");
+                    var reply=Prepare(frame.Length==1&&frame[0]==1);
+                    startup?.Step("prepare");
+                    return reply;
+                }
                 catch(Exception e){Console.Error.WriteLine("[live] prepare failed: "+e.Message);throw new IOException("live preparation failed",e);}
             }
-            if(op==LiveWire.Ready&&prepared&&!ready&&frame.Length==1&&frame[0]==(live.Origin==null?0:1)){ready=true;return [];}
+            if(op==LiveWire.Ready&&prepared&&!ready&&frame.Length==1&&frame[0]==(live.Origin==null?0:1)){
+                ready=true;
+                startup?.Step("workerReady");
+                return [];
+            }
             var c=capture;
             if(op==LiveWire.Poll&&ready&&frame.Length==0){
                 if(c==null||c.Claimed)return [];
+                c.Timing?.Step("awaitPoll");
                 c.Claimed=true;var b=new byte[4];BinaryPrimitives.WriteUInt32LittleEndian(b,c.Id);return b;
             }
             // Consume Finish after denial/timeouts too; otherwise the worker retires its poller.
@@ -385,7 +418,10 @@ internal sealed class LiveSession:IDisposable
             try{
                 if(c.Done.Task.IsCompleted){if(finish)return [];throw new IOException("closed live transaction");}
                 switch(op){
-                    case LiveWire.Begin:c.Begin(frame[4..],plan);break;
+                    case LiveWire.Begin:
+                        c.Timing?.Step("awaitBegin");
+                        c.Begin(frame[4..],plan);
+                        c.Timing?.Step("begin");break;
                     case LiveWire.Chunk:
                         if(frame.Length==24&&BinaryPrimitives.ReadUInt32LittleEndian(frame.AsSpan(4))==uint.MaxValue){
                             if(job==0)return [];
@@ -395,9 +431,13 @@ internal sealed class LiveSession:IDisposable
                             return [1];
                         }
                         c.Append(frame);break;
-                    case LiveWire.FreezeDisk when frame.Length==4:c.Freeze(disk,live.Resources,getDiskWriteSeq);break;
+                    case LiveWire.FreezeDisk when frame.Length==4:
+                        c.Timing?.Step("captureBanks");
+                        c.Freeze(disk,live.Resources,getDiskWriteSeq);
+                        c.Timing?.Step("freezeDisk");break;
                     case LiveWire.Finish when finish:
                         if(frame[4]!=1)throw new IOException("worker could not seal the machine");
+                        c.Timing?.Step("awaitFinish");
                         c.Done.TrySetResult();break;
                     default:throw new IOException("invalid live transaction");
                 }
@@ -420,8 +460,11 @@ internal sealed class LiveSession:IDisposable
             catch{}
         }
     }
-    sealed class Capture(uint id,string final,string label,bool ephemeral,CancellationToken cancel):IDisposable
+    sealed class Capture(uint id,string final,string label,bool ephemeral,CancellationToken cancel,LiveTiming? timing):IDisposable
     {
+        // The worker records steps under gate up to Finish; the checkpoint
+        // continuation resumes recording only after the Done handoff.
+        internal readonly LiveTiming? Timing=timing;
         internal readonly uint Id=id;
         internal readonly TaskCompletionSource Done=new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal bool Claimed;
@@ -588,7 +631,9 @@ internal sealed class LiveSession:IDisposable
                 new(new(diskBytes,dSha),new(lengths[0],rSha),new(lengths[1],kSha),new(state.Length,sSha)),
                 backend,frozen.Shares,frozen.Ports,frozen.Grants);
             cancel.ThrowIfCancellationRequested();
+            Timing?.Step("metadata");
             string envelope=HotMachineStore.Seal(BankDirectory,m,flush:!ephemeral);
+            Timing?.Step("seal");
             cancel.ThrowIfCancellationRequested();
             if(!movedPrivateStage)Directory.Move(stage,final);
             if(ramSection!=null){

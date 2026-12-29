@@ -631,12 +631,14 @@ internal static partial class SharedCacheService
         string? pipeNameOverride = null, nint netWake = 0, nint initrdSection = 0, uint initrdSize = 0, bool liveChild = false,
         ulong[]? dataHandles = null)
     {
+        using var timing = liveChild ? LiveTiming.Start("poolClaim") : null;
         if (WarmPoolDisabled) return null;
         bool liveSent = false;
         try
         {
             string pipe = pipeNameOverride ?? WarmPipeName;
             if (!HostCapabilities.IsNamedPipeReachable(pipe)) return null;
+            timing?.Step("reachable");
             bool wantData = !liveChild && ValidDataHandles(dataHandles);
             var rep = RequestPipe(new
             {
@@ -667,6 +669,7 @@ internal static partial class SharedCacheService
                 flags,
                 netWake = (ulong)netWake
             }, pipe, 1500, requirePeer: true, liveConnected: liveChild ? () => liveSent = true : null);
+            timing?.Step("claimRpc");
             if (liveChild && rep.TryGetProperty("activated", out var activated) && activated.GetBoolean())
                 throw new IOException("live standby transfer aborted");
             if (rep.TryGetProperty("ok", out var ok) && ok.GetBoolean() && rep.TryGetProperty("claimed", out var cl) && cl.GetBoolean())
@@ -687,6 +690,7 @@ internal static partial class SharedCacheService
                 if (liveChild && (!rep.GetProperty("liveChild").GetBoolean() || rep.GetProperty("leaseEpoch").GetString() != epoch
                     || result.WorkerElevated != 0 || !LiveWarmPeer.Matches(received, result.WorkerPid)))
                     throw new IOException("live standby identity mismatch");
+                timing?.Step("workerVerified");
                 received.SetHandleAsInvalid(); // sole owner becomes Broker.Run
                 return result;
             }

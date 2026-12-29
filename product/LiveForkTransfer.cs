@@ -133,8 +133,11 @@ internal static class LiveForkTransfer
 
     internal static Banks Take(Instance child, LiveOrigin origin)
     {
+        using var timing = LiveTiming.Start("transferClaim");
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        return Receive(child, origin, timeout.Token).GetAwaiter().GetResult();
+        var banks = Receive(child, origin, timeout.Token).GetAwaiter().GetResult();
+        timing?.Step("received");
+        return banks;
     }
 
     static async Task<Banks> Receive(Instance child, LiveOrigin origin, CancellationToken ct)

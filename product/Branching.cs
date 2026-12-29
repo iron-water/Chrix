@@ -1066,8 +1066,12 @@ internal static class Branching
 
     internal static object HotCheckpoint(string envName,string label,string? expectedId=null)
     {
+        using var timing=LiveTiming.Start("hotCheckpoint");
         var source=Workspace.Get(envName,expectedId);
-        return LiveCli.Request(source,"live-checkpoint",Workspace.Name(label),120);
+        timing?.Step("source");
+        var result=LiveCli.Request(source,"live-checkpoint",Workspace.Name(label),120);
+        timing?.Step("checkpointRpc");
+        return result;
     }
 
     internal static LiveCli.EarlyLaunch? PrepareLiveFork(Instance parent,string target){
@@ -1078,9 +1082,12 @@ internal static class Branching
 
     internal static object HotFork(string source,string branchName,string? label=null,string? expectedId=null,CancellationToken cancellation=default)
     {
+        using var batch=LiveTiming.Collect();
+        using var timing=LiveTiming.Start("hotFork");
         var parent=Workspace.Get(source,expectedId);
         Workspace.Name(branchName);
         if(Directory.Exists(Workspace.Dir(branchName)))throw new IOException("branch already exists");
+        timing?.Step("preflight");
         long start=Stopwatch.GetTimestamp();
         bool ephemeral=label==null;
         label=Workspace.Name(label??"fork-"+Guid.NewGuid().ToString("N"));
@@ -1092,11 +1099,16 @@ internal static class Branching
             using var reservation=new FileStream(marker,FileMode.CreateNew,FileAccess.Write,FileShare.None);
         }
         bool captured=false;
+        object result;
         try{
             cancellation.ThrowIfCancellationRequested();
+            timing?.Step("reserve");
             using var early=ephemeral?PrepareLiveFork(parent,branchName):null;
+            timing?.Step(early==null?"earlySkipped":"earlyLaunch");
             _=HotCheckpoint(source,label,parent.Id);captured=true;
-            return RestoreLive(parent,label,branchName,start,fork:true,allocateOnConflict:false,cancellation:cancellation,early:early);
+            timing?.Step("checkpoint");
+            result=RestoreLive(parent,label,branchName,start,fork:true,allocateOnConflict:false,cancellation:cancellation,early:early);
+            timing?.Step("restore");
         }finally{
             // A mapped bank may outlive the directory entry; never expose this backing tag.
             if(marker!=null){
@@ -1107,6 +1119,8 @@ internal static class Branching
                 }catch(Exception e)when(e is IOException or UnauthorizedAccessException){Console.Error.WriteLine("[live] retained private fork banks");}
             }
         }
+        timing?.Step("cleanup");
+        return result;
     }
 
     internal static object HotRestore(string source,string label,string target,string? expectedId=null,bool fork=false,
@@ -1116,6 +1130,8 @@ internal static class Branching
     static object RestoreLive(Instance parent,string label,string target,long start,bool fork,bool allocateOnConflict,CancellationToken cancellation,
         IsolatedPlacement? isolated=null,LiveCli.EarlyLaunch? early=null)
     {
+        using var batch=LiveTiming.Collect();
+        using var timing=LiveTiming.Start("restoreLive");
         cancellation.ThrowIfCancellationRequested();
         if(parent.DockerIsolated is {} original && (!fork||isolated==null||isolated.Scope!=original.Scope||
             isolated.Compatibility!=original.Compatibility||isolated.ManifestSha256!=original.ManifestSha256||isolated.CanBind))
@@ -1123,9 +1139,12 @@ internal static class Branching
         if(parent.DockerIsolated==null&&isolated!=null)throw new InvalidDataException("Invalid isolated checkpoint source");
         if(fork&&allocateOnConflict)throw new ArgumentException("fork never inherits host listeners");
         if(!fork&&HotMachineStore.IsPrivate(Workspace.ExistingDir(parent.Name),label))throw new FileNotFoundException("live checkpoint not found");
+        timing?.Step("preflight");
         var loaded=HotMachineStore.Load(parent,label);
+        timing?.Step("load");
         var origin=new LiveOrigin(parent.Name,parent.Id,label,loaded.EnvelopeSha,fork,allocateOnConflict);
         var image=HotMachineStore.OpenRestore(parent,origin,loaded);
+        timing?.Step("openRestore");
         var m=image.Record;
         var meta=Workspace.New(target,m.RootSha,"restricted",null,false,[]) with{
             Architecture=m.Architecture,DefaultRam=m.RamMiB,DefaultCpus=m.Cpus,Lightweight=parent.Lightweight,Live=true,Network=image.Network,
@@ -1134,9 +1153,11 @@ internal static class Branching
         bool ephemeralFork=fork&&HotMachineStore.IsPrivate(Workspace.ExistingDir(parent.Name),label);
         bool sectionFork=Workspace.UsesForkSections(m);
         if(sectionFork&&!ephemeralFork)throw new InvalidDataException("anonymous sections require a private live fork");
+        timing?.Step("metadata");
         if(early!=null){
             if(!ephemeralFork)throw new InvalidDataException("prelaunch requires an untagged live fork");
             meta=meta with{Id=early.InstanceId};
+            timing?.Step("earlyBrokerWait");
         }
         string final=Workspace.Dir(target),stage=Workspace.Stage(final),backend;
         LiveTicket ticket;
@@ -1167,6 +1188,7 @@ internal static class Branching
             cancellation.ThrowIfCancellationRequested();
             Directory.Move(stage,final);
         }catch{Workspace.RemoveStage(stage);throw;}
+        timing?.Step("stage");
         try{
             LiveGrants.LaunchGrants grants;
             using(Workspace.AcquireLease(target)){
@@ -1177,9 +1199,11 @@ internal static class Branching
                 if(image.Network&&!parent.Network)throw new UnauthorizedAccessException("source network authorization was retired");
                 if(Workspace.Get(target,meta.Id).Id!=meta.Id||Workspace.PendingLive(final)!=ticket)
                     throw new InvalidDataException("staged child changed");
+                timing?.Step("stageBinding");
                 grants=LiveGrants.Reissue(parent,meta,m.Metadata?.Grants??[],
                     m.Metadata?.Shares.Select(LiveMetadata.ShareRef).ToArray()??[]);
                 new LiveResources(meta,grants,image).Validate();
+                timing?.Step("grantRebinding");
             }
             _=LiveCli.StartDetached(meta,origin,cancellation,()=>{
                 _=Workspace.Get(target,meta.Id);
@@ -1188,6 +1212,7 @@ internal static class Branching
                 // Atomic visibility barrier, after the bound guest/9P/ports have all acknowledged readiness.
                 File.Delete(Path.Combine(final,Workspace.PendingLiveFile));
             },sectionFork:sectionFork,early:early);
+            timing?.Step("startDetached");
             return new{environment=target,branch=target,instanceId=meta.Id,parent=parent.Name,checkpoint=label,label,
                 processState=true,root=HotMachineStore.GuestRoot,backend="native-section-cow",diskBackend=backend,cpus=m.Cpus,
                 ramBytes=(long)m.RamMiB<<20,readyMs=ElapsedMs(start),grantsRebound=grants.Shares.Length!=0||grants.Permissions.Length!=0};

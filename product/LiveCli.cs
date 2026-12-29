@@ -65,43 +65,66 @@ internal static partial class LiveCli
     }
 
     internal static JsonElement StartDetached(Instance x,LiveOrigin? origin,CancellationToken cancellation=default,Action? publish=null,bool sectionFork=false,EarlyLaunch? early=null){
+        using var timing=LiveTiming.Start("startDetached");
         if(!Workspace.IsIdle(x.Name))throw new IOException("destination is busy");
         cancellation.ThrowIfCancellationRequested();
         using var budget=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         budget.CancelAfter(TimeSpan.FromSeconds(x.Architecture=="arm64" ? 270 : 120));
         string pipe=Workspace.Pipe(x);
+        timing?.Step("preflight");
         uint pid;
         using var child=early==null?Launch(Environment.ProcessPath??throw new IOException("missing CLI executable"),x,out pid)
             :early.Take(x,out pid);
-        Outcome Probe(Operation operation, int ms){
-            using var timeout=CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
-            timeout.CancelAfter(ms);
-            _=Workspace.Get(x.Name,x.Id);
-            return Control.Request(pipe,operation,timeout.Token,pid).GetAwaiter().GetResult();
+        Outcome Probe(string kind,Operation operation,int ms){
+            long begin=timing?.Timestamp??0;
+            bool? exitZero=null;
+            try{
+                using var timeout=CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
+                timeout.CancelAfter(ms);
+                _=Workspace.Get(x.Name,x.Id);
+                var reply=Control.Request(pipe,operation,timeout.Token,pid).GetAwaiter().GetResult();
+                exitZero=reply.Exit==0;
+                return reply;
+            }finally{timing?.Probe(kind,begin,exitZero);}
+        }
+        void Backoff(int ms){
+            long begin=timing?.Timestamp??0;
+            budget.Token.WaitHandle.WaitOne(ms);
+            timing?.Waited(begin);
         }
         try{
-            early?.Release(x,origin,budget.Token);
-            if(sectionFork)LiveForkTransfer.Register(x,origin??throw new InvalidDataException("missing fork origin"),pid,child,budget.Token);
+            timing?.Step(early==null?"launch":"earlyTake");
+            if(early!=null){
+                early.Release(x,origin,budget.Token);
+                timing?.Step("earlyRelease");
+            }
+            if(sectionFork){
+                LiveForkTransfer.Register(x,origin??throw new InvalidDataException("missing fork origin"),pid,child,budget.Token);
+                timing?.Step("transferRegister");
+            }
             int pollMs=10;
             while(Alive(child)&&!budget.IsCancellationRequested){
+                timing?.Round();
                 JsonElement? verified=null;
                 try{
-                    var agent=Probe(new("daemon-run-id","agent-ready",Timeout:1),1500);
-                    if(agent.Exit!=0){budget.Token.WaitHandle.WaitOne(pollMs);pollMs=pollMs<25?pollMs+5:50;continue;}
-                    var status=Probe(new("live-status","status",Timeout:1),1600);
+                    var agent=Probe("agent",new("daemon-run-id","agent-ready",Timeout:1),1500);
+                    if(agent.Exit!=0){Backoff(pollMs);pollMs=pollMs<25?pollMs+5:50;continue;}
+                    var status=Probe("status",new("live-status","status",Timeout:1),1600);
                     if(status.Exit==0){
                         var s=JsonSerializer.Deserialize<JsonElement>(Convert.FromBase64String(status.Base64));
                         if(s.GetProperty("instanceId").ValueEquals(x.Id)&&s.GetProperty("running").GetBoolean()&&
                            s.GetProperty("restored").GetBoolean()==(origin!=null)&&
-                           Probe(GuestProgram.Pack("/bin/sh",["-c","exit 0"],"/",[],6),7500).Exit==0) verified=s;
+                           Probe("shell",GuestProgram.Pack("/bin/sh",["-c","exit 0"],"/",[],6),7500).Exit==0) verified=s;
                     }
                 }catch(Exception e)when(e is IOException or TimeoutException or OperationCanceledException){}
                 if(verified is {} ready&&Alive(child)){
                     budget.Token.ThrowIfCancellationRequested();
+                    timing?.Step("readiness");
                     publish?.Invoke();
+                    timing?.Step("publish");
                     return ready;
                 }
-                budget.Token.WaitHandle.WaitOne(pollMs);
+                Backoff(pollMs);
                 pollMs=pollMs<25?pollMs+5:50;
             }
             cancellation.ThrowIfCancellationRequested();
@@ -115,12 +138,16 @@ internal static partial class LiveCli
         }
     }
     static int Serve(string[] a){
+        using var batch=LiveTiming.Collect();
+        var timing=LiveTiming.Start("brokerStage");
         if(!LiveGrants.ValidId(a[2]))throw new ArgumentException("invalid live broker instance ID");
         LiveTicket? expected=null;
         Instance x;
         try{x=Workspace.Get(a[1],a[2]);}
         catch(Exception e)when((e is FileNotFoundException or DirectoryNotFoundException)&&!Directory.Exists(Workspace.Dir(a[1]))){
+            timing?.Step("earlyBroker");
             expected=WaitForStage(a[1],a[2]);
+            timing?.Step("waitForStage");
             x=Workspace.Get(a[1],a[2]);
         }
         string dir=Workspace.ExistingDir(x.Name);
@@ -142,14 +169,22 @@ internal static partial class LiveCli
         var original=Console.Error;
         try{
             Console.SetError(output);
+            timing?.Step("ticketBinding");
+            timing?.Dispose();
             return Workspace.Start(x.Name,"jit",0,86400,live:true,resume:origin,liveId:x.Id,liveOutput:guest);
         }catch(Exception e){output.WriteLine("[live] broker launch failed: "+e.GetType().Name+" at "+e.TargetSite?.Name);throw;}
-        finally{Console.SetError(original);}
+        finally{
+            // A failed launch may never have served a usable status.
+            try{batch?.Flush();}finally{Console.SetError(original);}
+        }
     }
     internal static int Run(string[] a){
         if(a.Length<2)throw new ArgumentException("live action and environment required");
         if(a[0] is "exec" or "cancel")return LiveCommand.Run(a);
         if(a[0]=="--serve"&&a.Length==3)return Serve(a);
+        bool measure=a is ["start",_,"--detach"] or ["checkpoint" or "restore" or "fork",..];
+        using var batch=measure?LiveTiming.Collect():null;
+        using var timing=measure?LiveTiming.Start("liveCli"):null;
         string name=Workspace.Name(a[1]);
         if(a[0]=="start"&&a.Length==2)return Workspace.Start(name,"jit",0,86400,live:true);
         object result=a[0] switch{
@@ -161,7 +196,10 @@ internal static partial class LiveCli
             "restore" when a.Length==4=>Branching.HotRestore(name,a[2],a[3]),
             "drop" when a.Length==2=>Drop(name),
             _=>throw new ArgumentException("invalid live command")};
-        Console.WriteLine(JsonSerializer.Serialize(result));return 0;
+        timing?.Step("dispatch");
+        Console.WriteLine(JsonSerializer.Serialize(result));
+        timing?.Step("output");
+        return 0;
     }
     static object Drop(string name){
         var binding=Workspace.Read<BranchRecord>(Path.Combine(Workspace.ExistingDir(name),"branch.json"));
