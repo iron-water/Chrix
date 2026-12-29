@@ -20,8 +20,11 @@ RECORDS = tuple(f'notices/{arch}/{file}' for arch in ('worker', 'x64')
 RUNTIME_NOTICES = ('LICENSE.TXT', 'THIRD-PARTY-NOTICES.TXT')
 PUBLISH = {'chrix.exe': 'product/Chrix.csproj',
            'worker/Chrix.Worker.exe': 'native/g3/managed/Chrix.Worker.csproj'}
-SDK_FILES = ('sdk/js/chrix.mjs', 'sdk/js/README.md', 'sdk/python/chrix.py', 'sdk/python/README.md')
-REQUIRED = {*NATIVE, *RECORDS, *PUBLISH, *SDK_FILES, 'COPYING', 'notices/upstream.txt', 'notices/go.sum',
+# Old inventory-v1 bundles predate the optional Python execution adapter.
+# Ship it in new assemblies without invalidating older recorded inventories.
+SDK_CORE = ('sdk/js/chrix.mjs', 'sdk/js/README.md', 'sdk/python/chrix.py', 'sdk/python/README.md')
+SDK_FILES = (*SDK_CORE, 'sdk/python/agent_exec.py')
+REQUIRED = {*NATIVE, *RECORDS, *PUBLISH, *SDK_CORE, 'COPYING', 'notices/upstream.txt', 'notices/go.sum',
             'notices/managed-arm64.txt', 'worker/self-contained-v1', 'assets/manifest.json',
             'notices/network-build.txt', 'notices/components.json',
             *(f'notices/dotnet/{f}' for f in RUNTIME_NOTICES)}

@@ -17,7 +17,6 @@ internal static class Compatibility
     const string RawFile = ":chrix-stdio";
     internal const int SmallFileLimit = 65536;
     internal const long StreamedFileLimit = 1L << 30;
-    static readonly ConcurrentDictionary<(string Instance, string Id), CancellationTokenSource> LiveRuns = new();
     static readonly HashSet<string> ForbiddenOptions = new(StringComparer.Ordinal)
     {
         "--admin-opt-in", "--admin-firewall", "--net-wintun", "--large-pages", "--gc-large-pages",
@@ -449,27 +448,48 @@ internal static class Compatibility
         && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.')
         ? value : throw new RpcFault(-32602, "invalid live execution id");
 
+    // Pin the registration under Router's normal gate, before claiming the pipes.
+    // Only launches are subject to the budget pause; cancellation must stay available.
+    internal static (string? Name, bool Launching) ExecutionTarget(JsonElement argv)
+    {
+        if (argv.GetArrayLength() >= 2 && argv[0].ValueEquals("run")) return (argv[1].GetString(), true);
+        if (argv.GetArrayLength() >= 3 && argv[0].ValueEquals("live") && argv[1].GetString() is "exec" or "cancel")
+            return (argv[2].GetString(), argv[1].ValueEquals("exec"));
+        return (null, false);
+    }
+
+    // A single CLI namespace for both backends. Capture the precise operation,
+    // never look up the id a second time (it may already have been reused).
+    static readonly ConcurrentDictionary<(string Instance, string Id), LiveRun> LiveRuns = new();
+    sealed class LiveRun((string Instance, string Id) key, Func<CancellationToken, Task<bool>> cancel) : IDisposable
+    {
+        internal Task<bool> Cancel(CancellationToken ct) => cancel(ct);
+        public void Dispose() => LiveRuns.TryRemove(new(key, this));
+    }
+
+    internal static IDisposable RegisterLive(Instance instance, string id, Func<CancellationToken, Task<bool>> cancel)
+    {
+        var key = (instance.Id, id);
+        var running = new LiveRun(key, cancel);
+        if (!LiveRuns.TryAdd(key, running))
+            throw new RpcFault(-32005, $"live exec id '{id}' is already running in environment '{instance.Name}'");
+        return running;
+    }
+
     static async Task<int> CancelLiveAsync(RpcCall call, string[] args, CancellationToken ct)
     {
         if (args is not ["live", "cancel", var name, "--id", var executionId]) throw new RpcFault(-32602, "live cancel NAME --id ID");
         string id = LiveId(executionId);
-        var instance = Catalog.Resolve(name);
-        if (LiveRuns.TryGetValue((instance.Id, id), out var running))
-        {
-            try
-            {
-                await running.CancelAsync().ConfigureAwait(false);
-                return await Print(call, JsonSerializer.Serialize(new { cancelled = true, environment = instance.Name, id }), ct).ConfigureAwait(false);
-            }
-            catch (ObjectDisposedException) { }
-        }
+        var instance = Catalog.Resolve(name, call.Instance.Id);
+        if (LiveRuns.TryGetValue((instance.Id, id), out var running) && await running.Cancel(ct).ConfigureAwait(false))
+            return await Print(call, JsonSerializer.Serialize(new { cancelled = true, environment = instance.Name, id }), ct).ConfigureAwait(false);
         return await Print(call, $"chrix live: no live exec '{id}' in environment '{instance.Name}'", ct, error: true, exit: 2).ConfigureAwait(false);
     }
 
     static async Task<int> RunGuestAsync(RpcCall call, string[] args, CancellationToken ct)
     {
         const int InputLimit = 48 * 1024;
-        bool live = args[0] == "live", hasInput = false;
+        bool live = args[0] == "live", hasInput = false, stream = false;
         int at = live ? 3 : 2, seconds = 120;
         string cwd = "/", abi = "native";
         string? id = null;
@@ -482,26 +502,40 @@ internal static class Compatibility
                 case "--abi" when !live && at < args.Length: abi = args[at++]; break;
                 case "--id" when live && at < args.Length: id = LiveId(args[at++]); break;
                 case "--stdin": hasInput = true; break;
+                case "--stream": stream = true; break;
                 default: throw new RpcFault(-32602, "unknown or incomplete run option; use -- before the guest program");
             }
         }
         if (at >= args.Length - 1 || (live && id == null)) throw new RpcFault(-32602, "run requires -- /absolute/guest/program; live exec also requires --id ID");
-        var instance = Catalog.Resolve(args[live ? 2 : 1]);
-        byte[] stdin = [];
-        if (hasInput && call.Has("stdin"))
+        call.Instance = Catalog.Resolve(args[live ? 2 : 1], call.Instance.Id);
+        if (stream)
         {
-            byte[] data = new byte[InputLimit + 1];
-            int length = await call.Stream("stdin").ReadAtLeastAsync(data, data.Length, false, ct).ConfigureAwait(false);
-            if (length > InputLimit) throw new RpcFault(-32602, "guest stdin limit is 48 KiB");
-            stdin = data[..length];
+            if (abi != "native") throw new RpcFault(-32602, "--stream requires the native guest ABI");
+            if (!args[at + 1].StartsWith('/') || Encoding.UTF8.GetByteCount(args[at + 1]) > 4095 || Encoding.UTF8.GetByteCount(cwd) > 4095)
+                throw new RpcFault(-32602, "expected absolute guest paths (max 4095 UTF-8 bytes)");
+            return await Execution.RunCli(call, args[(at + 1)..], cwd, seconds * 1000, hasInput, id, ct).ConfigureAwait(false);
         }
-        var operation = GuestProgram.ForAbi(abi, args[at + 1], args[(at + 2)..], cwd, stdin, seconds);
+
+        // Preserve ARG1's bounded input and redirected background-process semantics by default.
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        if (id != null && !LiveRuns.TryAdd((instance.Id, id), cancel))
-            throw new RpcFault(-32005, $"live exec id '{id}' is already running in environment '{instance.Name}'");
+        async Task<bool> CancelLegacy(CancellationToken _)
+        {
+            try { await cancel.CancelAsync().ConfigureAwait(false); return true; }
+            catch (ObjectDisposedException) { return false; }
+        }
+        using var running = id == null ? null : RegisterLive(call.Instance, id, CancelLegacy);
         try
         {
-            var result = await BrokerCall(instance, operation, cancel.Token).ConfigureAwait(false);
+            byte[] stdin = [];
+            if (hasInput && call.Has("stdin"))
+            {
+                byte[] data = new byte[InputLimit + 1];
+                int length = await call.Stream("stdin").ReadAtLeastAsync(data, data.Length, false, cancel.Token).ConfigureAwait(false);
+                if (length > InputLimit) throw new RpcFault(-32602, "guest stdin limit is 48 KiB");
+                stdin = data[..length];
+            }
+            var operation = GuestProgram.ForAbi(abi, args[at + 1], args[(at + 2)..], cwd, stdin, seconds);
+            var result = await BrokerCall(call.Instance, operation, cancel.Token).ConfigureAwait(false);
             var (stdout, stderr) = GuestProgram.Split(result);
             await Task.WhenAll(call.Stream("stdout").WriteAsync(stdout, ct).AsTask(),
                 call.Stream("stderr").WriteAsync(stderr, ct).AsTask()).ConfigureAwait(false);
@@ -511,7 +545,6 @@ internal static class Compatibility
         {
             return await Print(call, "chrix live: cancelled", ct, error: true, exit: 130).ConfigureAwait(false);
         }
-        finally { if (id != null) LiveRuns.TryRemove((instance.Id, id), out _); }
     }
 
     internal static bool IsForegroundBoot(string[] a) => a[0] is "start" or "boot" || a is ["live", "start", _];

@@ -11,7 +11,7 @@ namespace Chrix.Product;
 internal static class Execution
 {
     const int Unsupported = -32003, NotFound = -32004, Conflict = -32005;
-    const int StaleControl = 3, UnsupportedControl = 95;
+    const int StaleControl = 3, UnconfirmedControl = 5 /* EIO */, UnsupportedControl = 95;
     const int NativeInputLimit = GuestStream.Block, NativeOutputLimit = 65536 - 4;
     const int Chunk = 16 * 1024, MaxSpec = 24 * 1024;
     const int MaxJobs = 64, MaxJobsPerInstance = 4, MaxHistory = 512;
@@ -54,7 +54,8 @@ internal static class Execution
     }
     sealed record Completion(int? Exit, RpcFault? Fault, long At)
     {
-        internal object Result() => Fault is { } fault ? throw fault : new { exit = Exit!.Value };
+        internal int ExitCode => Fault is { } fault ? throw fault : Exit!.Value;
+        internal object Result() => new { exit = ExitCode };
     }
     sealed class Owner(string id)
     {
@@ -78,19 +79,41 @@ internal static class Execution
         internal (string, string) Key => (Instance.Id, Id);
         internal (string, string) TerminalKey => (Instance.Id, PtyId!);
         // Gate protects registration and control; only the owning worker mutates event state.
-        internal CancellationTokenSource? DirectCancellation;
+        internal CancellationTokenSource? Withdrawal, DirectCancellation;
         internal Task? Cancelling;
         internal bool ControlsFinished;
-        internal bool Dispatched, StartedConfirmed;
+        internal bool Cli { get; init; }
+        internal IDisposable? LiveRegistration;
+        internal bool Dispatched, StartedConfirmed, LiveCancelled;
         internal int? GuestExit;
 
         object Correlation() => TaskId is { } taskId ? new { executionId = Id, taskId } : (object)new { executionId = Id };
+
+        internal void StopWorker()
+        {
+            try { Lost.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
+
+        // The last local veto and the first (possibly partial) launch write must
+        // have a single ordering. Never hold Gate across transport I/O.
+        internal void CommitLaunch(CancellationToken token)
+        {
+            lock (Gate)
+            {
+                token.ThrowIfCancellationRequested();
+                Withdrawal!.Token.ThrowIfCancellationRequested();
+                DirectCancellation?.Token.ThrowIfCancellationRequested(); // linked token callbacks may still be queued
+                if (Owner.Disconnected || Lost.IsCancellationRequested) throw new OperationCanceledException();
+                Dispatched = true;
+            }
+        }
 
         internal void ConfirmStarted()
         {
             if (StartedConfirmed) return;
             StartedConfirmed = true;
-            Lifecycle.Emit("exec.started", Instance.Name, Correlation(), RunId);
+            if (!Cli) Lifecycle.Emit("exec.started", Instance.Name, Correlation(), RunId);
         }
 
         internal void ConfirmExit(int exit)
@@ -102,7 +125,7 @@ internal static class Execution
 
         internal void EmitOutcome()
         {
-            if (!Dispatched) return;
+            if (Cli || !Dispatched) return;
             if (GuestExit is int exit)
             {
                 object data = TaskId is { } taskId ? new { executionId = Id, taskId, exit } : new { executionId = Id, exit };
@@ -130,11 +153,7 @@ internal static class Execution
             case "exec.cancel":
             {
                 var (job, _) = Find(call);
-                if (job == null) return new { cancelled = false };
-                int status = await Dispatch(job, ActionCode.Cancel, 0, 0, call.Cancellation);
-                if (status == StaleControl) return new { cancelled = false };
-                CheckAction(status, "guest cancellation");
-                return new { cancelled = true };
+                return new { cancelled = job != null && await Cancel(job, call.Cancellation) };
             }
             case "exec.signal":
             {
@@ -173,6 +192,14 @@ internal static class Execution
         throw new RpcFault(-32603, $"{operation} failed (guest errno {status})");
     }
 
+    static async Task<bool> Cancel(Job job, CancellationToken ct)
+    {
+        int status = await Dispatch(job, ActionCode.Cancel, 0, 0, ct);
+        if (status == StaleControl) return false;
+        CheckAction(status, "guest cancellation");
+        return true;
+    }
+
     static async Task<int> Dispatch(Job job, ActionCode action, int a, int b, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
@@ -182,6 +209,15 @@ internal static class Execution
             bool terminalControl = action is ActionCode.Resize or ActionCode.Hangup;
             if (!terminalControl && job.ControlsFinished) return StaleControl;
             if (job.DirectCancellation != null) return DispatchDirect(job, action);
+            if (action == ActionCode.Cancel && !job.Dispatched && job.Withdrawal != null)
+            {
+                if (job.Owner.Disconnected || job.Lost.IsCancellationRequested || job.Done.Task.IsCompleted) return StaleControl;
+                // CancelAsync sets the token synchronously; CommitLaunch checks it
+                // under this same lock, even if Open returns a descriptor late.
+                job.ControlsFinished = true;
+                job.Cancelling = job.Withdrawal.CancelAsync();
+                return 0; // locally prevented; no guest signal or exit is inferred
+            }
             if (!job.Commands.Writer.TryWrite(command))
             {
                 if (job.Done.Task.IsCompleted || job.Lost.IsCancellationRequested)
@@ -199,13 +235,17 @@ internal static class Execution
         if (job.ControlsFinished || job.Lost.IsCancellationRequested) return StaleControl;
         if (action != ActionCode.Cancel) return UnsupportedControl;
         job.Cancelling ??= job.DirectCancellation!.CancelAsync();
-        return 0; // cancellation was requested, not an acknowledgement of a specific guest exit
+        // The legacy exec.run fallback has no signal acknowledgement after handoff.
+        // Withdrawing the local request alone cannot prove the guest stopped.
+        if (job.Withdrawal != null && job.Dispatched) return UnconfirmedControl;
+        return 0; // local withdrawal or session retirement, not a POSIX exit
     }
 
     static CancellationToken EnableDirect(Job job)
     {
         lock (Gate)
         {
+            job.Withdrawal?.Token.ThrowIfCancellationRequested();
             job.DirectCancellation = new CancellationTokenSource();
             // A cancel/signal may already be queued while the optional relay was being discovered.
             while (job.Commands.Reader.TryRead(out var waiting))
@@ -255,8 +295,11 @@ internal static class Execution
         if (RunningId(job.Instance) != job.RunId) throw new RpcFault(Conflict, "machine run has changed");
     }
 
-    static Job Reserve(RpcCall call, string runId, bool terminal, int timeoutMs)
+    static Job Reserve(RpcCall call, string runId, bool terminal, int timeoutMs, bool wire = false)
     {
+        // CLI streams share owner lifetime and slot limits, not the public execution
+        // registry, history or events. A caller's --id is only a live CLI handle.
+        bool cli = call.Method == "cli.invoke";
         string id = call.Str("executionId", Guid.NewGuid().ToString("N"));
         bool register;
         Owner owner;
@@ -264,7 +307,7 @@ internal static class Execution
         lock (Gate)
         {
             var key = (call.Instance.Id, id);
-            if (Active.ContainsKey(key)) throw new RpcFault(Conflict, "executionId is already active");
+            if (!cli && Active.ContainsKey(key)) throw new RpcFault(Conflict, "executionId is already active");
             if (liveJobs >= MaxJobs || Owners.Values.Sum(o => o.Jobs.Count(j => j.Instance.Id == call.Instance.Id)) >= MaxJobsPerInstance)
                 throw new RpcFault(Conflict, "guest execution slots are busy");
             register = !Owners.TryGetValue(call.ConnectionId, out var existing);
@@ -272,9 +315,12 @@ internal static class Execution
             if (owner.Disconnected) throw new OperationCanceledException();
             if (register) Owners.Add(call.ConnectionId, owner);
             job = new Job(call.Instance, owner, id, terminal ? Guid.NewGuid().ToString("N") : null,
-                runId, call.Has("taskId") ? call.Str("taskId") : null, timeoutMs);
-            Active.Add(key, job);
-            History.Remove(key);
+                runId, call.Has("taskId") ? call.Str("taskId") : null, timeoutMs) { Cli = cli, Withdrawal = wire ? new() : null };
+            if (!cli)
+            {
+                Active.Add(key, job);
+                History.Remove(key);
+            }
             if (terminal) Terminals.Add(job.TerminalKey, job);
             owner.Jobs.Add(job);
             liveJobs++;
@@ -292,11 +338,7 @@ internal static class Execution
             if (owner.Jobs.Count == 0) Owners.Remove(owner.Id);
             jobs = [.. owner.Jobs];
         }
-        foreach (var job in jobs)
-        {
-            try { job.Lost.Cancel(); }
-            catch (ObjectDisposedException) { }
-        }
+        foreach (var job in jobs) job.StopWorker();
     }
 
     static void Complete(Job job, int? exit, RpcFault? fault)
@@ -305,10 +347,14 @@ internal static class Execution
         lock (Gate)
         {
             if (job.Done.Task.IsCompleted) return;
-            Active.Remove(job.Key);
-            History[job.Key] = result;
-            Finished.Enqueue((job.Key, result));
-            PruneHistory();
+            if (job.Cli) job.LiveRegistration?.Dispose();
+            else
+            {
+                Active.Remove(job.Key);
+                History[job.Key] = result;
+                Finished.Enqueue((job.Key, result));
+                PruneHistory();
+            }
             job.Done.TrySetResult(result);
         }
         job.Started.TrySetResult(fault);
@@ -332,12 +378,14 @@ internal static class Execution
         }
         job.Commands.Writer.TryComplete();
         while (job.Commands.Reader.TryRead(out var waiting))
-            waiting.Ack.TrySetResult(waiting.Action is ActionCode.Resize or ActionCode.Hangup ? 2 : StaleControl);
+            waiting.Ack.TrySetResult(waiting.Action is ActionCode.Resize or ActionCode.Hangup ? 2 :
+                job.Dispatched && job.GuestExit == null ? UnconfirmedControl : StaleControl);
         job.Lost.Dispose();
-        if (job.DirectCancellation is { } direct) _ = DisposeDirectCancellation(direct, job.Cancelling);
+        if (job.Withdrawal is { } withdrawal) _ = DisposeCancellation(withdrawal, job.Cancelling);
+        if (job.DirectCancellation is { } direct) _ = DisposeCancellation(direct, job.Cancelling);
     }
 
-    static async Task DisposeDirectCancellation(CancellationTokenSource source, Task? cancellation)
+    static async Task DisposeCancellation(CancellationTokenSource source, Task? cancellation)
     {
         try { if (cancellation != null) await cancellation; }
         catch (AggregateException) { } // completion and cleanup must not depend on cancellation callbacks
@@ -395,26 +443,49 @@ internal static class Execution
     internal static async Task<object> Begin(RpcCall call, bool spawn, bool terminal)
     {
         string[]? argv = call.Has("argv") ? call.Params.GetProperty("argv").EnumerateArray().Select(e => e.GetString()!).ToArray() : null;
+        string? cwd = call.Has("cwd") ? call.Str("cwd") : terminal && argv == null ? null : "/";
+        int timeoutMs = call.Int("timeoutMs", terminal ? 0 : 120_000);
+        var job = Start(call, argv, cwd, timeoutMs, call.Has("stdin"), terminal, allowDirect: !spawn && !terminal);
+        if (!spawn) return (await job.Done.Task.WaitAsync(call.Cancellation)).Result();
+        if (await job.Started.Task.WaitAsync(call.Cancellation) is { } fault) throw fault;
+        return terminal ? new { ptyId = job.PtyId, executionId = job.Id } : (object)new { executionId = job.Id };
+    }
+
+    internal static async Task<int> RunCli(RpcCall call, string[] argv, string cwd, int timeoutMs,
+        bool hasInput, string? liveId, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var job = Start(call, argv, cwd, timeoutMs, hasInput && call.Has("stdin"), terminal: false, allowDirect: false, liveId);
+        // cli.invoke also has an outer request deadline, independent of connection loss.
+        using var stop = ct.Register(job.StopWorker);
+        int exit = (await job.Done.Task.WaitAsync(ct)).ExitCode;
+        // Either a local withdrawal before dispatch or an acknowledged guest cancel.
+        return job.LiveCancelled ? 130 : exit;
+    }
+
+    static Job Start(RpcCall call, string[]? argv, string? cwd, int timeoutMs, bool stdin,
+        bool terminal, bool allowDirect, string? liveId = null)
+    {
         if ((argv == null && !terminal) || (argv != null && (argv.Length == 0 || string.IsNullOrEmpty(argv[0]) || argv.Any(arg => arg == null || arg.Contains('\0')))))
             throw new RpcFault(-32602, "argv must have a nonempty program and contain no NUL");
-        string? cwd = call.Has("cwd") ? call.Str("cwd") : terminal && argv == null ? null : "/";
         if (cwd != null && (!cwd.StartsWith('/') || cwd.Contains('\0')))
             throw new RpcFault(-32602, "cwd must be an absolute Linux path");
-        int timeoutMs = call.Int("timeoutMs", terminal ? 0 : 120_000);
         int cols = terminal ? call.Int("cols") : 0, rows = terminal ? call.Int("rows") : 0;
         byte[] spec = JsonSerializer.SerializeToUtf8Bytes(new
         {
             argv, cwd, cols, rows,
-            stdin = call.Has("stdin"), stdout = call.Has("stdout"), stderr = call.Has("stderr")
+            stdin, stdout = call.Has("stdout"), stderr = call.Has("stderr")
         });
         if (spec.Length > MaxSpec) throw new RpcFault(-32602, "guest argv and cwd exceed the 24 KiB launch envelope");
         call.Cancellation.ThrowIfCancellationRequested();
         string runId = RunningId(call.Instance);
-        Job job = Reserve(call, runId, terminal, timeoutMs);
+        Job job = Reserve(call, runId, terminal, timeoutMs, wire: true);
         Stream input = Stream.Null, output = Stream.Null, error = Stream.Null;
         try
         {
-            input = call.TakeStream("stdin"); output = call.TakeStream("stdout"); error = call.TakeStream("stderr");
+            if (stdin) input = call.TakeStream("stdin");
+            output = call.TakeStream("stdout"); error = call.TakeStream("stderr");
+            if (liveId != null) job.LiveRegistration = Compatibility.RegisterLive(job.Instance, liveId, ct => Cancel(job, ct));
         }
         catch
         {
@@ -423,11 +494,9 @@ internal static class Execution
             Release(job);
             throw;
         }
-        byte pipes = (byte)((call.Has("stdin") ? 1 : 0) | (call.Has("stdout") ? 2 : 0) | (call.Has("stderr") ? 4 : 0));
-        _ = Work(job, new Launch(argv, cwd, spec, !spawn && !terminal, cols, rows, pipes), input, output, error);
-        if (!spawn) return (await job.Done.Task.WaitAsync(call.Cancellation)).Result();
-        if (await job.Started.Task.WaitAsync(call.Cancellation) is { } fault) throw fault;
-        return terminal ? new { ptyId = job.PtyId, executionId = job.Id } : (object)new { executionId = job.Id };
+        byte pipes = (byte)((stdin ? 1 : 0) | (call.Has("stdout") ? 2 : 0) | (call.Has("stderr") ? 4 : 0));
+        _ = Work(job, new Launch(argv, cwd, spec, allowDirect, cols, rows, pipes), input, output, error);
+        return job;
     }
 
     static void ClosePipe(Stream stream)
@@ -445,6 +514,11 @@ internal static class Execution
         Task stdout = Task.CompletedTask, stderr = Task.CompletedTask;
         using var inputStop = CancellationTokenSource.CreateLinkedTokenSource(lost);
         using var outputStop = CancellationTokenSource.CreateLinkedTokenSource(lost);
+        ValueTask CancellationNotice()
+        {
+            outputStop.CancelAfter(TimeSpan.FromSeconds(30));
+            return error.WriteAsync(Encoding.UTF8.GetBytes("chrix live: cancelled" + Environment.NewLine), outputStop.Token);
+        }
         long limit = job.TimeoutMs == 0 ? long.MaxValue : job.Opened + job.TimeoutMs;
         long keepUntil = 0, lastWrite = Environment.TickCount64;
         bool stdinClosed = false, terminalClosed = false;
@@ -452,7 +526,7 @@ internal static class Execution
         int? exit = null;
         try
         {
-            using (var opening = CancellationTokenSource.CreateLinkedTokenSource(lost))
+            using (var opening = CancellationTokenSource.CreateLinkedTokenSource(lost, job.Withdrawal!.Token))
             {
                 // An old image may need to launch the Python relay. Never extend the caller's deadline.
                 int openBudget = job.Instance.Architecture == "arm64" ? 130_000 : 45_000;
@@ -469,8 +543,7 @@ internal static class Execution
                     int remaining = (int)Math.Clamp(limit - Environment.TickCount64, 0, int.MaxValue);
                     if (job.TimeoutMs != 0 && remaining == 0) throw new OperationCanceledException();
                     var payload = launch.Encode(job.TimeoutMs == 0 ? 0 : remaining, wire.Native, job.TaskId != null);
-                    opening.Token.ThrowIfCancellationRequested();
-                    job.Dispatched = true;
+                    job.CommitLaunch(opening.Token);
                     byte[] status = await wire.Exchange(payload, opening.Token);
                     if (status.Length != 1 || status[0] is not (0 or 126 or 127))
                         throw new IOException("invalid guest launch acknowledgement");
@@ -560,6 +633,7 @@ internal static class Execution
                     lock (Gate) Terminals.Remove(job.TerminalKey);
                     terminalClosed = true;
                 }
+                if (job.Cli && action == ActionCode.Cancel && ack == 0) job.LiveCancelled = true;
                 inFlight?.Ack.TrySetResult(ack);
                 inFlight = null;
                 if (code >= 0 && exit == null)
@@ -572,6 +646,7 @@ internal static class Execution
                     // Exec relays close their socket immediately after the final reply. Drain the
                     // outstanding raw pipe writes before publishing the result; do not poll again.
                     await Task.WhenAll(stdout, stderr).WaitAsync(TimeSpan.FromSeconds(30), lost);
+                    if (job.LiveCancelled) await CancellationNotice();
                     ClosePipe(output); ClosePipe(error);
                     PublishCompletion(job, exit, null);
                     if (job.PtyId == null || terminalClosed) break;
@@ -582,22 +657,34 @@ internal static class Execution
                     await Task.Delay(keepUntil != 0 ? 250 : 5, lost);
             }
         }
-        catch (OperationCanceledException) when (job.DirectCancellation?.IsCancellationRequested == true && !lost.IsCancellationRequested)
-        {
-            fault = new RpcFault(-32603, job.Dispatched
-                ? "legacy guest cancellation requested; guest exit was not confirmed" : "execution cancelled before guest launch");
-        }
-        catch (OperationCanceledException) when (!job.StartedConfirmed && !lost.IsCancellationRequested && Environment.TickCount64 >= limit)
-        {
-            // 124 is the request's deadline outcome, not evidence that we received a guest exit.
-            exit = 124;
-        }
         catch (Exception ex)
         {
-            if (ex is not RpcFault && !lost.IsCancellationRequested)
-                Console.Error.WriteLine($"[execution] {ex.GetType().Name}/{ex.TargetSite?.Name} dispatched={job.Dispatched} started={job.StartedConfirmed}");
-            fault = ex as RpcFault ?? new RpcFault(-32603, lost.IsCancellationRequested
-                ? "execution owner disconnected" : "guest execution transport failed");
+            // Close the local veto window before deciding the outcome of an open failure.
+            lock (Gate) job.ControlsFinished = true;
+            if (job.Withdrawal!.IsCancellationRequested)
+            {
+                // Only the CLI has a synthetic local cancellation status. Machine API
+                // callers must not receive an invented guest exit, start or exit event.
+                if (job.Cli)
+                {
+                    try { await CancellationNotice(); exit = 130; }
+                    catch (Exception e) when (e is IOException or ObjectDisposedException or OperationCanceledException)
+                    { fault = new RpcFault(-32603, "could not deliver local cancellation status"); }
+                }
+                else fault = new RpcFault(-32603, "execution cancelled before guest launch");
+            }
+            else if (ex is OperationCanceledException && job.DirectCancellation?.IsCancellationRequested == true && !lost.IsCancellationRequested)
+                fault = new RpcFault(-32603, job.Dispatched
+                    ? "legacy guest cancellation requested; guest exit was not confirmed" : "execution cancelled before guest launch");
+            else if (ex is OperationCanceledException && !job.Dispatched && !lost.IsCancellationRequested && Environment.TickCount64 >= limit)
+                exit = 124; // local deadline, only before any possible launch write
+            else
+            {
+                if (ex is not RpcFault && !lost.IsCancellationRequested)
+                    Console.Error.WriteLine($"[execution] {ex.GetType().Name}/{ex.TargetSite?.Name} dispatched={job.Dispatched} started={job.StartedConfirmed}");
+                fault = ex as RpcFault ?? new RpcFault(-32603, lost.IsCancellationRequested
+                    ? "execution owner disconnected" : "guest execution transport failed");
+            }
         }
         finally
         {
@@ -609,7 +696,7 @@ internal static class Execution
             }
             finally
             {
-                inFlight?.Ack.TrySetResult(5); // EIO: delivery was not confirmed
+                inFlight?.Ack.TrySetResult(UnconfirmedControl);
                 try { if (!job.Done.Task.IsCompleted) PublishCompletion(job, exit, fault); }
                 finally { Release(job); }
             }
@@ -650,8 +737,7 @@ internal static class Execution
             try { request = GuestProgram.Pack(argv[0], argv[1..], launch.Cwd!, stdin, seconds); }
             catch (Exception e) when (e is InvalidDataException or ArgumentException)
             { throw new RpcFault(Unsupported, "guest streaming is unavailable and argv or cwd exceeds the legacy ARG1 envelope"); }
-            cancel.ThrowIfCancellationRequested();
-            job.Dispatched = true;
+            job.CommitLaunch(cancel);
             return Workspace.Call(job.Instance.Name, request, cancel, expectedId: job.Instance.Id);
         }, cancel);
         CheckRun(job);

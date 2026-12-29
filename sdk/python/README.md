@@ -53,6 +53,45 @@ pty_close`, `fs_stat/fs_list/fs_read/fs_write`, `snapshot_*`, `session_*`,
 `port_*`, `permissions_*`, `fs_mount/fs_umount`, `wayland_*`, `metrics_get`,
 `budget_*`, `replay_*`, `docker_*`.
 
+### Repeated commands and incremental output
+
+For an already running machine, `agent_exec.py` binds one `MachineClient`
+connection to the instance from `machine.get`. Each `run` has its own argv,
+working directory, execution ID, raw streams and optional cancellation event.
+No shell process, environment changes or working directory carry over. The
+adapter never spawns a CLI or a second daemon, and never retries a command.
+
+```python
+import sys
+from agent_exec import AgentClient
+
+with AgentClient.connect("demo") as agent:
+    for path in ("/etc/os-release", "/proc/version"):
+        code = agent.run(["/bin/cat", path], timeout_ms=10_000,
+                         on_stdout=sys.stdout.buffer.write,
+                         on_stderr=sys.stderr.buffer.write)
+        if code:
+            break
+```
+
+If you already own a connected `client`, `AgentClient(client, name,
+expected_id=instance_id)` borrows it without taking ownership. Pass the
+known child instance ID when binding after a fork. The binding is never
+silently moved to a replacement with the same name. A broken transport or
+unconfirmed cancellation can retire the binding; check `agent.closed` and
+reconcile side effects before explicitly binding again. Cancelling via a
+fresh `threading.Event` per command raises `Cancelled` only before dispatch
+or after acknowledgement. If completion wins the race, the exit is real,
+not an assumed cancellation. Always leave the context or call `close()`.
+
+`MachineClient.exec_run` also accepts `on_stdout` and `on_stderr` directly.
+Callbacks receive **bytes**, not lines, on separate reader threads. They can
+run concurrently and must return promptly. A failed callback stops further
+delivery on that stream, but the SDK drains it before reporting the error.
+Use capture **or** a callback per output. A streamed output returns `b""` in
+the normal result tuple; omitted outputs are not collected. These are
+supervised foreground commands, not a way to leave background jobs running.
+
 ### Errors and cancellation
 
 JSON-RPC error codes map to `RpcError` subclasses, all deriving from

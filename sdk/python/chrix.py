@@ -773,13 +773,25 @@ class OpenedStream(NamedTuple):
     stream: RawStream
 
 
-def _pump_read(stream: RawStream, box: bytearray, errors: list[BaseException]) -> None:
+def _pump_read(
+    stream: RawStream, box: Optional[bytearray], errors: list[BaseException],
+    sink: Optional[Callable[[bytes], None]] = None,
+) -> None:
     try:
         while True:
             chunk = stream.read_some(65536, None)
             if not chunk:
                 break
-            box.extend(chunk)
+            if box is not None:
+                box.extend(chunk)
+            if sink is not None:
+                try:
+                    sink(chunk)
+                except BaseException as exc:
+                    # A failed consumer must not leave the guest blocked on a
+                    # full pipe. Drain to EOF and surface the original error.
+                    errors.append(exc)
+                    sink = None
     except BaseException as exc:  # noqa: BLE001 - surfaced by the caller
         errors.append(exc)
     finally:
@@ -1226,6 +1238,7 @@ class MachineClient:
         params: Optional[dict[str, Any]] = None,
         *,
         streams: Optional[dict[str, tuple[str, Optional[bytes]]]] = None,
+        sinks: Optional[dict[str, Callable[[bytes], None]]] = None,
         timeout: Optional[float] = None,
         cancel: Optional[threading.Event] = None,
         cancel_params: Optional[dict[str, Any]] = None,
@@ -1266,6 +1279,8 @@ class MachineClient:
                 opened_stream = self.open_stream(direction, timeout=timeout)
                 opened[param] = (opened_stream.stream_id, opened_stream.stream)
                 base_params[param] = opened_stream.stream_id
+                if cancel_params is not None and cancel is not None and cancel.is_set():
+                    raise Cancelled("execution cancelled while opening streams")
             for param, (_stream_id, stream) in opened.items():
                 direction, data = stream_specs[param]
                 if direction == "upload":
@@ -1276,11 +1291,14 @@ class MachineClient:
                         daemon=True,
                     )
                 else:
-                    box = bytearray()
-                    outputs[param] = box
+                    sink = sinks.get(param) if sinks else None
+                    # Streaming and capture are alternatives for each pipe.
+                    box = None if sink is not None else bytearray()
+                    if box is not None:
+                        outputs[param] = box
                     thread = threading.Thread(
                         target=_pump_read,
-                        args=(stream, box, errors),
+                        args=(stream, box, errors, sink),
                         name=f"chrix-download-{param}",
                         daemon=True,
                     )
@@ -1291,6 +1309,10 @@ class MachineClient:
 
             def invoke() -> None:
                 try:
+                    # The cancellation may have arrived while opening raw
+                    # pipes. Do not send a new exec.run just to cancel it.
+                    if cancel_params is not None and cancel is not None and cancel.is_set():
+                        raise Cancelled("execution cancelled before dispatch")
                     box_result["result"] = self.call(
                         method,
                         base_params,
@@ -1310,7 +1332,7 @@ class MachineClient:
                 if cancelled and cancel_params is not None and not cancel_done:
                     try:
                         ack = self._cancel_execution(cancel_params, timeout=10.0)
-                        cancel_ack = bool(ack.get("cancelled")) if isinstance(ack, dict) else False
+                        cancel_ack = isinstance(ack, dict) and ack.get("cancelled") is True
                         cancel_done = True
                     except NotFoundError:
                         # Concurrent cancellation: the execution may not be registered
@@ -1329,11 +1351,19 @@ class MachineClient:
                 # part of completing the operation).
                 for thread in threads:
                     thread.join(15.0)
-            for _stream_id, stream in opened.values():
+            for stream_id, stream in opened.values():
                 try:
                     stream.close()
                 except Exception:
                     pass
+                if failed and not self.closed:
+                    # A reservation opened before a local cancellation or
+                    # rejected RPC may still consume a slot on this connection.
+                    # Already claimed tickets are one-shot and can be absent.
+                    try:
+                        self.stream_close(stream_id, timeout=1.0)
+                    except ChrixError:
+                        pass  # preserve the launch or transport failure
             for thread in threads:
                 if thread.is_alive():
                     thread.join(5.0)
@@ -1344,15 +1374,19 @@ class MachineClient:
             if (
                 cancel_outcome
                 and isinstance(error, RpcError)
-                and error.code == -32005
-                and error.message.strip().lower() == "cancelled"
+                and (error.code, error.message.strip().lower()) in {
+                    (-32005, "cancelled"),
+                    (-32603, "execution cancelled before guest launch"),
+                }
             ):
-                # The daemon acknowledged exec.cancel but settled the waiting call
-                # through its generic OperationCanceledException mapping (Rpc.cs).
-                # Callers that asked for cancellation still receive Cancelled; the
-                # raw contract expects the final exit result instead of this error.
+                # The peer confirmed withdrawal before launch or explicitly
+                # reported cancellation. Never translate transport loss or an
+                # unknown guest outcome into successful cancellation.
                 raise Cancelled("execution cancelled") from error
             raise error
+        if method == "exec.run" and (not isinstance(result, dict) or type(result.get("exit")) is not int):
+            # Even a successful exec.cancel is not a substitute for a receipt.
+            raise ProtocolError("exec.run result must carry an integer exit status")
         if cancel_outcome:
             raise Cancelled("execution cancelled")
         if errors:
@@ -1414,6 +1448,8 @@ class MachineClient:
         stdin: Optional[bytes] = None,
         capture_stdout: bool = False,
         capture_stderr: bool = False,
+        on_stdout: Optional[Callable[[bytes], None]] = None,
+        on_stderr: Optional[Callable[[bytes], None]] = None,
         task_id: Optional[str] = None,
         expected_id: Optional[str] = None,
         timeout: Optional[float] = None,
@@ -1421,6 +1457,10 @@ class MachineClient:
         raise_on_cancel: bool = True,
     ) -> tuple[int, bytes, bytes]:
         """Run an argv vector; returns ``(exit, stdout_bytes, stderr_bytes)``.
+
+        Each output may be captured or delivered as raw chunks to a callback
+        on its own reader thread. A streamed output is not buffered and returns
+        b''; callbacks should return promptly and may run concurrently.
 
         When ``cancel`` is acknowledged the execution settles and, by default,
         :class:`Cancelled` is raised; pass ``raise_on_cancel=False`` to receive
@@ -1445,10 +1485,14 @@ class MachineClient:
         streams: dict[str, tuple[str, Optional[bytes]]] = {}
         if stdin is not None:
             streams["stdin"] = ("upload", _as_bytes(stdin))
-        if capture_stdout:
-            streams["stdout"] = ("download", None)
-        if capture_stderr:
-            streams["stderr"] = ("download", None)
+        sinks = {}
+        for param, capture, sink in (("stdout", capture_stdout, on_stdout), ("stderr", capture_stderr, on_stderr)):
+            if sink is not None:
+                if capture or not callable(sink):
+                    raise ValueError(f"provide either capture_{param} or a callable on_{param}")
+                sinks[param] = sink
+            if capture or sink is not None:
+                streams[param] = ("download", None)
         cancel_params = None
         if cancel is not None and execution_id is not None:
             cancel_params = _opt(name=name, executionId=execution_id, expectedId=expected_id)
@@ -1456,13 +1500,13 @@ class MachineClient:
             "exec.run",
             params,
             streams=streams,
+            sinks=sinks,
             timeout=timeout,
             cancel=cancel,
             cancel_params=cancel_params,
             raise_on_cancel=raise_on_cancel,
         )
-        exit_code = int(result.get("exit", 0)) if isinstance(result, dict) else 0
-        return exit_code, outputs.get("stdout", b""), outputs.get("stderr", b"")
+        return result["exit"], outputs.get("stdout", b""), outputs.get("stderr", b"")
 
     def exec_cancel(self, name: str, execution_id: str, *, expected_id: Optional[str] = None, timeout: Optional[float] = None) -> dict[str, Any]:
         return self.call("exec.cancel", _opt(name=name, executionId=execution_id, expectedId=expected_id), timeout=timeout)

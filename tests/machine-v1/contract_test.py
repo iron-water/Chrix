@@ -1995,6 +1995,17 @@ def test_exec_cancel(ctx: Ctx):
     thread.start()
     deadline = time.monotonic() + 6.0
     cancelled = None
+    # The assertions below require an actual guest signal exit. Registration
+    # alone does not establish that a process exists: an earlier cancellation
+    # prevents launch entirely (covered by live/cli_stream_cancel_test.py).
+    if "events" in b.capabilities:
+        while time.monotonic() < deadline:
+            items = b.request("events.query", {"name": name, "kinds": ["exec.started"]})["items"]
+            if any(item["kind"] == "exec.started" and item["data"].get("executionId") == exec_id for item in items):
+                break
+            time.sleep(0.02)
+        else:
+            raise TestFailure("execution did not report guest start before the cancel test")
     while time.monotonic() < deadline:
         kind, value = b.try_request("exec.cancel", {"name": name, "executionId": exec_id})
         if kind == "ok":

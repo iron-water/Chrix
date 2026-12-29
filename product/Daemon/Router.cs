@@ -12,19 +12,21 @@ internal static class Router
         var family = call.Method.Split('.', 2)[0];
         bool mutation = family is "machine" or "snapshot" or "share" or "port" or "permissions" or "replay" ||
             call.Method is "events.configure" or "fs.mount" or "fs.umount" or "wayland.configure";
-        bool named = call.Has("name") && (Contract.InstanceBound(call.Method) || call.Method == "mcp.open");
-        bool hasGate = mutation || named;
+        string? name = call.Has("name") && (Contract.InstanceBound(call.Method) || call.Method == "mcp.open") ? call.Name : null;
+        bool launching = call.Method is "exec.run" or "exec.spawn" or "pty.open";
+        if (call.Method == "cli.invoke") (name, launching) = Compatibility.ExecutionTarget(call.Params.GetProperty("argv"));
+        bool hasGate = mutation || name != null;
         call.Phase("validated");
         if (hasGate) await Registry.WaitAsync(call.Cancellation);
         try
         {
             call.Phase("admitted");
-            if (named)
-                call.Instance = Catalog.Resolve(call.Name, call.Has("expectedId") ? call.Str("expectedId") : null);
+            if (name != null)
+                call.Instance = Catalog.Resolve(name, call.Has("expectedId") ? call.Str("expectedId") : null);
             else if (call.Has("expectedId"))
                 throw new RpcFault(-32602, "expectedId requires a machine name");
             if (hasGate && !mutation) { Registry.Release(); hasGate = false; }
-            if (call.Method is ("exec.run" or "exec.spawn" or "pty.open") && Telemetry.IsPaused(call.Instance))
+            if (launching && Telemetry.IsPaused(call.Instance))
                 throw new RpcFault(-32005, "The guest is paused by its resource budget.");
             await tickets.Claim(call);
             if (call.Method == "machine.stop" || (call.Method == "machine.delete" && Workspace.IsIdle(call.Name)))

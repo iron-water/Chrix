@@ -52,6 +52,8 @@ Windows 控制管道使用当前用户 SID：裸名 `chrix-<SID>`，Win32 路径
 
 服务端只返回 `result` 或 `error` 其中之一；用 `error.code` 分支，`message` 用于显示，`data` 可选（不要求 `hint`）且不应嵌入凭据或原始客体输出。已知方法在参数校验后先查能力，再查实例和资源；缺少所需能力，即使机器或流不存在也返回 `-32003`。`exec.run` 的非零客体退出（包括执行限时的约定码 `124`）是成功应答 `{exit:int}`，不是 RPC 错误；若执行结果未知，不应编造退出码。为并发取消应手动给该次执行一个新 `executionId`，让控制读写循环能在等待 `exec.run` 时发 `exec.cancel`。
 
+**并发取消与交付边界**：`exec.cancel` 确认的是对这次执行的撤销，不保证产生过客体进程。若在发送启动请求前已阻止派发，原 `exec.run` / `exec.wait` 报 `-32603`，不会编造客体信号退出或 `exec.started`。已确认启动的进程仍以最终客体回执为准；调用方若需要验证信号退出，应先观察对应 `executionId` 的 `exec.started`。若启动或取消交付的结果未知，不应自动重放命令或将本地超时当作客体退出。
+
 ## 单次 raw pipe
 
 1. 用已经握手的连接发 `stream.open({direction:"upload"})` 或 `stream.open({direction:"download"})`；收到 `{streamId,pipeName}`。`pipeName` 只用于本次数据连接，不是控制 RPC 地址；不要持久化流标识或在另一控制连接复用。
