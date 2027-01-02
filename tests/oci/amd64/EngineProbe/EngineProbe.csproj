@@ -14,5 +14,6 @@
     <Compile Include="../../../../product/Docker/Engine/EngineHttp.cs" Link="Engine/EngineHttp.cs" />
     <Compile Include="../../../../product/Docker/Engine/EnginePolicy.cs" Link="Engine/EnginePolicy.cs" />
     <Compile Include="../../../../product/Docker/Engine/EngineRelay.cs" Link="Engine/EngineRelay.cs" />
+    <Compile Include="../../../../product/Daemon/EnginePipe.cs" Link="Engine/EnginePipe.cs" />
   </ItemGroup>
 </Project>

@@ -1,0 +1,133 @@
+{
+  "token": "task-token-sentinel-9f3a",
+  "home": "C:/chrix/home",
+  "requests": [
+    {"method":"task.cancel","params":{"taskId":"t-1","requestId":"r-task.cancel","leaseEpoch":1,"expectedRevision":4,"executionId":"exec-1"}},
+    {"method":"task.exec","params":{"taskId":"t-2","requestId":"start","runtime":"chrix-linux","argv":["sh","-c","printf ok"],"files":{"note":"YWJj"}}},
+    {"method":"task.output","params":{"taskId":"t-2","executionId":"exec-1","offset":0,"length":25}},
+    {"method":"effect.request","params":{"taskId":"t-1","requestId":"r-effect.request","leaseEpoch":1,"expectedRevision":4,"effectId":"op-1"}},
+    {"method":"effect.status","params":{"taskId":"t-1","requestId":"r-effect.status","leaseEpoch":1,"expectedRevision":4,"effectId":"op-1"}},
+    {"method":"effect.decide","params":{"taskId":"t-1","requestId":"r-effect.decide","leaseEpoch":1,"expectedRevision":4,"effectId":"op-1"}},
+    {"method":"effect.send","params":{"taskId":"t-1","requestId":"r-effect.send","leaseEpoch":1,"expectedRevision":4,"effectId":"op-1"}},
+    {
+      "method": "task.run",
+      "params": {
+        "task": "t-1",
+        "command": "echo hi",
+        "cwd": "/work",
+        "env": ["A=1", "B=中🙂"]
+      }
+    },
+    {
+      "method": "task.observe",
+      "params": {
+        "task": "t-1",
+        "since": 184,
+        "until": ["service.ready", "test.failed", "approval.required"],
+        "maxBytes": 4096
+      }
+    },
+    {
+      "method": "case.capture",
+      "params": {
+        "task": "t-1",
+        "case": "orders-null",
+        "inputs": {"database": "D0", "seed": [1, 2, 3]},
+        "note": null
+      }
+    },
+    {
+      "method": "case.try",
+      "params": {
+        "case": "orders-null",
+        "candidate": "patch-a",
+        "vary": ["source"]
+      }
+    },
+    {
+      "method": "case.compare",
+      "params": {
+        "case": "orders-null",
+        "candidates": ["patch-a", "patch-b"],
+        "vary": ["source"],
+        "preserve": ["database", "dependencies", "configuration", "testInputs"]
+      }
+    },
+    {
+      "method": "artifact.take",
+      "params": {
+        "trial": "trial-a",
+        "include": ["source", "report"],
+        "destination": "C:/out/result",
+        "overwrite": false
+      }
+    },
+    {
+      "method": "task.handover",
+      "params": {
+        "task": "t-1",
+        "to": "agent-b",
+        "reason": "model switch",
+        "revokeWrites": true
+      }
+    },
+    {
+      "method": "task.release",
+      "params": {
+        "task": "t-1",
+        "force": false,
+        "note": "done"
+      }
+    }
+  ],
+  "malformed": [
+    "not-json",
+    "truncated",
+    "trailing",
+    "array",
+    "scalar",
+    "null",
+    "string",
+    "ok-missing",
+    "ok-string",
+    "ok-number",
+    "result-missing",
+    "result-array",
+    "result-null",
+    "result-string",
+    "error-missing",
+    "error-null",
+    "error-string",
+    "error-code-missing",
+    "error-code-number",
+    "error-code-empty",
+    "error-message-missing",
+    "error-message-number",
+    "error-message-empty",
+    "both",
+    "error-with-result",
+    "invalid-utf8",
+    "truncated-utf8",
+    "nan"
+  ],
+  "outcomes": {
+    "error": {"kind": "rpc", "code": "conflict", "message": "task is already released"},
+    "error-token": {"kind": "rpc", "code": "denied", "message": "rejected token [redacted]"},
+    "ok-nonzero-exit": {"kind": "ok", "result": {"exit": 3}},
+    "ok-extra": {"kind": "ok", "result": {"x": 1}},
+    "error-result-null": {"kind": "rpc", "code": "busy", "message": "try later"},
+    "bom-ok": {"kind": "ok", "result": {"bom": true}},
+    "padded-ok": {"kind": "ok", "result": {"padded": true}},
+    "split-utf8": {"kind": "ok", "result": {"text": "中文🙂", "method": "task.observe"}},
+    "size": {
+      "kind": "ok",
+      "result": {
+        "blob": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "size": 64
+      }
+    },
+    "empty": {"kind": "transport", "exitCode": 0},
+    "empty-exit-3": {"kind": "transport", "exitCode": 3},
+    "no-read": {"kind": "transport", "exitCode": 3}
+  }
+}

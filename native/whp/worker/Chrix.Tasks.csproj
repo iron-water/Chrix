@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>chrix-tasks</AssemblyName>
+    <TargetFramework>net11.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <CETCompat>true</CETCompat>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../../product/Tasks/**/*.cs" Exclude="../../../product/Tasks/**/obj/**;../../../product/Tasks/**/bin/**" LinkBase="Tasks" />
+    <Compile Include="../../../product/Daemon/TaskJournal.cs;../../../product/Daemon/Client.Launch.cs;../../../product/Daemon/EnginePipe.cs" LinkBase="Daemon" />
+    <Compile Include="../../../sdk/dotnet/LocalPipePeer.cs" Link="LocalPipePeer.cs" />
+  </ItemGroup>
+</Project>

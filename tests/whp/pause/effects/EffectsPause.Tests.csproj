@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>EffectsPause.Tests</AssemblyName>
+    <RootNamespace>Chrix.PauseEffects.Tests</RootNamespace>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <UseAppHost>false</UseAppHost>
+    <!-- Default: product/Tasks/Effects next to tests/whp/pause. Override with
+         -p:EffectsDir=<path> when running from an isolated workspace copy. -->
+    <EffectsDir Condition="'$(EffectsDir)' == ''">$(MSBuildThisFileDirectory)..\..\..\..\product\Tasks\Effects</EffectsDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(EffectsDir)\*.cs" Link="Effects/%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

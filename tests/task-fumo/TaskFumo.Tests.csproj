@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <FufuRoot Condition="'$(FufuRoot)'==''">$(MSBuildThisFileDirectory)../../../FUFU</FufuRoot>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(FufuRoot)/packages/Fumo/Fumo.csproj" />
+  </ItemGroup>
+</Project>

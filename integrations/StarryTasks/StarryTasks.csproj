@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AssemblyName>StarryTasks</AssemblyName>
+    <RootNamespace>StarryTasks</RootNamespace>
+    <!-- No NuGet: Starry is consumed from source through an explicit project path. -->
+    <StarryStoreProject Condition="'$(StarryStoreProject)' == '' and '$(STARRY_STORE_PROJECT)' != ''">$(STARRY_STORE_PROJECT)</StarryStoreProject>
+    <StarrySrc Condition="'$(StarrySrc)' == '' and '$(STARRY_SRC)' != ''">$(STARRY_SRC)</StarrySrc>
+    <StarrySrc Condition="'$(StarrySrc)' == '' and Exists('$(MSBuildThisFileDirectory)..\..\third_party\Starry\src\Starry.Store\Starry.Store.csproj')">$(MSBuildThisFileDirectory)..\..\third_party\Starry\src</StarrySrc>
+    <StarrySrc Condition="'$(StarrySrc)' == '' and Exists('$(MSBuildThisFileDirectory)..\..\..\FUFU\third_party\Starry\src\Starry.Store\Starry.Store.csproj')">$(MSBuildThisFileDirectory)..\..\..\FUFU\third_party\Starry\src</StarrySrc>
+    <StarryStoreProject Condition="'$(StarryStoreProject)' == '' and '$(StarrySrc)' != ''">$(StarrySrc)\Starry.Store\Starry.Store.csproj</StarryStoreProject>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(StarryStoreProject)' != '' and Exists('$(StarryStoreProject)')">
+    <ProjectReference Include="$(StarryStoreProject)" />
+  </ItemGroup>
+  <Target Name="RequireStarrySource" BeforeTargets="BeforeBuild" Condition="'$(StarryStoreProject)' == '' or !Exists('$(StarryStoreProject)')">
+    <Error Text="StarryTasks requires a Starry source checkout (no NuGet). Pass -p:StarryStoreProject=&lt;path&gt; or set STARRY_SRC." />
+  </Target>
+</Project>

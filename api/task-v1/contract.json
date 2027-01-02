@@ -1,0 +1,31 @@
+{
+  "protocol": "chrix-task-v1",
+  "transport": {"argv": ["task", "rpc"], "encoding": "utf-8", "request": ["method", "params"], "response": {"success": ["ok", "result"], "failure": ["ok", "error"]}, "maxBytes": 262144, "authEnv": "CHRIX_TASK_TOKEN", "homeEnv": "CHRIX_HOME"},
+  "id": {"pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", "forbidWindowsDeviceNames": true, "forbidTrailingDot": true},
+  "guards": {"read": ["taskId"], "create": ["taskId", "requestId"], "write": ["taskId", "requestId", "leaseEpoch", "expectedRevision"]},
+  "limits": {"maxExecutions": [1,64], "ttlSeconds": [1,604800], "maxBytes": [1024,65536], "waitMs": [0,30000], "goal": 256, "source": 4096, "candidates": 16},
+  "targets": ["host-fixture", "chrix-linux"],
+  "checks": {"prices-v1": {"data": ["D0","D1"], "original": "S0", "expected": [100,75], "failure": [null,75], "vary": ["source"], "delivery": "pricing.sql"}},
+  "stamp": ["taskId", "revision", "leaseEpoch", "remainingChecks", "runtime", "expires"],
+  "commands": {"target":"chrix-linux", "encoding":"base64", "root":"/work", "maxFiles":512, "maxInputBytes":163840, "maxArgvBytes":32768, "maxPreviewBytes":32768, "maxRetainedBytes":65536, "maxSeconds":240, "trustedCheck":false},
+  "service": {"scope":"guest-loopback", "protocol":"http", "method":"GET", "required":["argv","port","path","expectedSha256"], "optional":["readySeconds"], "maxResponseBytes":65536, "maxPreviewBytes":1024},
+  "methods": {
+    "effect.request": {"guard":"write","required":["artifactId","target"],"optional":["ttlSeconds"],"result":["status","effectId","digest","length","deadline","approvalRequired"]},
+    "effect.decide": {"guard":"write","required":["effectId","decision"],"optional":["reason"],"result":["status","effectId"]},
+    "effect.status": {"guard":"write","required":[],"optional":["effectId"],"result":["status"]},
+    "effect.send": {"guard":"write","required":["effectId"],"optional":[],"result":["status","effectId"]},
+    "task.exec": {"guard":"create", "mcp":"task_exec", "required":["runtime","argv"], "optional":["files","service","timeoutSeconds","maxOutputBytes","goal","ttlSeconds"], "result":["executionId","status","inputDigest","commandDigest","environmentDigest","truncated","output","checksUsed","advance"]},
+    "task.output": {"guard":"read", "mcp":"task_output", "required":["executionId"], "optional":["offset","length"], "result":["executionId","offset","nextOffset","eof","data","retainedBytes","totalBytes"]},
+    "task.run": {"guard":"create", "required":["runtime","dataBaseline","maxExecutions","checkRef"], "optional":["sources","goal","ttlSeconds"], "result":["executionId","status","baseline","checksUsed"], "mcp":"task_run"},
+    "task.observe": {"guard":"read", "required":[], "optional":["since","maxBytes","waitMs"], "result":["status","nextCursor","gap","checkRef","egress"], "mcp":"task_observe"},
+    "case.capture": {"guard":"write", "required":["caseId","executionId"], "optional":[], "result":["status","caseId","beforeTrigger","afterTrigger","recovery"], "mcp":"case_capture"},
+    "case.try": {"guard":"write", "required":["caseId","candidate"], "optional":["requireLive"], "result":["executionId","status","trials","checksUsed"], "mcp":"case_try"},
+    "case.compare": {"guard":"write", "required":["caseId","candidates","checkRef","dataBaseline","vary","maxExecutions"], "optional":[], "result":["executionId","status","baseline","trials","eligible","advance","checksUsed"], "mcp":"case_compare"},
+    "artifact.take": {"guard":"write", "required":["artifactId"], "optional":[], "result":["status","artifactId","artifact","advance"], "mcp":"artifact_take"},
+    "task.handover": {"guard":"write", "required":["nextTokenHash"], "optional":[], "result":["status"]},
+    "task.release": {"guard":"write", "required":[], "optional":["trialId"], "result":["status","trialId"]},
+    "task.cancel": {"guard":"write", "mcp":"task_cancel", "required":["executionId"], "optional":[], "result":["status","executionId"]}
+  },
+  "retry": {"key":["subject","taskId","requestId"], "contentConflict":"requestConflict", "pending":["running","executionUnknown"], "pendingFields":["status","executionId"], "onUnconfirmed":"task.observe"},
+  "example": {"method":"task.run","params":{"taskId":"orders-7","requestId":"start-1","runtime":"host-fixture","dataBaseline":"D0","maxExecutions":4,"checkRef":"prices-v1"}}
+}

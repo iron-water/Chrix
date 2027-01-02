@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <AssemblyName>Chrix.Trials</AssemblyName>
+    <RootNamespace>Chrix.Trials</RootNamespace>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <UseAppHost>false</UseAppHost>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TrialsChrixRoot Condition="'$(TrialsChrixRoot)' == '' and '$(CHRIX_ROOT)' != ''">$([MSBuild]::EnsureTrailingSlash('$(CHRIX_ROOT)'))</TrialsChrixRoot>
+    <TrialsChrixRoot Condition="'$(TrialsChrixRoot)' == ''">$(MSBuildThisFileDirectory)..\..\</TrialsChrixRoot>
+    <TrialsInputsProject>$(TrialsChrixRoot)product\Tasks\Inputs\Chrix.Tasks.Inputs.csproj</TrialsInputsProject>
+    <TrialsStarryTasksProject>$(TrialsChrixRoot)integrations\StarryTasks\StarryTasks.csproj</TrialsStarryTasksProject>
+    <TrialsEffectsDir>$(TrialsChrixRoot)product\Tasks\Effects\</TrialsEffectsDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(TrialsInputsProject)" />
+    <ProjectReference Include="$(TrialsStarryTasksProject)" />
+    <Compile Include="$(TrialsEffectsDir)*.cs" Link="Effects\%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "source": "fixed receipts simulating Shirobako v3 continuation; not a real shell run",
+  "note": "resumed keeps the first attempt's read (reusedCalls=1) and must classify as continued; only a fresh rerun (reusedCalls=0) may classify as passed for the current source.",
+  "resumed": {
+    "executionId": "srbk-exec-01",
+    "attempts": 2,
+    "reusedCalls": 1,
+    "decisionRequired": false,
+    "ok": true,
+    "status": "succeeded",
+    "value": [["alpha"], ["bravo"]]
+  },
+  "fresh": {
+    "executionId": "srbk-exec-02",
+    "attempts": 1,
+    "reusedCalls": 0,
+    "decisionRequired": false,
+    "ok": true,
+    "status": "succeeded",
+    "value": [["changed"], ["bravo"]]
+  },
+  "expected": {
+    "resumedClassification": "continued",
+    "freshClassification": "passed",
+    "freshExpected": [["changed"], ["bravo"]]
+  }
+}

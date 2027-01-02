@@ -1,0 +1,794 @@
+{
+  "api": "chrix-task",
+  "version": 1,
+  "status": "draft",
+  "date": "2027-01-02",
+  "summary": "P0-01 task contract v1 (second generation only; Machine v1 is untouched): requests are {method, params}; successes are {ok:true, result}; failures are {ok:false, error:{code, message}}. Caller identity comes from the authenticated host channel, never from params.",
+  "envelope": {
+    "request": {"method": "string", "params": "object"},
+    "success": {"ok": true, "result": "object"},
+    "failure": {"ok": false, "error": {"code": "ErrorCode", "message": "string"}},
+    "responseRule": "A response is exactly {ok:true, result:<object>} or {ok:false, error:{code, message}}.",
+    "errorIsPreDispatch": "Every error response is a pre-dispatch rejection: no execution starts and no check budget is consumed.",
+    "allParamsHaveTaskId": true,
+    "writeGuard": "Every write carries requestId. Every write except task.run also carries leaseEpoch and expectedRevision. Reads never carry requestId."
+  },
+  "methods": {
+    "task.run": {
+      "summary": "Prepare or start a task run on the built-in order fixture (or caller-supplied sources), with the configured runtime, trusted check, data baseline and check budget. Returns task identity, execution identity and a query cursor. runtime chrix-linux is rejected before dispatch when WHP is unavailable.",
+      "request": {"$ref": "#/definitions/TaskRunParams"},
+      "result": {"$ref": "#/definitions/TaskRunResult"},
+      "errors": ["invalid-request", "missing-request-id", "missing-trusted-check", "unknown-trusted-check", "request-conflict", "unsupported-capability", "forbidden"],
+      "guards": {"requestId": true, "trustedCheck": true, "leaseEpoch": "never", "revision": "never", "grant": "write", "dedupe": true}
+    },
+    "task.observe": {
+      "summary": "Read the current task view and changes after the last processed cursor. Optional since/maxBytes/waitMs. Never starts an execution. A since outside the retained window fails with observe-expired or event-gap; re-read with since omitted.",
+      "request": {"$ref": "#/definitions/TaskObserveParams"},
+      "result": {"$ref": "#/definitions/TaskView"},
+      "errors": ["invalid-request", "observe-expired", "event-gap", "forbidden", "not-found"],
+      "guards": {"requestId": false, "trustedCheck": false, "leaseEpoch": "never", "revision": "never", "grant": "read", "dedupe": false}
+    },
+    "case.capture": {
+      "summary": "Capture a failing execution as a case: the restorable input before the trigger and the retained post-failure scene. The capture field separates restorable, reconstructable, diagnosticOnly and unrecoverable results.",
+      "request": {"$ref": "#/definitions/CaseCaptureParams"},
+      "result": {"$ref": "#/definitions/CaseCaptureResult"},
+      "errors": ["invalid-request", "missing-request-id", "request-conflict", "lease-expired", "revision-conflict", "not-found", "forbidden"],
+      "guards": {"requestId": true, "trustedCheck": false, "leaseEpoch": "always", "revision": "always", "grant": "write", "dedupe": true}
+    },
+    "case.try": {
+      "summary": "Derive an isolated trial for one candidate from a case. A required live state fails with unsupported-capability when liveFork is unavailable; no remaining budget fails with budget-exhausted.",
+      "request": {"$ref": "#/definitions/CaseTryParams"},
+      "result": {"$ref": "#/definitions/CaseTryResult"},
+      "errors": ["invalid-request", "missing-request-id", "request-conflict", "lease-expired", "revision-conflict", "unsupported-capability", "budget-exhausted", "not-found", "forbidden"],
+      "guards": {"requestId": true, "trustedCheck": false, "leaseEpoch": "always", "revision": "always", "grant": "write", "dedupe": true}
+    },
+    "case.compare": {
+      "summary": "Compare the original program and the requested candidates on one data baseline under a fixed trusted check. Runs at most maxExecutions checks (baseline first, then candidates in request order). Never moves the target Ref; advance is always false.",
+      "request": {"$ref": "#/definitions/CaseCompareParams"},
+      "result": {"$ref": "#/definitions/CaseCompareReceipt"},
+      "errors": ["invalid-request", "missing-request-id", "missing-trusted-check", "unknown-trusted-check", "request-conflict", "lease-expired", "revision-conflict", "unsupported-capability", "budget-exhausted", "not-found", "forbidden"],
+      "guards": {"requestId": true, "trustedCheck": true, "leaseEpoch": "always", "revision": "always", "grant": "write", "dedupe": true}
+    },
+    "artifact.take": {
+      "summary": "Extract a named artifact without moving the target Ref. Records provenance; unknown artifacts fail with not-found before dispatch.",
+      "request": {"$ref": "#/definitions/ArtifactTakeParams"},
+      "result": {"$ref": "#/definitions/ArtifactTakeResult"},
+      "errors": ["invalid-request", "missing-request-id", "request-conflict", "lease-expired", "revision-conflict", "not-found", "forbidden"],
+      "guards": {"requestId": true, "trustedCheck": false, "leaseEpoch": "always", "revision": "always", "grant": "write", "dedupe": true}
+    },
+    "task.handover": {
+      "summary": "Hand the task write lease over using the hash of the next authorization token. Increments leaseEpoch and the task revision; the old subject loses write authority and old epochs are rejected.",
+      "request": {"$ref": "#/definitions/TaskHandoverParams"},
+      "result": {"$ref": "#/definitions/TaskHandoverResult"},
+      "errors": ["invalid-request", "missing-request-id", "request-conflict", "lease-expired", "revision-conflict", "forbidden", "not-found"],
+      "guards": {"requestId": true, "trustedCheck": false, "leaseEpoch": "always", "revision": "always", "grant": "write", "dedupe": true}
+    },
+    "task.release": {
+      "summary": "End the caller's write lease, optionally naming a trialId. Increments leaseEpoch and clears the holder; task records, trials and artifacts remain readable by grant. Does not delete the task or its evidence.",
+      "request": {"$ref": "#/definitions/TaskReleaseParams"},
+      "result": {"$ref": "#/definitions/TaskReleaseResult"},
+      "errors": ["invalid-request", "missing-request-id", "request-conflict", "lease-expired", "revision-conflict", "not-found", "forbidden"],
+      "guards": {"requestId": true, "trustedCheck": false, "leaseEpoch": "always", "revision": "always", "grant": "write", "dedupe": true}
+    }
+  },
+  "errors": {
+    "invalid-request": "Envelope, method, params shape, enum, range or unknown field is invalid. Rejected before dispatch.",
+    "missing-request-id": "A mutating request has no non-empty requestId. Rejected before dispatch.",
+    "missing-trusted-check": "checkRef is absent or empty. Rejected before dispatch.",
+    "unknown-trusted-check": "checkRef does not name a trusted check fixed on the target. Rejected before dispatch.",
+    "request-conflict": "The same subject, task and requestId was already accepted with different content. Rejected before dispatch; the original receipt remains authoritative.",
+    "lease-expired": "leaseEpoch is not the current write lease, the lease was released, or the caller is not the current holder. Rejected before dispatch.",
+    "revision-conflict": "expectedRevision does not match the current task revision. Rejected before dispatch.",
+    "unsupported-capability": "A requested runtime, vary item, live state or other capability is not supported by this target. Rejected before dispatch.",
+    "budget-exhausted": "The task has no remaining check budget for this request. Rejected before dispatch.",
+    "forbidden": "The authenticated subject lacks the required grant or is not the current write holder.",
+    "not-found": "The named task, case, execution, candidate, trial, check or artifact does not exist.",
+    "observe-expired": "task.observe since precedes the retained event window; re-read the full view with since omitted.",
+    "event-gap": "task.observe since is unknown or ahead of the event log; re-read the full view with since omitted."
+  },
+  "checks": {
+    "prices-v1": {
+      "id": "prices-v1",
+      "kind": "orders-pricing",
+      "trusted": true,
+      "definition": "test prices = [100,75]",
+      "expected": [100, 75],
+      "baselineFailure": {"observed": [null, 75], "errorKind": "null-arithmetic"},
+      "baseline": "S0",
+      "candidates": ["S1", "S2"],
+      "sourceStates": ["S0", "S1", "S2"],
+      "data": ["D0", "D1"],
+      "baselineId": "prices-v1-base"
+    }
+  },
+  "capabilities": {
+    "api": "chrix-task",
+    "version": 1,
+    "methods": ["task.run", "task.observe", "case.capture", "case.try", "case.compare", "artifact.take", "task.handover", "task.release"],
+    "runtimes": ["host-fixture"],
+    "checks": ["prices-v1"],
+    "capabilities": {
+      "task.run": true,
+      "task.observe": true,
+      "case.capture": true,
+      "case.try": true,
+      "case.compare": true,
+      "artifact.take": true,
+      "task.handover": true,
+      "task.release": true,
+      "liveFork": false,
+      "whp": false,
+      "networkEgress": false,
+      "scriptReuse": "classify-only"
+    },
+    "vary": ["source"],
+    "limits": {"maxCandidates": 4, "maxExecutionsPerCompare": 8, "maxRequestIdLength": 128}
+  },
+  "classification": {
+    "precedence": ["reconcile", "unknown", "stale-service", "continued", "different-environment", "passed-or-failed"],
+    "rules": [
+      {"when": "pendingEffect == true", "result": "reconcile"},
+      {"when": "identityKnown == false", "result": "unknown"},
+      {"when": "loaded != expectedLoaded", "result": "stale-service"},
+      {"when": "reusedCalls > 0", "result": "continued"},
+      {"when": "clean == false or data != dataBaseline", "result": "different-environment"},
+      {"when": "observed equals expected", "result": "passed"},
+      {"when": "otherwise", "result": "failed"}
+    ],
+    "baseline": {
+      "reproduced": "observed equals check.baselineFailure.observed after all earlier rules passed",
+      "otherwise": "notReproduced"
+    },
+    "outcome": {
+      "differentConditions": "baseline or any executed trial has result in [stale-service, continued, different-environment, unknown, reconcile, inconclusive]",
+      "notReproduced": "baseline result is notReproduced",
+      "inconclusive": "any trial result is inconclusive or notRun",
+      "compared": "baseline reproduced and every trial result is passed or failed"
+    },
+    "scriptReuse": {
+      "resumedIsCurrentVerification": false,
+      "rule": "reusedCalls > 0 always classifies as continued. Continuation success is recorded separately and never counts as verification of the current source."
+    },
+    "next": [
+      {"when": "baseline reproduced and trial result == passed", "action": "check-composed-state", "candidate": "trial.state", "requiresBudget": true},
+      {"when": "baseline reproduced and trial result == notRun (first one)", "action": "continue-compare", "candidate": "trial.state", "requiresBudget": true}
+    ],
+    "advance": {"always": false, "rule": "v1 never moves the target Ref. A passing compare only offers next actions."}
+  },
+  "samples": {
+    "compareRequest": {
+      "method": "case.compare",
+      "params": {
+        "taskId": "orders-7",
+        "leaseEpoch": 4,
+        "expectedRevision": 42,
+        "requestId": "orders-check-01",
+        "caseId": "orders-null",
+        "candidates": ["S1", "S2"],
+        "vary": ["source"],
+        "dataBaseline": "D0",
+        "checkRef": "prices-v1",
+        "maxExecutions": 3
+      }
+    },
+    "compareSummary": {
+      "baseline": {"state": "S0", "loaded": "S0", "data": "D0", "result": "reproduced", "observed": [null, 75]},
+      "trials": [
+        {"state": "S1", "loaded": "S1", "data": "D0", "result": "passed"},
+        {"state": "S2", "loaded": "S2", "data": "D0", "result": "failed"}
+      ],
+      "next": [{"action": "check-composed-state", "candidate": "S1", "requiresBudget": true}],
+      "advance": false
+    },
+    "handoverView": {
+      "taskId": "orders-7",
+      "revision": 42,
+      "leaseEpoch": 4,
+      "goal": "只修复空折扣订单的应付额，交付源码补丁",
+      "caseId": "orders-null",
+      "checkRef": "prices-v1",
+      "workspace": "S1",
+      "service": {"loaded": "S0", "verifiedBy": "controlled-launch"},
+      "data": {"beforeTrigger": "D0", "current": "D1"},
+      "candidates": ["S1", "S2"],
+      "remainingChecks": 3,
+      "pendingEffects": [],
+      "egress": "blocked",
+      "actions": ["case.compare", "inspect-diff"],
+      "nextCursor": "evt-88"
+    },
+    "capabilities": {
+      "api": "chrix-task",
+      "version": 1,
+      "methods": ["task.run", "task.observe", "case.capture", "case.try", "case.compare", "artifact.take", "task.handover", "task.release"],
+      "runtimes": ["host-fixture"],
+      "checks": ["prices-v1"],
+      "capabilities": {
+        "task.run": true,
+        "task.observe": true,
+        "case.capture": true,
+        "case.try": true,
+        "case.compare": true,
+        "artifact.take": true,
+        "task.handover": true,
+        "task.release": true,
+        "liveFork": false,
+        "whp": false,
+        "networkEgress": false,
+        "scriptReuse": "classify-only"
+      },
+      "vary": ["source"],
+      "limits": {"maxCandidates": 4, "maxExecutionsPerCompare": 8, "maxRequestIdLength": 128}
+    }
+  },
+  "fixtureRunner": {
+    "entry": "tests/task-v1/fixture/runner.py",
+    "invocation": ["python", "-I", "-B", "runner.py"],
+    "stdin": {"$ref": "#/definitions/RunnerInput"},
+    "stdout": {"$ref": "#/definitions/RunnerOutput"},
+    "errorStdout": {"$ref": "#/definitions/RunnerError"},
+    "successExitCode": 0,
+    "errorExitCode": 2,
+    "restrictions": [
+      "One read-only SELECT statement over the synthetic orders table.",
+      "No INSERT, UPDATE, DELETE, DDL, ATTACH, DETACH, PRAGMA, transaction control or extension loading.",
+      "No network, no file output, no attachments; the database is private and in-memory.",
+      "Builtin functions are limited to a deterministic read-only allowlist."
+    ]
+  },
+  "definitions": {
+    "TaskId": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}$"},
+    "StateId": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
+    "DataId": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$"},
+    "RequestId": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+    "CheckRef": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}$"},
+    "Cursor": {"type": "string", "pattern": "^evt-[0-9]{1,6}$"},
+    "Digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "TokenHash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "LeaseEpoch": {"type": "integer", "minimum": 1},
+    "Revision": {"type": "integer", "minimum": 0},
+    "Runtime": {"enum": ["host-fixture", "chrix-linux"]},
+    "Observed": {"type": "array", "items": {"type": ["number", "string", "null"]}},
+    "ErrorCode": {
+      "enum": [
+        "invalid-request", "missing-request-id", "missing-trusted-check", "unknown-trusted-check",
+        "request-conflict", "lease-expired", "revision-conflict", "unsupported-capability",
+        "budget-exhausted", "forbidden", "not-found", "observe-expired", "event-gap"
+      ]
+    },
+    "Request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["method", "params"],
+      "properties": {
+        "method": {"type": "string", "minLength": 1},
+        "params": {"type": "object"}
+      }
+    },
+    "SuccessResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "result"],
+      "properties": {
+        "ok": {"const": true},
+        "result": {"type": "object"}
+      }
+    },
+    "ErrorResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "error"],
+      "properties": {
+        "ok": {"const": false},
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["code", "message"],
+          "properties": {
+            "code": {"$ref": "#/definitions/ErrorCode"},
+            "message": {"type": "string", "minLength": 1}
+          }
+        }
+      }
+    },
+    "Sources": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "S0": {"type": "string", "minLength": 1, "maxLength": 65536},
+        "S1": {"type": "string", "minLength": 1, "maxLength": 65536},
+        "S2": {"type": "string", "minLength": 1, "maxLength": 65536}
+      }
+    },
+    "CapabilitiesResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["api", "version", "methods", "runtimes", "checks", "capabilities", "vary", "limits"],
+      "properties": {
+        "api": {"const": "chrix-task"},
+        "version": {"const": 1},
+        "methods": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+        "runtimes": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+        "checks": {"type": "array", "items": {"$ref": "#/definitions/CheckRef"}, "uniqueItems": true},
+        "capabilities": {"type": "object", "additionalProperties": {"type": ["boolean", "string"]}},
+        "vary": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["maxCandidates", "maxExecutionsPerCompare", "maxRequestIdLength"],
+          "properties": {
+            "maxCandidates": {"type": "integer", "minimum": 1},
+            "maxExecutionsPerCompare": {"type": "integer", "minimum": 1},
+            "maxRequestIdLength": {"type": "integer", "minimum": 1}
+          }
+        }
+      }
+    },
+    "TaskRunParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["taskId", "requestId", "runtime", "checkRef", "dataBaseline", "maxExecutions"],
+      "properties": {
+        "taskId": {"$ref": "#/definitions/TaskId"},
+        "requestId": {"$ref": "#/definitions/RequestId"},
+        "runtime": {"$ref": "#/definitions/Runtime"},
+        "checkRef": {"$ref": "#/definitions/CheckRef"},
+        "dataBaseline": {"enum": ["D0", "D1"]},
+        "maxExecutions": {"type": "integer", "minimum": 1},
+        "sources": {"$ref": "#/definitions/Sources"},
+        "goal": {"type": "string", "minLength": 1, "maxLength": 512},
+        "ttlSeconds": {"type": "integer", "minimum": 1}
+      }
+    },
+    "TaskRunResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["taskId", "revision", "leaseEpoch", "executionId", "status", "cursor", "remainingChecks", "checkRef", "dataBaseline", "maxExecutions"],
+      "properties": {
+        "taskId": {"$ref": "#/definitions/TaskId"},
+        "revision": {"$ref": "#/definitions/Revision"},
+        "leaseEpoch": {"$ref": "#/definitions/LeaseEpoch"},
+        "executionId": {"type": "string", "pattern": "^exec-[0-9]{2,}$"},
+        "status": {"enum": ["accepted", "running", "succeeded", "failed", "resultUnknown"]},
+        "cursor": {"$ref": "#/definitions/Cursor"},
+        "remainingChecks": {"type": "integer", "minimum": 0},
+        "checkRef": {"$ref": "#/definitions/CheckRef"},
+        "dataBaseline": {"enum": ["D0", "D1"]},
+        "maxExecutions": {"type": "integer", "minimum": 1}
+      }
+    },
+    "TaskObserveParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["taskId"],
+      "properties": {
+        "taskId": {"$ref": "#/definitions/TaskId"},
+        "since": {"$ref": "#/definitions/Cursor"},
+        "maxBytes": {"type": "integer", "minimum": 1, "maximum": 1048576},
+        "waitMs": {"type": "integer", "minimum": 0, "maximum": 3600000}
+      }
+    },
+    "PendingEffect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "target", "decision"],
+      "properties": {
+        "kind": {"enum": ["upload", "http", "hostWrite", "secretInjection"]},
+        "target": {"type": "string", "minLength": 1},
+        "decision": {"enum": ["pending", "unknown", "approved", "denied"]}
+      }
+    },
+    "TaskView": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["taskId", "revision", "leaseEpoch", "goal", "caseId", "checkRef", "workspace", "service", "data", "candidates", "remainingChecks", "pendingEffects", "egress", "actions", "nextCursor"],
+      "properties": {
+        "taskId": {"$ref": "#/definitions/TaskId"},
+        "revision": {"$ref": "#/definitions/Revision"},
+        "leaseEpoch": {"$ref": "#/definitions/LeaseEpoch"},
+        "goal": {"type": "string", "minLength": 1},
+        "caseId": {"type": "string", "minLength": 1},
+        "checkRef": {"$ref": "#/definitions/CheckRef"},
+        "workspace": {"$ref": "#/definitions/StateId"},
+        "service": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["loaded", "verifiedBy"],
+          "properties": {
+            "loaded": {"anyOf": [{"$ref": "#/definitions/StateId"}, {"const": "unknown"}]},
+            "verifiedBy": {"enum": ["controlled-launch", "observed-startup", "unknown"]}
+          }
+        },
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["beforeTrigger", "current"],
+          "properties": {
+            "beforeTrigger": {"$ref": "#/definitions/DataId"},
+            "current": {"$ref": "#/definitions/DataId"}
+          }
+        },
+        "candidates": {"type": "array", "items": {"$ref": "#/definitions/StateId"}, "uniqueItems": true},
+        "remainingChecks": {"type": "integer", "minimum": 0},
+        "pendingEffects": {"type": "array", "items": {"$ref": "#/definitions/PendingEffect"}},
+        "egress": {"enum": ["blocked", "allowed", "unknown"]},
+        "actions": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "nextCursor": {"$ref": "#/definitions/Cursor"},
+        "changes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "summary"],
+            "properties": {
+              "kind": {"type": "string", "minLength": 1},
+              "summary": {"type": "string", "minLength": 1}
+            }
+          }
+        }
+      }
+    },
+    "CaseCaptureParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["taskId", "leaseEpoch", "expectedRevision", "requestId", "caseId", "executionId"],
+      "properties": {
+        "taskId": {"$ref": "#/definitions/TaskId"},
+        "leaseEpoch": {"$ref": "#/definitions/LeaseEpoch"},
+        "expectedRevision": {"$ref": "#/definitions/Revision"},
+        "requestId": {"$ref": "#/definitions/RequestId"},
+        "caseId": {"type": "string", "minLength": 1},
+        "executionId": {"type": "string", "minLength": 1}
+      }
+    },
+    "CaseCaptureResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["caseId", "executionId", "capture", "triggerInput", "cursor"],
+      "properties": {
+        "caseId": {"type": "string", "minLength": 1},
+        "executionId": {"type": "string", "minLength": 1},
+        "capture": {"enum": ["restorable", "reconstructable", "diagnosticOnly", "unrecoverable"]},
+        "triggerInput": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["workspace", "data", "checkRef"],
+          "properties": {
+            "workspace": {"$ref": "#/definitions/StateId"},
+            "data": {"$ref": "#/definitions/DataId"},
+            "checkRef": {"$ref": "#/definitions/CheckRef"}
+          }
+        },
+        "cursor": {"$ref": "#/definitions/Cursor"}
+      }
+    },
+    "CaseTryParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["taskId", "leaseEpoch", "expectedRevision", "requestId", "caseId", "candidate"],
+      "properties": {
+        "taskId": {"$ref": "#/definitions/TaskId"},
+        "leaseEpoch": {"$ref": "#/definitions/LeaseEpoch"},
+        "expectedRevision": {"$ref": "#/definitions/Revision"},
+        "requestId": {"$ref": "#/definitions/RequestId"},
+        "caseId": {"type": "string", "minLength": 1},
+        "candidate": {"$ref": "#/definitions/StateId"},
+        "requireLive": {"type": "boolean"}
+      }
+    },
+    "CaseTryResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["trialId", "environmentId", "state", "leaseEpoch", "revision", "cursor", "requireLive"],
+      "properties": {
+        "trialId": {"type": "string", "pattern": "^trial-[a-z0-9-]+$"},
+        "environmentId": {"type": "string", "pattern": "^env-[a-z0-9-]+$"},
+        "state": {"$ref": "#/definitions/StateId"},
+        "leaseEpoch": {"$ref": "#/definitions/LeaseEpoch"},
+        "revision": {"$ref": "#/definitions/Revision"},
+        "cursor": {"$ref": "#/definitions/Cursor"},
+        "requireLive": {"type": "boolean"}
+      }
+    },
+    "CaseCompareParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["taskId", "leaseEpoch", "expectedRevision", "requestId", "caseId", "candidates", "vary", "dataBaseline", "checkRef", "maxExecutions"],
+      "properties": {
+        "taskId": {"$ref": "#/definitions/TaskId"},
+        "leaseEpoch": {"$ref": "#/definitions/LeaseEpoch"},
+        "expectedRevision": {"$ref": "#/definitions/Revision"},
+        "requestId": {"$ref": "#/definitions/RequestId"},
+        "caseId": {"type": "string", "minLength": 1},
+        "candidates": {"type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": true, "items": {"$ref": "#/definitions/StateId"}},
+        "vary": {"type": "array", "minItems": 1, "maxItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+        "dataBaseline": {"enum": ["D0", "D1"]},
+        "checkRef": {"$ref": "#/definitions/CheckRef"},
+        "maxExecutions": {"type": "integer", "minimum": 1}
+      }
+    },
+    "BaselineSample": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "loaded", "data", "result"],
+      "properties": {
+        "state": {"$ref": "#/definitions/StateId"},
+        "loaded": {"anyOf": [{"$ref": "#/definitions/StateId"}, {"const": "unknown"}]},
+        "data": {"$ref": "#/definitions/DataId"},
+        "result": {"enum": ["reproduced", "notReproduced", "stale-service", "continued", "different-environment", "unknown", "reconcile", "inconclusive"]},
+        "observed": {"$ref": "#/definitions/Observed"},
+        "executionId": {"type": "string", "minLength": 1},
+        "clean": {"type": "boolean"},
+        "reusedCalls": {"type": "integer", "minimum": 0},
+        "verifiedBy": {"enum": ["controlled-launch", "observed-startup", "unknown"]}
+      }
+    },
+    "SampleRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["result", "observed"],
+      "properties": {
+        "result": {"enum": ["passed", "failed", "stale-service", "continued", "different-environment", "unknown", "reconcile"]},
+        "observed": {"$ref": "#/definitions/Observed"},
+        "loaded": {"anyOf": [{"$ref": "#/definitions/StateId"}, {"const": "unknown"}]},
+        "data": {"$ref": "#/definitions/DataId"},
+        "clean": {"type": "boolean"},
+        "reusedCalls": {"type": "integer", "minimum": 0},
+        "verifiedBy": {"enum": ["controlled-launch", "observed-startup", "unknown"]}
+      }
+    },
+    "TrialSample": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "loaded", "data", "result"],
+      "properties": {
+        "state": {"$ref": "#/definitions/StateId"},
+        "loaded": {"anyOf": [{"$ref": "#/definitions/StateId"}, {"const": "unknown"}, {"type": "null"}]},
+        "data": {"$ref": "#/definitions/DataId"},
+        "result": {"enum": ["passed", "failed", "notRun", "stale-service", "continued", "different-environment", "unknown", "reconcile", "inconclusive"]},
+        "observed": {"$ref": "#/definitions/Observed"},
+        "executionId": {"type": "string", "minLength": 1},
+        "clean": {"type": "boolean"},
+        "reusedCalls": {"type": "integer", "minimum": 0},
+        "verifiedBy": {"enum": ["controlled-launch", "observed-startup", "unknown"]},
+        "reason": {"type": "string", "minLength": 1},
+        "samples": {"type": "array", "minItems": 2, "items": {"$ref": "#/definitions/SampleRecord"}}
+      }
+    },
+    "NextAction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action"],
+      "properties": {
+        "action": {"enum": ["check-composed-state", "continue-compare", "inspect-diff"]},
+        "candidate": {"$ref": "#/definitions/StateId"},
+        "requiresBudget": {"type": "boolean"}
+      }
+    },
+    "ExecutionRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["executionId", "role", "candidate", "state", "loaded", "data", "result", "exitCode", "outputDigest", "clean", "reusedCalls"],
+      "properties": {
+        "executionId": {"type": "string", "minLength": 1},
+        "role": {"enum": ["baseline", "trial"]},
+        "candidate": {"anyOf": [{"$ref": "#/definitions/StateId"}, {"type": "null"}]},
+        "state": {"$ref": "#/definitions/StateId"},
+        "loaded": {"anyOf": [{"$ref": "#/definitions/StateId"}, {"const": "unknown"}]},
+        "data": {"$ref": "#/definitions/DataId"},
+        "result": {"enum": ["reproduced", "notReproduced", "passed", "failed", "stale-service", "continued", "different-environment", "unknown", "reconcile", "inconclusive"]},
+        "exitCode": {"type": "integer"},
+        "outputDigest": {"$ref": "#/definitions/Digest"},
+        "clean": {"type": "boolean"},
+        "reusedCalls": {"type": "integer", "minimum": 0}
+      }
+    },
+    "Provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["checkRef", "caseId", "candidateSources", "dataSeed", "baselineId"],
+      "properties": {
+        "checkRef": {"$ref": "#/definitions/CheckRef"},
+        "caseId": {"type": "string", "minLength": 1},
+        "candidateSources": {"type": "object", "additionalProperties": {"$ref": "#/definitions/StateId"}},
+        "dataSeed": {"$ref": "#/definitions/DataId"},
+        "baselineId": {"type": "string", "minLength": 1}
+      }
+    },
+    "BudgetReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["maxExecutions", "usedExecutions", "remainingChecks"],
+      "properties": {
+        "maxExecutions": {"type": "integer", "minimum": 1},
+        "usedExecutions": {"type": "integer", "minimum": 0},
+        "remainingChecks": {"type": "integer", "minimum": 0}
+      }
+    },
+    "ObservationReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["complete", "readSetComplete", "baselineId"],
+      "properties": {
+        "complete": {"type": "boolean"},
+        "readSetComplete": {"type": "boolean"},
+        "baselineId": {"type": "string", "minLength": 1}
+      }
+    },
+    "CaseCompareSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["baseline", "trials", "next", "advance"],
+      "properties": {
+        "baseline": {"$ref": "#/definitions/BaselineSample"},
+        "trials": {"type": "array", "items": {"$ref": "#/definitions/TrialSample"}},
+        "next": {"type": "array", "items": {"$ref": "#/definitions/NextAction"}},
+        "advance": {"const": false}
+      }
+    },
+    "CaseCompareReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["request", "outcome", "baseline", "trials", "next", "advance", "executions", "provenance", "budget", "observation", "revision"],
+      "properties": {
+        "request": {"$ref": "#/definitions/CaseCompareParams"},
+        "outcome": {"enum": ["compared", "notReproduced", "differentConditions", "inconclusive"]},
+        "baseline": {"$ref": "#/definitions/BaselineSample"},
+        "trials": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"$ref": "#/definitions/TrialSample"}},
+        "next": {"type": "array", "items": {"$ref": "#/definitions/NextAction"}},
+        "advance": {"const": false},
+        "executions": {"type": "array", "minItems": 1, "items": {"$ref": "#/definitions/ExecutionRecord"}},
+        "provenance": {"$ref": "#/definitions/Provenance"},
+        "budget": {"$ref": "#/definitions/BudgetReport"},
+        "observation": {"$ref": "#/definitions/ObservationReport"},
+        "revision": {"$ref": "#/definitions/Revision"}
+      }
+    },
+    "ArtifactTakeParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["taskId", "leaseEpoch", "expectedRevision", "requestId", "artifactId"],
+      "properties": {
+        "taskId": {"$ref": "#/definitions/TaskId"},
+        "leaseEpoch": {"$ref": "#/definitions/LeaseEpoch"},
+        "expectedRevision": {"$ref": "#/definitions/Revision"},
+        "requestId": {"$ref": "#/definitions/RequestId"},
+        "artifactId": {"type": "string", "minLength": 1}
+      }
+    },
+    "ArtifactManifestEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "digest", "bytes"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1},
+        "digest": {"$ref": "#/definitions/Digest"},
+        "bytes": {"type": "integer", "minimum": 0}
+      }
+    },
+    "ArtifactSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["taskId", "state"],
+      "properties": {
+        "taskId": {"$ref": "#/definitions/TaskId"},
+        "state": {"$ref": "#/definitions/StateId"},
+        "trialId": {"type": "string", "minLength": 1}
+      }
+    },
+    "ArtifactTakeResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artifactId", "taskId", "manifest", "digest", "source"],
+      "properties": {
+        "artifactId": {"type": "string", "minLength": 1},
+        "taskId": {"$ref": "#/definitions/TaskId"},
+        "manifest": {"type": "array", "items": {"$ref": "#/definitions/ArtifactManifestEntry"}},
+        "digest": {"$ref": "#/definitions/Digest"},
+        "source": {"$ref": "#/definitions/ArtifactSource"}
+      }
+    },
+    "TaskHandoverParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["taskId", "leaseEpoch", "expectedRevision", "requestId", "nextTokenHash"],
+      "properties": {
+        "taskId": {"$ref": "#/definitions/TaskId"},
+        "leaseEpoch": {"$ref": "#/definitions/LeaseEpoch"},
+        "expectedRevision": {"$ref": "#/definitions/Revision"},
+        "requestId": {"$ref": "#/definitions/RequestId"},
+        "nextTokenHash": {"$ref": "#/definitions/TokenHash"}
+      }
+    },
+    "TaskHandoverResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["handoverId", "taskId", "revision", "previousLeaseEpoch", "leaseEpoch", "nextTokenHash", "nextCursor"],
+      "properties": {
+        "handoverId": {"type": "string", "pattern": "^handover-[0-9]{2,}$"},
+        "taskId": {"$ref": "#/definitions/TaskId"},
+        "revision": {"$ref": "#/definitions/Revision"},
+        "previousLeaseEpoch": {"$ref": "#/definitions/LeaseEpoch"},
+        "leaseEpoch": {"$ref": "#/definitions/LeaseEpoch"},
+        "nextTokenHash": {"$ref": "#/definitions/TokenHash"},
+        "nextCursor": {"$ref": "#/definitions/Cursor"}
+      }
+    },
+    "TaskReleaseParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["taskId", "leaseEpoch", "expectedRevision", "requestId"],
+      "properties": {
+        "taskId": {"$ref": "#/definitions/TaskId"},
+        "leaseEpoch": {"$ref": "#/definitions/LeaseEpoch"},
+        "expectedRevision": {"$ref": "#/definitions/Revision"},
+        "requestId": {"$ref": "#/definitions/RequestId"},
+        "trialId": {"type": "string", "minLength": 1}
+      }
+    },
+    "TaskReleaseResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["taskId", "revision", "previousLeaseEpoch", "leaseEpoch", "released", "nextCursor"],
+      "properties": {
+        "taskId": {"$ref": "#/definitions/TaskId"},
+        "revision": {"$ref": "#/definitions/Revision"},
+        "previousLeaseEpoch": {"$ref": "#/definitions/LeaseEpoch"},
+        "leaseEpoch": {"$ref": "#/definitions/LeaseEpoch"},
+        "released": {"const": true},
+        "nextCursor": {"$ref": "#/definitions/Cursor"},
+        "trialId": {"type": "string", "minLength": 1}
+      }
+    },
+    "ScriptReuseReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["executionId", "attempts", "reusedCalls", "decisionRequired", "ok", "status", "value"],
+      "properties": {
+        "executionId": {"type": "string", "minLength": 1},
+        "attempts": {"type": "integer", "minimum": 1},
+        "reusedCalls": {"type": "integer", "minimum": 0},
+        "decisionRequired": {"type": "boolean"},
+        "ok": {"type": "boolean"},
+        "status": {"enum": ["succeeded", "suspended", "failed"]},
+        "value": {}
+      }
+    },
+    "RunnerInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "data"],
+      "properties": {
+        "source": {"type": "string", "minLength": 1, "maxLength": 65536},
+        "data": {"enum": ["D0", "D1"]}
+      }
+    },
+    "RunnerOutput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["observed", "loaded", "data"],
+      "properties": {
+        "observed": {"$ref": "#/definitions/Observed"},
+        "loaded": {"$ref": "#/definitions/Digest"},
+        "data": {"$ref": "#/definitions/DataId"}
+      }
+    },
+    "RunnerError": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error"],
+      "properties": {
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["code", "message"],
+          "properties": {
+            "code": {"enum": ["invalid-input", "forbidden-sql", "sql-error", "bad-shape", "bad-value"]},
+            "message": {"type": "string", "minLength": 1}
+          }
+        }
+      }
+    }
+  }
+}

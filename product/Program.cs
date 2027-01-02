@@ -30,6 +30,7 @@ internal static class Program
         return opts;
     }
     internal static int Main(string[] a){try{
+        if (a is ["task", ..]) return TaskEndpoint.Run(a[1..]);
         if (a is ["daemon", ..]) return DaemonServer.Run(a[1..]);
         if (a is ["--internal-app", ..]) {
             a = a[1..];
@@ -41,6 +42,7 @@ internal static class Program
         else if (IsolatedBootstrap.TryRun(a, out int isolatedExit)) return isolatedExit;
         else if (LiveGrants.TryRunOperator(a, out int approval)) return approval;
         else if (Client.TryRun(a, out int status)) return status;
+        if (a.Length == 0 || a[0] is "help" or "--help") Console.WriteLine(TaskEndpoint.Help);
         if (a.Length == 0 || a[0] is "help" or "--help")
             Console.WriteLine("chrix daemon [--resident | --idle-seconds N] [--pipe NAME] [--docker-engine NAME] [--docker-isolated CONFIG] (current user only)");
         if(a.Length==0||a[0] is "--help" or "help")Console.WriteLine("chrix live start ENV | status ENV | fork ENV CHILD | checkpoint ENV LABEL | restore ENV LABEL CHILD | drop CHILD | exec ENV --id ID [--cwd PATH] [--stdin] [--stream] [--timeout SECONDS] -- /PROGRAM [ARG ...] | cancel ENV --id ID");

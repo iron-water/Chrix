@@ -1,0 +1,687 @@
+{
+  "schemaVersion": 1,
+  "orders": {
+    "schema": "CREATE TABLE orders(id INTEGER PRIMARY KEY,subtotal INTEGER,discount INTEGER)",
+    "seeds": {
+      "D0": [[1, 100, null], [2, 100, 25]],
+      "D1": [[1, 100, 0], [2, 100, 25]]
+    },
+    "expected": [100, 75],
+    "baselineFailure": [null, 75],
+    "sources": {
+      "S0": "SELECT subtotal - discount FROM orders ORDER BY id",
+      "S1": "SELECT subtotal - COALESCE(discount, 0) FROM orders ORDER BY id",
+      "S2": "SELECT CAST(subtotal - discount AS INTEGER) FROM orders ORDER BY id"
+    },
+    "grid": [
+      {"state": "S0", "data": "D0", "observed": [null, 75], "loaded": "795189034cf46e98128fdf59eb6e8e4ffc0fe5c1f4390e0cead5b09b668bb7f7", "result": "failed"},
+      {"state": "S0", "data": "D1", "observed": [100, 75], "loaded": "795189034cf46e98128fdf59eb6e8e4ffc0fe5c1f4390e0cead5b09b668bb7f7", "result": "passed"},
+      {"state": "S1", "data": "D0", "observed": [100, 75], "loaded": "bb3da391aebf2e98a7a4e37619bdb5debd3c1aec56abe5a59bac7079c81f18ee", "result": "passed"},
+      {"state": "S1", "data": "D1", "observed": [100, 75], "loaded": "bb3da391aebf2e98a7a4e37619bdb5debd3c1aec56abe5a59bac7079c81f18ee", "result": "passed"},
+      {"state": "S2", "data": "D0", "observed": [null, 75], "loaded": "53c6d7ef9756ee56c87af83f061b4a5f1ff849c8e0e0bcdef6784d299d2180d9", "result": "failed"},
+      {"state": "S2", "data": "D1", "observed": [100, 75], "loaded": "53c6d7ef9756ee56c87af83f061b4a5f1ff849c8e0e0bcdef6784d299d2180d9", "result": "passed"}
+    ]
+  },
+  "requests": [
+    {
+      "id": "observe-current",
+      "method": "task.observe",
+      "params": {"taskId": "orders-7"},
+      "expect": {"result": "TaskView", "equalsSample": "handoverView", "dispatchDelta": 0}
+    },
+    {
+      "id": "observe-since",
+      "method": "task.observe",
+      "params": {"taskId": "orders-7", "since": "evt-87", "maxBytes": 4096, "waitMs": 0},
+      "expect": {"result": "TaskView", "checks": {"nextCursor": "evt-88", "revision": 42, "leaseEpoch": 4}, "dispatchDelta": 0}
+    },
+    {
+      "id": "run",
+      "method": "task.run",
+      "params": {
+        "taskId": "orders-7",
+        "requestId": "orders-run-01",
+        "runtime": "host-fixture",
+        "checkRef": "prices-v1",
+        "dataBaseline": "D0",
+        "maxExecutions": 3,
+        "goal": "只修复空折扣订单的应付额，交付源码补丁",
+        "ttlSeconds": 600
+      },
+      "expect": {
+        "result": "TaskRunResult",
+        "checks": {
+          "taskId": "orders-7", "revision": 43, "leaseEpoch": 4, "executionId": "exec-01",
+          "status": "accepted", "cursor": "evt-89", "remainingChecks": 3,
+          "checkRef": "prices-v1", "dataBaseline": "D0", "maxExecutions": 3
+        },
+        "dispatchDelta": 1
+      }
+    },
+    {
+      "id": "capture",
+      "method": "case.capture",
+      "params": {
+        "taskId": "orders-7",
+        "leaseEpoch": 4,
+        "expectedRevision": 42,
+        "requestId": "orders-capture-01",
+        "caseId": "orders-null",
+        "executionId": "exec-00"
+      },
+      "expect": {
+        "result": "CaseCaptureResult",
+        "checks": {
+          "caseId": "orders-null", "executionId": "exec-00", "capture": "restorable",
+          "triggerInput.workspace": "S0", "triggerInput.data": "D0", "triggerInput.checkRef": "prices-v1",
+          "cursor": "evt-89"
+        },
+        "dispatchDelta": 0
+      }
+    },
+    {
+      "id": "try",
+      "method": "case.try",
+      "params": {
+        "taskId": "orders-7",
+        "leaseEpoch": 4,
+        "expectedRevision": 42,
+        "requestId": "orders-try-01",
+        "caseId": "orders-null",
+        "candidate": "S1",
+        "requireLive": false
+      },
+      "expect": {
+        "result": "CaseTryResult",
+        "checks": {
+          "trialId": "trial-01", "environmentId": "env-01", "state": "S1",
+          "leaseEpoch": 4, "revision": 43, "requireLive": false, "cursor": "evt-89"
+        },
+        "dispatchDelta": 0
+      }
+    },
+    {
+      "id": "compare-plan",
+      "method": "case.compare",
+      "params": {
+        "taskId": "orders-7",
+        "leaseEpoch": 4,
+        "expectedRevision": 42,
+        "requestId": "orders-check-01",
+        "caseId": "orders-null",
+        "candidates": ["S1", "S2"],
+        "vary": ["source"],
+        "dataBaseline": "D0",
+        "checkRef": "prices-v1",
+        "maxExecutions": 3
+      },
+      "expect": {"result": "CaseCompareReceipt", "summarySample": "compareSummary", "dispatchDelta": 3}
+    },
+    {
+      "id": "artifact-take",
+      "method": "artifact.take",
+      "params": {
+        "taskId": "orders-7",
+        "leaseEpoch": 4,
+        "expectedRevision": 42,
+        "requestId": "orders-take-01",
+        "artifactId": "artifact-01"
+      },
+      "expect": {
+        "result": "ArtifactTakeResult",
+        "checks": {
+          "artifactId": "artifact-01",
+          "manifest.0.path": "pricing.sql",
+          "manifest.0.digest": "bb3da391aebf2e98a7a4e37619bdb5debd3c1aec56abe5a59bac7079c81f18ee",
+          "manifest.0.bytes": 63,
+          "source.state": "S1"
+        },
+        "dispatchDelta": 0
+      }
+    },
+    {
+      "id": "handover",
+      "method": "task.handover",
+      "params": {
+        "taskId": "orders-7",
+        "leaseEpoch": 4,
+        "expectedRevision": 42,
+        "requestId": "orders-handover-01",
+        "nextTokenHash": "1ce0c8ffbf7c591c9f178b9e19705dabc8844f217c99f16d9095a99fe6120355"
+      },
+      "expect": {
+        "result": "TaskHandoverResult",
+        "checks": {
+          "handoverId": "handover-01", "taskId": "orders-7", "revision": 43,
+          "previousLeaseEpoch": 4, "leaseEpoch": 5,
+          "nextTokenHash": "1ce0c8ffbf7c591c9f178b9e19705dabc8844f217c99f16d9095a99fe6120355",
+          "nextCursor": "evt-89"
+        },
+        "dispatchDelta": 0
+      }
+    },
+    {
+      "id": "release",
+      "method": "task.release",
+      "params": {
+        "taskId": "orders-7",
+        "leaseEpoch": 4,
+        "expectedRevision": 42,
+        "requestId": "orders-release-01"
+      },
+      "expect": {
+        "result": "TaskReleaseResult",
+        "checks": {
+          "taskId": "orders-7", "revision": 43, "previousLeaseEpoch": 4, "leaseEpoch": 5,
+          "released": true, "nextCursor": "evt-89"
+        },
+        "dispatchDelta": 0
+      }
+    }
+  ],
+  "receiptSamples": [
+    {
+      "id": "run",
+      "method": "task.run",
+      "result": {
+        "taskId": "orders-7",
+        "revision": 43,
+        "leaseEpoch": 4,
+        "executionId": "exec-01",
+        "status": "accepted",
+        "cursor": "evt-89",
+        "remainingChecks": 3,
+        "checkRef": "prices-v1",
+        "dataBaseline": "D0",
+        "maxExecutions": 3
+      }
+    },
+    {
+      "id": "capture",
+      "method": "case.capture",
+      "result": {
+        "caseId": "orders-null",
+        "executionId": "exec-00",
+        "capture": "restorable",
+        "triggerInput": {"workspace": "S0", "data": "D0", "checkRef": "prices-v1"},
+        "cursor": "evt-89"
+      }
+    },
+    {
+      "id": "try",
+      "method": "case.try",
+      "result": {
+        "trialId": "trial-01",
+        "environmentId": "env-01",
+        "state": "S1",
+        "leaseEpoch": 4,
+        "revision": 43,
+        "cursor": "evt-89",
+        "requireLive": false
+      }
+    },
+    {
+      "id": "compare-plan",
+      "method": "case.compare",
+      "result": {
+        "request": {
+          "taskId": "orders-7",
+          "leaseEpoch": 4,
+          "expectedRevision": 42,
+          "requestId": "orders-check-01",
+          "caseId": "orders-null",
+          "candidates": ["S1", "S2"],
+          "vary": ["source"],
+          "dataBaseline": "D0",
+          "checkRef": "prices-v1",
+          "maxExecutions": 3
+        },
+        "outcome": "compared",
+        "baseline": {
+          "state": "S0",
+          "loaded": "S0",
+          "data": "D0",
+          "result": "reproduced",
+          "observed": [null, 75],
+          "executionId": "exec-01",
+          "clean": true,
+          "reusedCalls": 0,
+          "verifiedBy": "controlled-launch"
+        },
+        "trials": [
+          {
+            "state": "S1",
+            "loaded": "S1",
+            "data": "D0",
+            "result": "passed",
+            "observed": [100, 75],
+            "executionId": "exec-02",
+            "clean": true,
+            "reusedCalls": 0,
+            "verifiedBy": "controlled-launch"
+          },
+          {
+            "state": "S2",
+            "loaded": "S2",
+            "data": "D0",
+            "result": "failed",
+            "observed": [null, 75],
+            "executionId": "exec-03",
+            "clean": true,
+            "reusedCalls": 0,
+            "verifiedBy": "controlled-launch"
+          }
+        ],
+        "next": [{"action": "check-composed-state", "candidate": "S1", "requiresBudget": true}],
+        "advance": false,
+        "executions": [
+          {
+            "executionId": "exec-01",
+            "role": "baseline",
+            "candidate": null,
+            "state": "S0",
+            "loaded": "S0",
+            "data": "D0",
+            "result": "reproduced",
+            "exitCode": 0,
+            "outputDigest": "3f7d278199982b7354ff71ea084219c3a28b0094607c177e9a70de80bea5ed66",
+            "clean": true,
+            "reusedCalls": 0
+          },
+          {
+            "executionId": "exec-02",
+            "role": "trial",
+            "candidate": "S1",
+            "state": "S1",
+            "loaded": "S1",
+            "data": "D0",
+            "result": "passed",
+            "exitCode": 0,
+            "outputDigest": "4918094fe2359bcf0a7ac10f3d0a39912efd0b1c9cd32d2d64b8fc5405b943c5",
+            "clean": true,
+            "reusedCalls": 0
+          },
+          {
+            "executionId": "exec-03",
+            "role": "trial",
+            "candidate": "S2",
+            "state": "S2",
+            "loaded": "S2",
+            "data": "D0",
+            "result": "failed",
+            "exitCode": 0,
+            "outputDigest": "3f7d278199982b7354ff71ea084219c3a28b0094607c177e9a70de80bea5ed66",
+            "clean": true,
+            "reusedCalls": 0
+          }
+        ],
+        "provenance": {
+          "checkRef": "prices-v1",
+          "caseId": "orders-null",
+          "candidateSources": {"S1": "S1", "S2": "S2"},
+          "dataSeed": "D0",
+          "baselineId": "prices-v1-base"
+        },
+        "budget": {"maxExecutions": 3, "usedExecutions": 3, "remainingChecks": 0},
+        "observation": {"complete": true, "readSetComplete": true, "baselineId": "prices-v1-base"},
+        "revision": 43
+      }
+    },
+    {
+      "id": "artifact-take",
+      "method": "artifact.take",
+      "result": {
+        "artifactId": "artifact-01",
+        "taskId": "orders-7",
+        "manifest": [
+          {
+            "path": "pricing.sql",
+            "digest": "bb3da391aebf2e98a7a4e37619bdb5debd3c1aec56abe5a59bac7079c81f18ee",
+            "bytes": 63
+          }
+        ],
+        "digest": "d1a8f515f80ada5b761d7ae4a253e1ff5b1307b23c64c4761b4aa6bcf9df4d85",
+        "source": {"taskId": "orders-7", "state": "S1"}
+      }
+    },
+    {
+      "id": "handover",
+      "method": "task.handover",
+      "result": {
+        "handoverId": "handover-01",
+        "taskId": "orders-7",
+        "revision": 43,
+        "previousLeaseEpoch": 4,
+        "leaseEpoch": 5,
+        "nextTokenHash": "1ce0c8ffbf7c591c9f178b9e19705dabc8844f217c99f16d9095a99fe6120355",
+        "nextCursor": "evt-89"
+      }
+    },
+    {
+      "id": "release",
+      "method": "task.release",
+      "result": {
+        "taskId": "orders-7",
+        "revision": 43,
+        "previousLeaseEpoch": 4,
+        "leaseEpoch": 5,
+        "released": true,
+        "nextCursor": "evt-89"
+      }
+    }
+  ],
+  "errorSamples": [
+    {
+      "id": "missing-request-id",
+      "response": {"ok": false, "error": {"code": "missing-request-id", "message": "requestId is required"}}
+    },
+    {
+      "id": "missing-trusted-check",
+      "response": {"ok": false, "error": {"code": "missing-trusted-check", "message": "checkRef is required"}}
+    },
+    {
+      "id": "request-conflict",
+      "response": {"ok": false, "error": {"code": "request-conflict", "message": "requestId was already accepted with different content"}}
+    },
+    {
+      "id": "lease-expired",
+      "response": {"ok": false, "error": {"code": "lease-expired", "message": "leaseEpoch is not the current write lease"}}
+    },
+    {
+      "id": "unsupported-capability",
+      "response": {"ok": false, "error": {"code": "unsupported-capability", "message": "unsupported runtime: chrix-linux"}}
+    },
+    {
+      "id": "budget-exhausted",
+      "response": {"ok": false, "error": {"code": "budget-exhausted", "message": "no remaining check budget"}}
+    }
+  ],
+  "negativeRequests": [
+    {
+      "id": "compare-missing-request-id",
+      "method": "case.compare",
+      "params": {
+        "taskId": "orders-7", "leaseEpoch": 4, "expectedRevision": 42, "caseId": "orders-null",
+        "candidates": ["S1", "S2"], "vary": ["source"], "dataBaseline": "D0", "checkRef": "prices-v1", "maxExecutions": 3
+      },
+      "error": "missing-request-id"
+    },
+    {
+      "id": "compare-empty-request-id",
+      "method": "case.compare",
+      "params": {
+        "taskId": "orders-7", "leaseEpoch": 4, "expectedRevision": 42, "requestId": "", "caseId": "orders-null",
+        "candidates": ["S1", "S2"], "vary": ["source"], "dataBaseline": "D0", "checkRef": "prices-v1", "maxExecutions": 3
+      },
+      "error": "missing-request-id"
+    },
+    {
+      "id": "compare-missing-task-id",
+      "method": "case.compare",
+      "params": {
+        "leaseEpoch": 4, "expectedRevision": 42, "requestId": "orders-check-02", "caseId": "orders-null",
+        "candidates": ["S1", "S2"], "vary": ["source"], "dataBaseline": "D0", "checkRef": "prices-v1", "maxExecutions": 3
+      },
+      "error": "invalid-request"
+    },
+    {
+      "id": "compare-missing-check",
+      "method": "case.compare",
+      "params": {
+        "taskId": "orders-7", "leaseEpoch": 4, "expectedRevision": 42, "requestId": "orders-check-03", "caseId": "orders-null",
+        "candidates": ["S1", "S2"], "vary": ["source"], "dataBaseline": "D0", "maxExecutions": 3
+      },
+      "error": "missing-trusted-check"
+    },
+    {
+      "id": "compare-empty-check",
+      "method": "case.compare",
+      "params": {
+        "taskId": "orders-7", "leaseEpoch": 4, "expectedRevision": 42, "requestId": "orders-check-04", "caseId": "orders-null",
+        "candidates": ["S1", "S2"], "vary": ["source"], "dataBaseline": "D0", "checkRef": "", "maxExecutions": 3
+      },
+      "error": "missing-trusted-check"
+    },
+    {
+      "id": "compare-unknown-check",
+      "method": "case.compare",
+      "params": {
+        "taskId": "orders-7", "leaseEpoch": 4, "expectedRevision": 42, "requestId": "orders-check-05", "caseId": "orders-null",
+        "candidates": ["S1", "S2"], "vary": ["source"], "dataBaseline": "D0", "checkRef": "prices-local", "maxExecutions": 3
+      },
+      "error": "unknown-trusted-check"
+    },
+    {
+      "id": "compare-lease-stale",
+      "method": "case.compare",
+      "params": {
+        "taskId": "orders-7", "leaseEpoch": 3, "expectedRevision": 42, "requestId": "orders-check-06", "caseId": "orders-null",
+        "candidates": ["S1", "S2"], "vary": ["source"], "dataBaseline": "D0", "checkRef": "prices-v1", "maxExecutions": 3
+      },
+      "error": "lease-expired"
+    },
+    {
+      "id": "compare-revision-stale",
+      "method": "case.compare",
+      "params": {
+        "taskId": "orders-7", "leaseEpoch": 4, "expectedRevision": 41, "requestId": "orders-check-07", "caseId": "orders-null",
+        "candidates": ["S1", "S2"], "vary": ["source"], "dataBaseline": "D0", "checkRef": "prices-v1", "maxExecutions": 3
+      },
+      "error": "revision-conflict"
+    },
+    {
+      "id": "compare-vary-data",
+      "method": "case.compare",
+      "params": {
+        "taskId": "orders-7", "leaseEpoch": 4, "expectedRevision": 42, "requestId": "orders-check-08", "caseId": "orders-null",
+        "candidates": ["S1", "S2"], "vary": ["data"], "dataBaseline": "D0", "checkRef": "prices-v1", "maxExecutions": 3
+      },
+      "error": "unsupported-capability"
+    },
+    {
+      "id": "compare-unknown-candidate",
+      "method": "case.compare",
+      "params": {
+        "taskId": "orders-7", "leaseEpoch": 4, "expectedRevision": 42, "requestId": "orders-check-09", "caseId": "orders-null",
+        "candidates": ["S1", "S9"], "vary": ["source"], "dataBaseline": "D0", "checkRef": "prices-v1", "maxExecutions": 3
+      },
+      "error": "not-found"
+    },
+    {
+      "id": "compare-unknown-data",
+      "method": "case.compare",
+      "params": {
+        "taskId": "orders-7", "leaseEpoch": 4, "expectedRevision": 42, "requestId": "orders-check-10", "caseId": "orders-null",
+        "candidates": ["S1", "S2"], "vary": ["source"], "dataBaseline": "D9", "checkRef": "prices-v1", "maxExecutions": 3
+      },
+      "error": "invalid-request"
+    },
+    {
+      "id": "compare-empty-candidates",
+      "method": "case.compare",
+      "params": {
+        "taskId": "orders-7", "leaseEpoch": 4, "expectedRevision": 42, "requestId": "orders-check-11", "caseId": "orders-null",
+        "candidates": [], "vary": ["source"], "dataBaseline": "D0", "checkRef": "prices-v1", "maxExecutions": 3
+      },
+      "error": "invalid-request"
+    },
+    {
+      "id": "compare-zero-executions",
+      "method": "case.compare",
+      "params": {
+        "taskId": "orders-7", "leaseEpoch": 4, "expectedRevision": 42, "requestId": "orders-check-12", "caseId": "orders-null",
+        "candidates": ["S1", "S2"], "vary": ["source"], "dataBaseline": "D0", "checkRef": "prices-v1", "maxExecutions": 0
+      },
+      "error": "invalid-request"
+    },
+    {
+      "id": "compare-extra-field",
+      "method": "case.compare",
+      "params": {
+        "taskId": "orders-7", "leaseEpoch": 4, "expectedRevision": 42, "requestId": "orders-check-13", "caseId": "orders-null",
+        "candidates": ["S1", "S2"], "vary": ["source"], "dataBaseline": "D0", "checkRef": "prices-v1", "maxExecutions": 3,
+        "note": "not part of the contract"
+      },
+      "error": "invalid-request"
+    },
+    {
+      "id": "run-missing-request-id",
+      "method": "task.run",
+      "params": {
+        "taskId": "orders-7", "runtime": "host-fixture", "checkRef": "prices-v1", "dataBaseline": "D0", "maxExecutions": 3
+      },
+      "error": "missing-request-id"
+    },
+    {
+      "id": "run-missing-check",
+      "method": "task.run",
+      "params": {
+        "taskId": "orders-7", "requestId": "orders-run-02", "runtime": "host-fixture", "dataBaseline": "D0", "maxExecutions": 3
+      },
+      "error": "missing-trusted-check"
+    },
+    {
+      "id": "run-unknown-check",
+      "method": "task.run",
+      "params": {
+        "taskId": "orders-7", "requestId": "orders-run-03", "runtime": "host-fixture", "checkRef": "prices-local", "dataBaseline": "D0", "maxExecutions": 3
+      },
+      "error": "unknown-trusted-check"
+    },
+    {
+      "id": "run-linux-runtime",
+      "method": "task.run",
+      "params": {
+        "taskId": "orders-7", "requestId": "orders-run-04", "runtime": "chrix-linux", "checkRef": "prices-v1", "dataBaseline": "D0", "maxExecutions": 3
+      },
+      "error": "unsupported-capability"
+    },
+    {
+      "id": "run-bad-runtime",
+      "method": "task.run",
+      "params": {
+        "taskId": "orders-7", "requestId": "orders-run-05", "runtime": "host", "checkRef": "prices-v1", "dataBaseline": "D0", "maxExecutions": 3
+      },
+      "error": "invalid-request"
+    },
+    {
+      "id": "capture-unknown-execution",
+      "method": "case.capture",
+      "params": {
+        "taskId": "orders-7", "leaseEpoch": 4, "expectedRevision": 42, "requestId": "orders-capture-02",
+        "caseId": "orders-null", "executionId": "exec-99"
+      },
+      "error": "not-found"
+    },
+    {
+      "id": "capture-stale-lease",
+      "method": "case.capture",
+      "params": {
+        "taskId": "orders-7", "leaseEpoch": 3, "expectedRevision": 42, "requestId": "orders-capture-03",
+        "caseId": "orders-null", "executionId": "exec-00"
+      },
+      "error": "lease-expired"
+    },
+    {
+      "id": "try-live-required",
+      "method": "case.try",
+      "params": {
+        "taskId": "orders-7", "leaseEpoch": 4, "expectedRevision": 42, "requestId": "orders-try-02",
+        "caseId": "orders-null", "candidate": "S1", "requireLive": true
+      },
+      "error": "unsupported-capability"
+    },
+    {
+      "id": "try-unknown-candidate",
+      "method": "case.try",
+      "params": {
+        "taskId": "orders-7", "leaseEpoch": 4, "expectedRevision": 42, "requestId": "orders-try-03",
+        "caseId": "orders-null", "candidate": "S9", "requireLive": false
+      },
+      "error": "not-found"
+    },
+    {
+      "id": "artifact-unknown",
+      "method": "artifact.take",
+      "params": {
+        "taskId": "orders-7", "leaseEpoch": 4, "expectedRevision": 42, "requestId": "orders-take-02",
+        "artifactId": "artifact-99"
+      },
+      "error": "not-found"
+    },
+    {
+      "id": "handover-bad-token-hash",
+      "method": "task.handover",
+      "params": {
+        "taskId": "orders-7", "leaseEpoch": 4, "expectedRevision": 42, "requestId": "orders-handover-02",
+        "nextTokenHash": "ABCD"
+      },
+      "error": "invalid-request"
+    },
+    {
+      "id": "release-unknown-trial",
+      "method": "task.release",
+      "params": {
+        "taskId": "orders-7", "leaseEpoch": 4, "expectedRevision": 42, "requestId": "orders-release-02",
+        "trialId": "trial-99"
+      },
+      "error": "not-found"
+    },
+    {
+      "id": "observe-expired",
+      "method": "task.observe",
+      "params": {"taskId": "orders-7", "since": "evt-01"},
+      "error": "observe-expired"
+    },
+    {
+      "id": "observe-gap",
+      "method": "task.observe",
+      "params": {"taskId": "orders-7", "since": "evt-999"},
+      "error": "event-gap"
+    }
+  ],
+  "classification": [
+    {"id": "reconcile", "sample": {"observed": [100, 75], "expected": [100, 75], "loadedMatches": true, "clean": true, "dataMatches": true, "reusedCalls": 0, "identityKnown": true, "pendingEffect": true}, "result": "reconcile"},
+    {"id": "unknown", "sample": {"observed": [100, 75], "expected": [100, 75], "loadedMatches": true, "clean": true, "dataMatches": true, "reusedCalls": 0, "identityKnown": false, "pendingEffect": false}, "result": "unknown"},
+    {"id": "stale-service", "sample": {"observed": [100, 75], "expected": [100, 75], "loadedMatches": false, "clean": true, "dataMatches": true, "reusedCalls": 0, "identityKnown": true, "pendingEffect": false}, "result": "stale-service"},
+    {"id": "continued", "sample": {"observed": [100, 75], "expected": [100, 75], "loadedMatches": true, "clean": true, "dataMatches": true, "reusedCalls": 1, "identityKnown": true, "pendingEffect": false}, "result": "continued"},
+    {"id": "dirty-slot", "sample": {"observed": [100, 75], "expected": [100, 75], "loadedMatches": true, "clean": false, "dataMatches": true, "reusedCalls": 0, "identityKnown": true, "pendingEffect": false}, "result": "different-environment"},
+    {"id": "wrong-data", "sample": {"observed": [100, 75], "expected": [100, 75], "loadedMatches": true, "clean": true, "dataMatches": false, "reusedCalls": 0, "identityKnown": true, "pendingEffect": false}, "result": "different-environment"},
+    {"id": "passed", "sample": {"observed": [100, 75], "expected": [100, 75], "loadedMatches": true, "clean": true, "dataMatches": true, "reusedCalls": 0, "identityKnown": true, "pendingEffect": false}, "result": "passed"},
+    {"id": "failed", "sample": {"observed": [null, 75], "expected": [100, 75], "loadedMatches": true, "clean": true, "dataMatches": true, "reusedCalls": 0, "identityKnown": true, "pendingEffect": false}, "result": "failed"}
+  ],
+  "scriptReuse": {
+    "source": "fixed receipts simulating Shirobako v3 continuation; not a real shell run",
+    "resumed": {
+      "executionId": "srbk-exec-01",
+      "attempts": 2,
+      "reusedCalls": 1,
+      "decisionRequired": false,
+      "ok": true,
+      "status": "succeeded",
+      "value": [["alpha"], ["bravo"]]
+    },
+    "fresh": {
+      "executionId": "srbk-exec-02",
+      "attempts": 1,
+      "reusedCalls": 0,
+      "decisionRequired": false,
+      "ok": true,
+      "status": "succeeded",
+      "value": [["changed"], ["bravo"]]
+    },
+    "expected": {
+      "resumedClassification": "continued",
+      "freshClassification": "passed",
+      "freshExpected": [["changed"], ["bravo"]]
+    }
+  },
+  "runner": {
+    "input": {"source": "SELECT subtotal - discount FROM orders ORDER BY id", "data": "D0"},
+    "output": {
+      "observed": [null, 75],
+      "loaded": "795189034cf46e98128fdf59eb6e8e4ffc0fe5c1f4390e0cead5b09b668bb7f7",
+      "data": "D0"
+    }
+  }
+}

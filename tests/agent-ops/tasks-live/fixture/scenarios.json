@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "adapter": "tasks-live-adapter/1.0.0",
+  "contract": "chrix-task-v1",
+  "checkRef": "prices-v1",
+  "dataBaseline": "D0",
+  "caseId": "orders-null",
+  "maxExecutions": 4,
+  "sources": {
+    "S0": "SELECT subtotal - discount FROM orders ORDER BY id",
+    "S1": "SELECT subtotal - COALESCE(discount, 0) FROM orders ORDER BY id",
+    "S2": "SELECT CAST(subtotal - discount AS INTEGER) FROM orders ORDER BY id"
+  },
+  "expected": {
+    "baselineObserved": [null, 75],
+    "expectedObserved": [100, 75],
+    "eligible": ["S1"],
+    "failed": ["S2"],
+    "artifactPath": "pricing.sql"
+  },
+  "scenarios": {
+    "orders-compare": {
+      "class": "failure-to-deliverable-patch",
+      "expectVerdict": "pass"
+    },
+    "handover": {
+      "class": "disconnect-to-first-diagnosis",
+      "expectVerdict": "pass"
+    }
+  }
+}
